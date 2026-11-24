@@ -1,0 +1,164 @@
+const pool = require("../config/database");
+const AppError = require("../utils/AppError");
+const { normalizePhone } = require("../utils/smsPhone");
+const { sendTextEmail } = require("./postmarkService");
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DEFAULT_DOMAIN = "leads.raomtech.com";
+
+function inboundDomain() {
+  const raw = String(process.env.EMAIL_AI_DOMAIN || DEFAULT_DOMAIN)
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, "");
+  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(raw)) return DEFAULT_DOMAIN;
+  return raw;
+}
+
+function inboundAddress(dealershipId) {
+  const local = `dealer_${String(dealershipId || "")}`
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, "")
+    .slice(0, 64);
+  return `${local}@${inboundDomain()}`;
+}
+
+function readName(body) {
+  return String(body.name || body.dealershipName || "").trim();
+}
+
+function readMobile(body) {
+  const raw =
+    body.managerMobile !== undefined
+      ? body.managerMobile
+      : body.managerPhone !== undefined
+        ? body.managerPhone
+        : body.cellPhone;
+  return normalizePhone(raw);
+}
+
+function readEmail(body) {
+  const raw = body.managerEmail !== undefined ? body.managerEmail : body.email;
+  return String(raw || "").trim().toLowerCase();
+}
+
+function publicOnboard(row, welcome) {
+  return {
+    planType: row.plan_type,
+    emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
+    inboundEmail: row.inbound_email,
+    dealershipName: row.name,
+    managerMobile: row.sms_manager_mobile || "",
+    managerEmail: row.sms_manager_email || "",
+    signupAt: row.signup_at || null,
+    lastSyncedAt: row.last_synced_at || null,
+    smsEnabled: false,
+    welcomeEmailSent: Boolean(welcome?.sent),
+    message: welcome?.sent
+      ? "Email AI is on. The address was emailed to the manager."
+      : "Email AI is on. The welcome email could not be sent, so copy the address from this response.",
+  };
+}
+
+async function loadDealer(dealershipId) {
+  const [rows] = await pool.query(
+    `SELECT id, name, plan_type, email_ai_enabled, inbound_email, signup_at, last_synced_at,
+            sms_manager_mobile, sms_manager_email, sms_provider, sms_phone_number, sms_status
+     FROM dealerships
+     WHERE id = ?
+     LIMIT 1`,
+    [dealershipId]
+  );
+  return rows[0] || null;
+}
+
+function welcomeText(address) {
+  return [
+    "This is your Model 31 address.",
+    "",
+    address,
+    "",
+    "Paste it on CarGurus and in your CRM.",
+    "Texting stays off until you add Twilio.",
+  ].join("\n");
+}
+
+async function getEmailAi(dealershipId) {
+  const current = await loadDealer(dealershipId);
+  if (!current) throw new AppError("Dealership not found", 404);
+  const planType = String(current.plan_type || "").toLowerCase();
+  return {
+    planType: current.plan_type || null,
+    emailAiEnabled: Boolean(Number(current.email_ai_enabled)),
+    inboundEmail: current.inbound_email || "",
+    dealershipName: current.name || "",
+    managerMobile: current.sms_manager_mobile || "",
+    managerEmail: current.sms_manager_email || "",
+    signupAt: current.signup_at || null,
+    lastSyncedAt: current.last_synced_at || null,
+    smsEnabled: planType === "full" || Boolean(current.sms_provider && current.sms_phone_number),
+  };
+}
+
+async function onboardEmailOnly(dealershipId, body = {}) {
+  const current = await loadDealer(dealershipId);
+  if (!current) throw new AppError("Dealership not found", 404);
+
+  if (String(current.plan_type || "").toLowerCase() === "full") {
+    throw new AppError(
+      "This dealership already has texting. Use the Twilio form on this same account.",
+      400
+    );
+  }
+
+  const name = readName(body);
+  if (!name) throw new AppError("Dealership name is required", 400);
+  if (name.length > 191) throw new AppError("Dealership name is too long", 400);
+
+  const managerMobile = readMobile(body);
+  if (!managerMobile) {
+    throw new AppError("Manager cell must be a valid number, like +13059998888", 400);
+  }
+
+  const managerEmail = readEmail(body);
+  if (!managerEmail || managerEmail.length > 191 || !EMAIL_PATTERN.test(managerEmail)) {
+    throw new AppError("Manager email must be a valid email address", 400);
+  }
+
+  const address = current.inbound_email || inboundAddress(current.id);
+
+  try {
+    await pool.query(
+      `UPDATE dealerships
+       SET name = ?,
+           sms_manager_mobile = ?,
+           sms_manager_email = ?,
+           plan_type = 'email_only',
+           email_ai_enabled = 1,
+           inbound_email = ?,
+           signup_at = COALESCE(signup_at, UTC_TIMESTAMP())
+       WHERE id = ?`,
+      [name, managerMobile, managerEmail, address, current.id]
+    );
+  } catch (err) {
+    if (err.code === "ER_DUP_ENTRY") {
+      const detail = String(err.message || "");
+      if (detail.includes("inbound_email")) {
+        throw new AppError("That inbox address is already used", 409);
+      }
+      throw new AppError("That dealership name is already used", 409);
+    }
+    throw err;
+  }
+
+  const saved = await loadDealer(current.id);
+  const welcome = await sendTextEmail({
+    to: managerEmail,
+    subject: "Your Model 31 email address",
+    text: welcomeText(saved.inbound_email),
+  });
+
+  return publicOnboard(saved, welcome);
+}
+
+module.exports = { getEmailAi, onboardEmailOnly, inboundAddress };

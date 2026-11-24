@@ -522,4 +522,7 @@ module.exports = {
   sampleLeadsCsv,
   sampleInventoryCsv,
   sampleSoldCsv,
+  headerKey,
+  rowsToObjects,
+  cell,
 };

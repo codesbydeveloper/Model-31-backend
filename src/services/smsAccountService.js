@@ -36,6 +36,9 @@ function publicAccount(row, extra = {}) {
     timezone: row.timezone || "America/New_York",
     carrierProfileId: row.sms_profile_id || null,
     hasAuthToken: Boolean(row.sms_auth_token),
+    planType: row.plan_type || null,
+    emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
+    inboundEmail: row.inbound_email || "",
     status,
     connected,
     lastUpdated: row.updated_at || null,
@@ -49,7 +52,8 @@ function publicAccount(row, extra = {}) {
 
 async function loadRow(dealershipId) {
   const [rows] = await pool.query(
-    `SELECT id, name, timezone, sms_provider, sms_account_sid, sms_auth_token,
+    `SELECT id, name, timezone, plan_type, email_ai_enabled, inbound_email,
+            sms_provider, sms_account_sid, sms_auth_token,
             sms_phone_number, sms_manager_mobile, sms_manager_email, sms_profile_id, sms_status, updated_at
      FROM dealerships
      WHERE id = ?
@@ -140,6 +144,9 @@ async function getSmsAccount(dealershipId) {
   if (!row.sms_provider || !row.sms_phone_number) {
     return {
       connected: false,
+      planType: row.plan_type || null,
+      emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
+      inboundEmail: row.inbound_email || "",
       managerMobile: row.sms_manager_mobile || "",
       managerMobileLabel: ALERT_CELL_LABEL,
       managerEmail: row.sms_manager_email || "",
@@ -216,6 +223,7 @@ async function saveSmsAccount(dealershipId, body) {
          sms_manager_email = ?,
          sms_profile_id = ?,
          sms_status = 'CONNECTED',
+         plan_type = 'full',
          timezone = ?
      WHERE id = ?`,
     [
@@ -286,7 +294,7 @@ async function connectSmsAccount(dealershipId) {
   requireManagerMobile(row.sms_manager_mobile || "", row.sms_phone_number);
   requireManagerEmail(row.sms_manager_email || "");
   await pool.query(
-    `UPDATE dealerships SET sms_status = 'CONNECTED' WHERE id = ?`,
+    `UPDATE dealerships SET sms_status = 'CONNECTED', plan_type = 'full' WHERE id = ?`,
     [dealershipId]
   );
   const saved = await loadRow(dealershipId);

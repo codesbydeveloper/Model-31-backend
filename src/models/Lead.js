@@ -126,10 +126,10 @@ async function list({
   }
   if (search) {
     where.push(
-      `(l.id LIKE ? OR l.customer_name LIKE ? OR l.vehicle LIKE ? OR l.source LIKE ?)`
+      `(l.id LIKE ? OR l.customer_name LIKE ? OR l.customer_phone LIKE ? OR l.customer_email LIKE ? OR l.vehicle LIKE ? OR l.source LIKE ?)`
     );
     const like = `%${search}%`;
-    params.push(like, like, like, like);
+    params.push(like, like, like, like, like, like);
   }
 
   const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";

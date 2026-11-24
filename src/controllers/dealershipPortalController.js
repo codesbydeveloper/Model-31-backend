@@ -1,6 +1,7 @@
 const dealershipPortalService = require("../services/dealershipPortalService");
 const smsAccountService = require("../services/smsAccountService");
 const bdcLeadManagerService = require("../services/bdcLeadManagerService");
+const emailAiService = require("../services/emailAiService");
 const { success, error } = require("../utils/response");
 
 async function dashboard(req, res, next) {
@@ -329,6 +330,24 @@ async function disconnectSmsAccount(req, res, next) {
   }
 }
 
+async function getEmailAi(req, res, next) {
+  try {
+    const data = await emailAiService.getEmailAi(req.dealershipId);
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function onboardEmailOnly(req, res, next) {
+  try {
+    const data = await emailAiService.onboardEmailOnly(req.dealershipId, req.body || {});
+    return success(res, data, 201);
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function deleteSmsAccount(req, res, next) {
   try {
     const data = await smsAccountService.deleteSmsAccount(req.dealershipId);
@@ -371,4 +390,6 @@ module.exports = {
   connectSmsAccount,
   disconnectSmsAccount,
   deleteSmsAccount,
+  getEmailAi,
+  onboardEmailOnly,
 };

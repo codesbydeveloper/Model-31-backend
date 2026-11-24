@@ -32,16 +32,19 @@ async function listConversationLeads(dealershipId, search = "") {
       `(l.id LIKE ?
         OR l.customer_name LIKE ?
         OR l.customer_phone LIKE ?
+        OR l.customer_email LIKE ?
         OR l.vehicle LIKE ?
+        OR l.source LIKE ?
         OR EXISTS (
           SELECT 1 FROM conversation_messages cm
           WHERE cm.lead_id = l.id AND cm.message LIKE ?
         ))`
     );
-    params.push(like, like, like, like, like);
+    params.push(like, like, like, like, like, like, like);
   }
   const [rows] = await pool.query(
-    `SELECT l.id, l.customer_name, l.status, l.on_lot, l.on_lot_at, l.updated_at,
+    `SELECT l.id, l.customer_name, l.customer_phone, l.customer_email, l.vehicle, l.source,
+      l.status, l.on_lot, l.on_lot_at, l.updated_at,
       (SELECT message FROM conversation_messages cm
        WHERE cm.lead_id = l.id ORDER BY cm.created_at DESC LIMIT 1) AS last_message
      FROM leads l
@@ -52,6 +55,10 @@ async function listConversationLeads(dealershipId, search = "") {
   return rows.map((row) => ({
     leadId: row.id,
     customerName: row.customer_name,
+    customerPhone: row.customer_phone || "",
+    customerEmail: row.customer_email || "",
+    vehicle: row.vehicle || "",
+    source: row.source || "",
     status: row.status,
     onLot: Boolean(Number(row.on_lot)),
     onLotAt: row.on_lot_at || null,

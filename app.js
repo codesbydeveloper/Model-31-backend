@@ -47,6 +47,8 @@ const roleNotificationRoutes = require("./src/routes/roleNotificationRoutes");
 const { startModel31Jobs } = require("./src/jobs/model31Jobs");
 const { startSmsJob } = require("./src/jobs/smsJob");
 const { handleSmsWebhook } = require("./src/services/smsInboundService");
+const { handleEmailWebhook } = require("./src/services/emailInboundService");
+const { startEmailInboundJob } = require("./src/jobs/emailInboundJob");
 const { startYouTubeJob } = require("./src/jobs/youtubeJob");
 const { startXJob } = require("./src/jobs/xJob");
 const SocialAccount = require("./src/models/SocialAccount");
@@ -62,8 +64,8 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json());
-app.use(express.urlencoded({ extended: false }));
+app.use(express.json({ limit: "15mb" }));
+app.use(express.urlencoded({ extended: false, limit: "15mb" }));
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
 
 async function healthCheck(req, res) {
@@ -113,6 +115,16 @@ app.get("/api/marketing/meta/webhook", (req, res) => {
     return res.status(403).send("Verification failed");
   }
   return res.status(200).send(challenge);
+});
+app.post("/webhook/email", (req, res) => {
+  handleEmailWebhook(req)
+    .then((result) => {
+      res.status(result.status).json(result.body);
+    })
+    .catch((err) => {
+      console.error("[EMAIL] Webhook failed:", err.message);
+      res.status(500).json({ success: false, message: "Email webhook failed" });
+    });
 });
 app.post("/webhook/sms", (req, res) => {
   handleSmsWebhook(req)
@@ -168,6 +180,11 @@ async function start() {
       startSmsJob();
     } catch (err) {
       console.error("SMS worker did not start:", err.message);
+    }
+    try {
+      startEmailInboundJob();
+    } catch (err) {
+      console.error("Email service check did not start:", err.message);
     }
     try {
       startYouTubeJob();
