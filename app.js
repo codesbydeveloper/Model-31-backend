@@ -44,6 +44,7 @@ const model31Routes = require("./src/routes/model31Routes");
 const crmHygieneRoutes = require("./src/routes/crmHygieneRoutes");
 const trustPortalRoutes = require("./src/routes/trustPortalRoutes");
 const roleNotificationRoutes = require("./src/routes/roleNotificationRoutes");
+const securityPortalRoutes = require("./src/routes/securityPortalRoutes");
 const { startModel31Jobs } = require("./src/jobs/model31Jobs");
 const { startSmsJob } = require("./src/jobs/smsJob");
 const { handleSmsWebhook } = require("./src/services/smsInboundService");
@@ -164,6 +165,7 @@ app.use("/api/model31", model31Routes);
 app.use("/api/crm", crmHygieneRoutes);
 app.use("/api/trust", trustPortalRoutes);
 app.use("/api/notifications", roleNotificationRoutes);
+app.use("/api/security", securityPortalRoutes);
 
 app.use((req, res) => error(res, "Route not found", 404));
 app.use(errorHandler);

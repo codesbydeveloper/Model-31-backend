@@ -7,6 +7,14 @@ const { normalizePhone } = require("../utils/smsPhone");
 const { sendTextEmail } = require("./postmarkService");
 const { noticeKind, emailManager } = require("./emailManagerService");
 const {
+  verifyTimingSafeSecret,
+  verifyBasicAuth,
+  enforceDealerRateLimit,
+  inspectUntrustedText,
+} = require("./securityFoundation");
+const { processSecureInventoryCsv } = require("./inventorySecurityIngest");
+const { isAiPaused, writeAudit } = require("./aiAuthorizationService");
+const {
   extractEmails,
   normalizeInbound,
   isCsvAttachment,
@@ -215,7 +223,16 @@ async function saveCsvLead(dealer, row) {
 }
 
 async function processCsv(dealer, files) {
-  const counts = { cars: 0, leadsCreated: 0, leadsUpdated: 0, service: 0, skipped: 0 };
+  const counts = {
+    cars: 0,
+    leadsCreated: 0,
+    leadsUpdated: 0,
+    service: 0,
+    skipped: 0,
+    quarantined: 0,
+    duplicateFiles: 0,
+    batches: [],
+  };
   for (const file of files) {
     const rows = rowsToObjects(file.text);
     const kind = csvKind(rows);
@@ -223,12 +240,28 @@ async function processCsv(dealer, files) {
       counts.skipped += 1;
       continue;
     }
+
+    if (kind === "inventory" || kind === "mixed") {
+      const secure = await processSecureInventoryCsv({
+        dealershipId: dealer.id,
+        sourceName: file.name || "inventory.csv",
+        fileBuffer: Buffer.from(file.text, "utf8"),
+        actor: "email_webhook",
+      });
+      if (secure.action === "duplicate_file") {
+        counts.duplicateFiles += 1;
+      } else {
+        counts.cars += Number(secure.accepted) || 0;
+        counts.quarantined += Number(secure.quarantined) || 0;
+        counts.batches.push(secure.batchId);
+      }
+      if (kind === "inventory") continue;
+    }
+
     for (const row of rows) {
       const bucket = rowBucket(kind, row);
-      if (bucket === "inventory") {
-        if (await saveVehicle(dealer, row)) counts.cars += 1;
-        else counts.skipped += 1;
-      } else if (bucket === "leads") {
+      if (bucket === "inventory") continue;
+      if (bucket === "leads") {
         const outcome = await saveCsvLead(dealer, row);
         if (outcome === "created") counts.leadsCreated += 1;
         else if (outcome === "updated") counts.leadsUpdated += 1;
@@ -384,15 +417,24 @@ async function answerQuestion(dealer, mail, fields) {
 }
 
 async function handleEmailWebhook(req) {
-  const secret = String(process.env.EMAIL_WEBHOOK_SECRET || "").trim();
-  if (secret) {
-    const given = String(req.get("x-email-webhook-secret") || "");
-    if (given !== secret) return { status: 403, body: { success: false, message: "Webhook secret is wrong" } };
+  const secret = String(process.env.EMAIL_WEBHOOK_SECRET || process.env.POSTMARK_WEBHOOK_PASS || "").trim();
+  const basicUser = String(process.env.POSTMARK_WEBHOOK_USER || "").trim();
+  const basicPass = String(process.env.POSTMARK_WEBHOOK_PASS || "").trim();
+  const headerSecret = String(req.get("x-email-webhook-secret") || req.get("x-webhook-secret") || "");
+  const basicOk = basicUser || basicPass ? verifyBasicAuth(req.get("authorization"), basicUser, basicPass) : false;
+  const headerOk = secret ? verifyTimingSafeSecret(headerSecret, secret) : false;
+  if ((basicUser || basicPass || secret) && !(basicOk || headerOk)) {
+    return { status: 401, body: { success: false, message: "UNAUTHORIZED_WEBHOOK" } };
   }
 
   const mail = normalizeInbound(req.body);
   const dealer = await findDealer(extractEmails(mail.to));
   if (!dealer) return result("ignored", { reason: "No dealership for that address" });
+
+  const allowed = await enforceDealerRateLimit(dealer.id, "email_ingest", 60, 3600);
+  if (!allowed) {
+    return { status: 429, body: { success: false, message: "RATE_LIMIT_EXCEEDED" } };
+  }
 
   const csvFiles = mail.attachments.filter((file) => isCsvAttachment(file) || csvKind(rowsToObjects(file.text)) !== "unknown");
   const xmlFile = mail.attachments.find((file) => isXmlAttachment(file) || isXmlText(file.text));
@@ -408,7 +450,21 @@ async function handleEmailWebhook(req) {
     if (xmlFile || isXmlText(mail.text)) {
       return await processXml(dealer, mail, xmlFile ? xmlFile.text : mail.text);
     }
-    return await processPlain(dealer, mail);
+    const inspected = inspectUntrustedText(mail.text || mail.subject || "", 4000);
+    if (inspected.suspicious) {
+      await writeAudit({
+        dealershipId: dealer.id,
+        action: "PROMPT_INJECTION",
+        authorized: false,
+        reasonCode: "PROMPT_INJECTION_DETECTED",
+        actor: "email_webhook",
+        metadata: { subject: mail.subject || "" },
+      });
+    }
+    if ((await isAiPaused()) && String(mail.text || "").includes("?")) {
+      return result("ai_paused", { message: "AI automation is paused" });
+    }
+    return await processPlain(dealer, { ...mail, text: inspected.text || mail.text });
   } catch (err) {
     await releaseMessage(mail.messageId);
     throw err;
