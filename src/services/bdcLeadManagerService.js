@@ -137,8 +137,9 @@ async function getOverview(dealershipId, query = {}) {
       "mileage",
       "color",
       "price",
+      "min_price",
     ],
-    soldColumns: ["buyer_name", "buyer_phone", "vin", "sold_date"],
+    soldColumns: ["buyer_name", "buyer_phone", "vin", "stock_number", "sold_date"],
   };
 }
 
@@ -224,6 +225,8 @@ async function uploadInventory(dealershipId, file) {
     const mileageRaw = cell(row, "mileage", "miles");
     const mileage = mileageRaw ? Number(String(mileageRaw).replace(/[^0-9]/g, "")) : null;
     const stockNumber = cell(row, "stock_number", "stock");
+    const minPriceRaw = cell(row, "min_price", "floor_price", "floor");
+    const minPrice = minPriceRaw ? Number(String(minPriceRaw).replace(/[^0-9.]/g, "")) : null;
     let existing = await MerchandisingVehicle.findById(vin, dealershipId);
     if (!existing && stockNumber) {
       existing = await MerchandisingVehicle.findById(stockNumber, dealershipId);
@@ -243,7 +246,8 @@ async function uploadInventory(dealershipId, file) {
       mileage: Number.isFinite(mileage) ? mileage : existing?.mileage ?? null,
       vehicle: vehicleName,
       price,
-      status: existing?.status || "LIVE",
+      minPrice: Number.isFinite(minPrice) && minPrice > 0 ? minPrice : existing?.minPrice ?? null,
+      status: existing?.status === "SOLD" ? "LIVE" : existing?.status || "LIVE",
     };
     if (existing && existing.dealershipId === dealershipId) {
       await MerchandisingVehicle.update(existing.id, payload);
@@ -429,6 +433,13 @@ async function uploadSold(dealershipId, file) {
       soldDate,
       source: "SOLD_FILE",
     });
+    try {
+      const { optOutPhone, markVehicleSold } = require("./smsSoldCommandService");
+      await optOutPhone(dealershipId, phone);
+      if (vin) await markVehicleSold(dealershipId, vin);
+    } catch (err) {
+      console.error("[CRM] Sold suppress failed:", err.message);
+    }
     if (result.duplicate) duplicates += 1;
     else if (result.charged) charged += 1;
     else skipped += 1;
@@ -478,10 +489,10 @@ const SAMPLE_LEADS_CSV =
   "Mary Lee,+13058885678,,Toyota RAV4,\n";
 
 const SAMPLE_INVENTORY_CSV =
-  "vin,stock_number,year,make,model,trim,mileage,color,price\n" +
-  "1HGCV1F3XPA000001,A1023,2023,Honda,Accord,LX,12500,Silver,24500\n" +
-  "2T3P1RFV5PW000002,T2047,2024,Toyota,RAV4,XLE,8200,Blue,29800\n" +
-  "3FA6P0H70ER000003,,2022,Ford,Fusion,,,White,18900\n";
+  "vin,stock_number,year,make,model,trim,mileage,color,price,min_price\n" +
+  "1HGCV1F3XPA000001,A1023,2023,Honda,Accord,LX,12500,Silver,24500,23000\n" +
+  "2T3P1RFV5PW000002,T2047,2024,Toyota,RAV4,XLE,8200,Blue,29800,28500\n" +
+  "3FA6P0H70ER000003,,2022,Ford,Fusion,,,White,18900,17500\n";
 
 const SAMPLE_SOLD_CSV =
   "buyer_name,buyer_phone,vin,sold_date\n" +

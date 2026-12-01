@@ -147,4 +147,4 @@ async function create(data) {
   return findById(id);
 }
 
-module.exports = { findById, listBySalesperson, getStats, create };
+module.exports = { findById, listBySalesperson, getStats, findByLead, slotTaken, create };

@@ -41,6 +41,51 @@ function attachmentType(item) {
   return String(item.ContentType || item.contentType || item.type || "").toLowerCase();
 }
 
+function headerMap(src) {
+  const map = {};
+  const list = src.Headers || src.headers || [];
+  if (Array.isArray(list)) {
+    list.forEach((item) => {
+      const name = String(item?.Name || item?.name || "").trim().toLowerCase();
+      const value = String(item?.Value || item?.value || "").trim();
+      if (name) map[name] = value;
+    });
+  } else if (list && typeof list === "object") {
+    Object.entries(list).forEach(([key, value]) => {
+      map[String(key).toLowerCase()] = String(value || "").trim();
+    });
+  }
+  return map;
+}
+
+function headerValue(headers, ...names) {
+  for (const name of names) {
+    const value = headers[String(name).toLowerCase()];
+    if (value) return value;
+  }
+  return "";
+}
+
+function isAutoReplyMail(mail) {
+  const headers = mail?.headers || {};
+  const autoSubmitted = String(headerValue(headers, "auto-submitted") || "").toLowerCase();
+  if (autoSubmitted && autoSubmitted !== "no") return true;
+  if (headerValue(headers, "x-autoreply", "x-autorespond")) return true;
+  const suppress = String(headerValue(headers, "x-auto-response-suppress") || "").toLowerCase();
+  if (suppress && suppress !== "none") return true;
+  const precedence = String(headerValue(headers, "precedence") || "").toLowerCase();
+  if (["bulk", "junk", "list", "auto_reply"].includes(precedence)) return true;
+  return false;
+}
+
+function buyerEmail(mail) {
+  const replyTo = extractEmails(mail?.replyTo || "")[0] || "";
+  if (replyTo && !/noreply|no-reply|donotreply|do-not-reply/i.test(replyTo)) return replyTo;
+  const from = extractEmails(mail?.from || "")[0] || "";
+  if (from && !/noreply|no-reply|donotreply|do-not-reply/i.test(from)) return from;
+  return replyTo || from || "";
+}
+
 function normalizeInbound(body) {
   const src = body && typeof body === "object" ? body : {};
   let attachments = src.Attachments || src.attachments || [];
@@ -54,14 +99,20 @@ function normalizeInbound(body) {
   if (!Array.isArray(attachments)) attachments = [];
   const text = String(src.TextBody || src.StrippedTextReply || src.text || src.Text || "").trim();
   const html = String(src.HtmlBody || src.html || "");
+  const headers = headerMap(src);
+  const replyTo =
+    String(src.ReplyTo || src["Reply-To"] || src.replyTo || src.ReplyToFull?.Email || "").trim() ||
+    headerValue(headers, "reply-to");
   return {
     from: String(src.From || src.from || src.FromFull?.Email || ""),
+    replyTo,
     to: [src.To, src.to, src.OriginalRecipient, src.Cc, src.cc, src.Bcc]
       .filter(Boolean)
       .join(" "),
     subject: String(src.Subject || src.subject || "").trim(),
     text: text || htmlToText(html),
-    messageId: String(src.MessageID || src.MessageId || src.messageId || "").trim(),
+    messageId: String(src.MessageID || src.MessageId || src.messageId || headerValue(headers, "message-id") || "").trim(),
+    headers,
     attachments: attachments.map((item) => ({
       name: attachmentName(item),
       type: attachmentType(item),
@@ -89,9 +140,11 @@ function csvKind(rows) {
   const headers = new Set();
   rows.forEach((row) => Object.keys(row).forEach((key) => headers.add(key)));
   const has = (name) => headers.has(headerKey(name));
+  const sold = has("sold_date") || has("sale_date") || (has("buyer_phone") && has("buyer_name"));
   const service = has("service_date");
   const vin = has("vin");
   const phone = has("phone") || has("customer_phone");
+  if (sold && (has("buyer_phone") || has("buyer_name") || has("sold_date"))) return "sold";
   if ((service && (vin || phone)) || (vin && phone)) return "mixed";
   if (service) return "service";
   if (vin) return "inventory";
@@ -103,6 +156,8 @@ function rowBucket(kind, row) {
   if (kind === "inventory") return "inventory";
   if (kind === "leads") return "leads";
   if (kind === "service") return "service";
+  if (kind === "sold") return "sold";
+  if (cell(row, "sold_date", "sale_date") || cell(row, "buyer_phone", "buyer_name")) return "sold";
   if (cell(row, "service_date")) return "service";
   if (cell(row, "vin")) return "inventory";
   if (cell(row, "phone", "customer_phone")) return "leads";
@@ -152,7 +207,7 @@ function parseXmlLead(xml) {
     vehicles.find((item) => /interest/i.test(item) && !/trade-in/i.test(item)) || vehicles[0] || "";
   const first = namePart(block, "first");
   const last = namePart(block, "last");
-  const full = namePart(block, "full") || tagText(block, "fullname");
+  const full = namePart(block, "full") || tagText(block, "name");
   const name = full || [first, last].filter(Boolean).join(" ").trim();
   const phone = tagText(block, "phone");
   const email = tagText(block, "email");
@@ -160,7 +215,28 @@ function parseXmlLead(xml) {
   const make = tagText(interest, "make");
   const model = tagText(interest, "model");
   const vehicle = [year, make, model].filter(Boolean).join(" ").trim() || tagText(interest, "model");
-  return { name, phone, email, vehicle };
+
+  const providerBlock = source.match(/<provider[\s\S]*?<\/provider>/i);
+  const providerName =
+    namePart(providerBlock ? providerBlock[0] : "", "full") ||
+    tagText(providerBlock ? providerBlock[0] : "", "name") ||
+    tagText(providerBlock ? providerBlock[0] : "", "service");
+  const idMatch = source.match(/<id[^>]*source=["']([^"']+)["'][^>]*>([\s\S]*?)<\/id>/i);
+  const idMatchAlt = source.match(/<id[^>]*>([\s\S]*?)<\/id>/i);
+  const providerSource = String(idMatch?.[1] || providerName || "").trim();
+  const providerLeadId = String(idMatch?.[2] || idMatchAlt?.[1] || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return {
+    name,
+    phone,
+    email,
+    vehicle,
+    providerSource: providerSource || "",
+    providerLeadId: providerLeadId || "",
+  };
 }
 
 function sourceLabel(mail) {
@@ -177,6 +253,8 @@ module.exports = {
   extractEmails,
   htmlToText,
   normalizeInbound,
+  isAutoReplyMail,
+  buyerEmail,
   isCsvAttachment,
   isXmlAttachment,
   isXmlText,

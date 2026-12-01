@@ -2,6 +2,7 @@ const pool = require("../config/database");
 const Lead = require("../models/Lead");
 const { sendSms } = require("./smsCarrierService");
 const { sendDealSheetEmail } = require("./postmarkService");
+const { pushCrmAdfHandoff } = require("./crmAdfService");
 const { formatDisplayPhone } = require("../utils/smsPhone");
 
 const JOHN_REPLY = "Got it! Our manager has your details and is bringing the keys out now.";
@@ -178,6 +179,29 @@ async function handleHereArrival({ message, account }) {
     phone: displayPhone,
     sheet,
   });
+
+  try {
+    await pushCrmAdfHandoff({
+      dealer: {
+        name: account.dealershipName,
+        inbound_email: account.inboundEmail || "",
+        crm_adf_email: account.crmAdfEmail || "",
+      },
+      lead: lead || {
+        customerName: displayName(lead, displayPhone),
+        customerPhone: phone,
+        customerEmail: "",
+        vehicle: vehicle || "",
+        providerSource: "",
+        providerLeadId: "",
+      },
+      event: "here_arrival",
+      dealSheet: sheet,
+      vehicle: vehicle || lead?.vehicle || "",
+    });
+  } catch (err) {
+    console.error("[HERE] CRM ADF handoff failed:", err.message);
+  }
 
   return { johnReply: JOHN_REPLY, sheet };
 }

@@ -14,9 +14,14 @@ const {
 } = require("./securityFoundation");
 const { processSecureInventoryCsv } = require("./inventorySecurityIngest");
 const { isAiPaused, writeAudit } = require("./aiAuthorizationService");
+const { wantsAppointment, bookEmailAppointment } = require("./emailAppointmentService");
+const { processServiceCheckIn } = require("./emailServiceCheckInService");
+const { markBuyerSold, markVehicleSold, optOutPhone } = require("./smsSoldCommandService");
 const {
   extractEmails,
   normalizeInbound,
+  isAutoReplyMail,
+  buyerEmail,
   isCsvAttachment,
   isXmlAttachment,
   isXmlText,
@@ -35,18 +40,76 @@ function result(action, extra = {}) {
 }
 
 async function findDealer(addresses) {
-  const unique = [...new Set(addresses.map((item) => String(item || "").toLowerCase()).filter(Boolean))];
+  const unique = [
+    ...new Set(
+      addresses
+        .map((item) =>
+          String(item || "")
+            .trim()
+            .toLowerCase()
+            .replace(/^https?:\/\//, "")
+        )
+        .filter(Boolean)
+    ),
+  ];
   if (!unique.length) return null;
+  const selectSql = `SELECT id, name, plan_type, email_ai_enabled, inbound_email, service_inbound_email,
+            timezone, sms_manager_email, sms_status, sms_phone_number, crm_adf_email
+     FROM dealerships`;
   const [rows] = await pool.query(
-    `SELECT id, name, plan_type, email_ai_enabled, inbound_email, timezone,
-            sms_manager_email, sms_status, sms_phone_number
-     FROM dealerships
+    `${selectSql}
      WHERE email_ai_enabled = 1
-       AND inbound_email IN (${unique.map(() => "?").join(", ")})
+       AND (
+         inbound_email IN (${unique.map(() => "?").join(", ")})
+         OR service_inbound_email IN (${unique.map(() => "?").join(", ")})
+       )
      LIMIT 1`,
-    unique
+    [...unique, ...unique]
   );
-  return rows[0] || null;
+  let row = rows[0] || null;
+  let inboxKind = "sales";
+
+  if (!row) {
+    for (const address of unique) {
+      const match = address.match(/^(dealer|service)_([a-z0-9_]+)@/i);
+      if (!match) continue;
+      const kind = match[1].toLowerCase();
+      const key = match[2];
+      const [fallback] = await pool.query(
+        `${selectSql}
+         WHERE email_ai_enabled = 1
+           AND (
+             id = ?
+             OR LOWER(REPLACE(id, '-', '')) = ?
+             OR inbound_email = ?
+             OR service_inbound_email = ?
+           )
+         LIMIT 1`,
+        [key, key, `dealer_${key}@${address.split("@")[1] || ""}`, address]
+      );
+      if (fallback[0]) {
+        row = fallback[0];
+        inboxKind = kind === "service" ? "service" : "sales";
+        break;
+      }
+    }
+  } else {
+    const hit = unique.find(
+      (address) =>
+        address === String(row.inbound_email || "").toLowerCase() ||
+        address === String(row.service_inbound_email || "").toLowerCase() ||
+        /^service_/i.test(address)
+    );
+    inboxKind =
+      hit &&
+      (hit === String(row.service_inbound_email || "").toLowerCase() || /^service_/i.test(hit))
+        ? "service"
+        : "sales";
+  }
+
+  if (!row) return null;
+  row.inboxKind = inboxKind;
+  return row;
 }
 
 async function claimMessage(messageId, dealershipId, kind) {
@@ -99,6 +162,8 @@ async function saveLead(dealer, fields, source) {
     vehicle: fields.vehicle || null,
     dealershipId: dealer.id,
     source,
+    providerSource: fields.providerSource || null,
+    providerLeadId: fields.providerLeadId || null,
     pipeline: "DEALERSHIP",
     status: "NEW",
     score: 50,
@@ -123,6 +188,8 @@ async function saveVehicle(dealer, row) {
   const trim = cell(row, "trim");
   const color = cell(row, "color");
   const price = Number(String(cell(row, "price")).replace(/[^0-9.]/g, "")) || 0;
+  const minPriceRaw = cell(row, "min_price", "floor_price", "floor");
+  const minPrice = minPriceRaw ? Number(String(minPriceRaw).replace(/[^0-9.]/g, "")) : null;
   const mileageRaw = cell(row, "mileage", "miles");
   const mileage = mileageRaw ? Number(String(mileageRaw).replace(/[^0-9]/g, "")) : null;
   const stockNumber = cell(row, "stock_number", "stock");
@@ -140,7 +207,8 @@ async function saveVehicle(dealer, row) {
     mileage: Number.isFinite(mileage) ? mileage : existing?.mileage ?? null,
     vehicle,
     price: price > 0 ? price : existing?.price || 0,
-    status: existing?.status || "LIVE",
+    minPrice: Number.isFinite(minPrice) && minPrice > 0 ? minPrice : existing?.minPrice ?? null,
+    status: existing?.status === "SOLD" ? "LIVE" : existing?.status || "LIVE",
   };
   if (existing && existing.dealershipId === dealer.id) {
     await MerchandisingVehicle.update(existing.id, payload);
@@ -222,12 +290,30 @@ async function saveCsvLead(dealer, row) {
   return "created";
 }
 
+async function saveSoldRow(dealer, row) {
+  const phone = normalizePhone(cell(row, "buyer_phone", "phone", "customer_phone"));
+  const vin = cell(row, "vin").toUpperCase();
+  const stock = cell(row, "stock_number", "stock");
+  const soldDate = sqlDate(cell(row, "sold_date", "sale_date", "date"));
+  if (!phone && !vin && !stock) return "skipped";
+  if (phone) {
+    await markBuyerSold(dealer.id, phone);
+    await optOutPhone(dealer.id, phone);
+  }
+  if (vin || stock) {
+    await markVehicleSold(dealer.id, vin || stock);
+  }
+  if (!soldDate && !phone && !vin && !stock) return "skipped";
+  return "sold";
+}
+
 async function processCsv(dealer, files) {
   const counts = {
     cars: 0,
     leadsCreated: 0,
     leadsUpdated: 0,
     service: 0,
+    sold: 0,
     skipped: 0,
     quarantined: 0,
     duplicateFiles: 0,
@@ -255,13 +341,31 @@ async function processCsv(dealer, files) {
         counts.quarantined += Number(secure.quarantined) || 0;
         counts.batches.push(secure.batchId);
       }
+      for (const row of rows) {
+        if (rowBucket(kind, row) === "inventory" || kind === "inventory") {
+          await saveVehicle(dealer, row);
+        }
+      }
       if (kind === "inventory") continue;
+    }
+
+    if (kind === "sold") {
+      for (const row of rows) {
+        const outcome = await saveSoldRow(dealer, row);
+        if (outcome === "sold") counts.sold += 1;
+        else counts.skipped += 1;
+      }
+      continue;
     }
 
     for (const row of rows) {
       const bucket = rowBucket(kind, row);
       if (bucket === "inventory") continue;
-      if (bucket === "leads") {
+      if (bucket === "sold") {
+        const outcome = await saveSoldRow(dealer, row);
+        if (outcome === "sold") counts.sold += 1;
+        else counts.skipped += 1;
+      } else if (bucket === "leads") {
         const outcome = await saveCsvLead(dealer, row);
         if (outcome === "created") counts.leadsCreated += 1;
         else if (outcome === "updated") counts.leadsUpdated += 1;
@@ -332,33 +436,65 @@ async function inventoryLines(dealershipId) {
 
 async function processXml(dealer, mail, xml) {
   const parsed = parseXmlLead(xml);
-  const saved = await saveLead(dealer, parsed, sourceLabel(mail));
-  if (saved.dropped) return result("duplicate", { leadId: saved.leadId });
+  const email = parsed.email || buyerEmail(mail);
+  const source = parsed.providerSource || sourceLabel(mail);
+  const saved = await saveLead(
+    dealer,
+    {
+      ...parsed,
+      email,
+      providerSource: parsed.providerSource || (source !== "Email" ? source : ""),
+      providerLeadId: parsed.providerLeadId || "",
+    },
+    source
+  );
+  if (saved.dropped) {
+    if (parsed.providerSource || parsed.providerLeadId) {
+      const existing = await Lead.findById(saved.leadId);
+      if (existing) {
+        await Lead.update(existing.id, {
+          ...existing,
+          providerSource: parsed.providerSource || existing.providerSource,
+          providerLeadId: parsed.providerLeadId || existing.providerLeadId,
+        });
+      }
+    }
+    return result("duplicate", { leadId: saved.leadId });
+  }
   await addThread(saved.leadId, "CUSTOMER", mail.text || `${parsed.name} asked about ${parsed.vehicle || "a car"}.`);
   const kind = noticeKind(mail);
-  const mailed = await emailManager(dealer, kind, { ...parsed, source: sourceLabel(mail) });
-  return result("xml_lead", { leadId: saved.leadId, source: sourceLabel(mail), managerEmailSent: Boolean(mailed.sent) });
+  const mailed = await emailManager(dealer, kind, { ...parsed, email, source });
+  return result("xml_lead", {
+    leadId: saved.leadId,
+    source,
+    providerLeadId: parsed.providerLeadId || null,
+    managerEmailSent: Boolean(mailed.sent),
+  });
 }
 
 async function processPlain(dealer, mail) {
-  const fromEmail = extractEmails(mail.from)[0] || "";
+  const fromEmail = buyerEmail(mail);
   const extracted = await askModel(
-    'Extract a car-dealership email. Return JSON: {"kind":"spam|lead|question","name":"","phone":"","email":"","vehicle":"","appointment":"","dealSheet":false}. ' +
+    'Extract a car-dealership email. Return JSON: {"kind":"spam|lead|question","name":"","phone":"","email":"","vehicle":"","appointment":"","providerSource":"","providerLeadId":"","dealSheet":false}. ' +
       "kind spam means a newsletter, ad, or anything that is not a real buyer. " +
-      "kind question means they ask about price or whether a car is available. " +
+      "kind question means they ask about price, availability, or booking help. " +
       "kind lead means they want to buy or left contact about a car. " +
-      "appointment is the time they asked to come in, or empty. dealSheet is true only when the email is a deal sheet. " +
-      "Do not invent a phone or email.",
-    `From: ${mail.from}\nSubject: ${mail.subject}\n\n${mail.text}`
+      "If they ask to book a visit, test drive, or appointment, put the requested time in appointment as clearly as possible (include weekday/date and time when given). " +
+      "providerSource and providerLeadId are the original portal name and lead id when present (CarGurus, AutoTrader). " +
+      "dealSheet is true only when the email is a deal sheet. Do not invent a phone or email.",
+    `From: ${mail.from}\nReply-To: ${mail.replyTo || ""}\nSubject: ${mail.subject}\n\n${mail.text}`
   );
   const kind = String(extracted?.kind || "").toLowerCase();
   if (kind === "spam") return result("spam");
+  const labeled = sourceLabel(mail);
   const fields = {
     name: extracted?.name || "",
     phone: extracted?.phone || "",
     email: extracted?.email || fromEmail,
     vehicle: extracted?.vehicle || "",
     appointment: extracted?.appointment || "",
+    providerSource: extracted?.providerSource || (labeled !== "Email" ? labeled : ""),
+    providerLeadId: extracted?.providerLeadId || "",
     dealSheet: Boolean(extracted?.dealSheet),
     notes: mail.subject || null,
   };
@@ -368,9 +504,22 @@ async function processPlain(dealer, mail) {
     fields.vehicle = mail.subject || "";
   }
   if (!normalizePhone(fields.phone) && !fields.email) return result("needs_ai");
-  if (kind === "question" || (!kind && String(mail.text || "").includes("?"))) {
-    return answerQuestion(dealer, mail, fields);
+
+  const recent = await findRecentLead(
+    dealer.id,
+    normalizePhone(fields.phone),
+    fields.email || fromEmail
+  );
+  const wantsReply =
+    kind === "question" ||
+    Boolean(recent) ||
+    wantsAppointment(mail, fields) ||
+    (!kind && String(mail.text || "").includes("?"));
+
+  if (wantsReply) {
+    return answerQuestion(dealer, mail, fields, { existingLeadId: recent?.id || null });
   }
+
   const saved = await saveLead(dealer, fields, sourceLabel(mail));
   if (saved.dropped) return result("duplicate", { leadId: saved.leadId });
   await addThread(saved.leadId, "CUSTOMER", mail.text || mail.subject);
@@ -383,13 +532,20 @@ async function processPlain(dealer, mail) {
   });
 }
 
-async function answerQuestion(dealer, mail, fields) {
-  const fromEmail = extractEmails(mail.from)[0] || fields.email || "";
-  const recent = await findRecentLead(dealer.id, normalizePhone(fields.phone), fromEmail);
-  let leadId = recent?.id || null;
+async function answerQuestion(dealer, mail, fields, options = {}) {
+  const fromEmail = buyerEmail(mail) || fields.email || "";
+  let leadId = options.existingLeadId || null;
+  if (!leadId) {
+    const recent = await findRecentLead(dealer.id, normalizePhone(fields.phone), fromEmail);
+    leadId = recent?.id || null;
+  }
   let created = false;
   if (!leadId) {
-    const saved = await saveLead(dealer, { ...fields, email: fromEmail }, sourceLabel(mail));
+    const saved = await saveLead(
+      dealer,
+      { ...fields, email: fromEmail },
+      fields.providerSource || sourceLabel(mail)
+    );
     leadId = saved.leadId;
     created = !saved.dropped;
   }
@@ -398,12 +554,45 @@ async function answerQuestion(dealer, mail, fields) {
     await emailManager(dealer, kind, { ...fields, email: fromEmail, source: sourceLabel(mail) });
   }
   await addThread(leadId, "CUSTOMER", mail.text || mail.subject);
+
+  let history = "";
+  try {
+    const messages = await Conversation.listByLead(leadId);
+    history = (messages || [])
+      .slice(-12)
+      .map((item) => `${item.senderType}: ${item.message}`)
+      .join("\n");
+  } catch (err) {
+    console.error("[EMAIL] Thread load failed:", err.message);
+  }
+
+  let booking = null;
+  if (wantsAppointment(mail, fields)) {
+    try {
+      booking = await bookEmailAppointment({
+        dealer,
+        leadId,
+        mail,
+        fields,
+        askModel,
+      });
+    } catch (err) {
+      console.error("[EMAIL] Appointment booking failed:", err.message);
+    }
+  }
+
   const cars = await inventoryLines(dealer.id);
+  const bookingBlock = booking?.prompt
+    ? `\nAppointment booking result:\n${booking.prompt}\n`
+    : "";
   const reply = await askModel(
     "You reply to a car shopper by email for one dealership. Return JSON {\"reply\":\"\"}. " +
-      "Use only the inventory list. If the car is not listed, say it is not on the list. " +
-      "Do not invent a price. Keep it under 80 words. Plain text.",
-    `Dealership: ${dealer.name}\nInventory:\n${cars}\n\nCustomer:\n${mail.text}`
+      "Use the prior thread, inventory list, and appointment booking result. Continue naturally. " +
+      "If an appointment was booked, confirm that exact date and time. " +
+      "If the requested time is taken or outside hours, explain that and offer only the free times listed. " +
+      "If the car is not listed, say it is not on the list and offer to help with other cars. " +
+      "Do not invent prices or invent appointment times that are not listed. Keep it under 90 words. Plain text.",
+    `Dealership: ${dealer.name}\nInventory:\n${cars}\n${bookingBlock}\nPrior thread:\n${history || "none"}\n\nLatest customer email:\n${mail.text}`
   );
   const text = String(reply?.reply || "").trim();
   if (!text) return result("question_saved", { leadId, replySent: false });
@@ -423,6 +612,10 @@ async function answerQuestion(dealer, mail, fields) {
     leadId,
     replySent: Boolean(sent.sent),
     from: replyFrom,
+    appointmentBooked: Boolean(booking?.booked),
+    appointment: booking?.booked
+      ? { date: booking.date, time: booking.time, label: booking.label }
+      : null,
   });
 }
 
@@ -438,6 +631,10 @@ async function handleEmailWebhook(req) {
   }
 
   const mail = normalizeInbound(req.body);
+  if (isAutoReplyMail(mail)) {
+    return result("ignored", { reason: "auto_reply" });
+  }
+
   const dealer = await findDealer(extractEmails(mail.to));
   if (!dealer) return result("ignored", { reason: "No dealership for that address" });
 
@@ -448,11 +645,22 @@ async function handleEmailWebhook(req) {
 
   const csvFiles = mail.attachments.filter((file) => isCsvAttachment(file) || csvKind(rowsToObjects(file.text)) !== "unknown");
   const xmlFile = mail.attachments.find((file) => isXmlAttachment(file) || isXmlText(file.text));
-  const kind = csvFiles.length ? "csv" : xmlFile || isXmlText(mail.text) ? "xml" : "email";
+  const kind =
+    dealer.inboxKind === "service"
+      ? "service"
+      : csvFiles.length
+        ? "csv"
+        : xmlFile || isXmlText(mail.text)
+          ? "xml"
+          : "email";
   const claimed = await claimMessage(mail.messageId, dealer.id, kind);
   if (!claimed) return result("already_processed");
 
   try {
+    if (dealer.inboxKind === "service") {
+      const outcome = await processServiceCheckIn(dealer, mail, askModel);
+      return result(outcome.action, outcome);
+    }
     if (csvFiles.length) {
       const counts = await processCsv(dealer, csvFiles);
       return result("csv", counts);

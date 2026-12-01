@@ -376,4 +376,7 @@ module.exports = {
   rememberOfferedFromReply,
   salesPromptBlock,
   slotLabel,
+  listOpenSlots,
+  extractRequestedSlot,
+  findHost,
 };

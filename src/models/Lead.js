@@ -42,6 +42,8 @@ function mapRow(row) {
     salespersonId: row.salesperson_id || null,
     salesperson: row.salesperson_name || "Unassigned",
     source: row.source || "",
+    providerSource: row.provider_source || "",
+    providerLeadId: row.provider_lead_id || "",
     pipeline: row.pipeline,
     notes: row.notes || "",
     onLot: Boolean(Number(row.on_lot)),
@@ -205,8 +207,8 @@ async function create(data) {
     `INSERT INTO leads
       (id, customer_name, customer_phone, customer_email, vehicle, trade_in, budget, timeline,
        location, financing, score, tier, status, dealership_id, salesperson_id,
-       source, pipeline, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       source, provider_source, provider_lead_id, pipeline, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       data.customerName,
@@ -224,6 +226,8 @@ async function create(data) {
       data.dealershipId || null,
       data.salespersonId || null,
       data.source || null,
+      data.providerSource || null,
+      data.providerLeadId || null,
       data.pipeline || "MODEL 31",
       data.notes || null,
     ]
@@ -232,6 +236,7 @@ async function create(data) {
 }
 
 async function update(id, data) {
+  const existing = await findById(id);
   await pool.query(
     `UPDATE leads SET
       customer_name = ?,
@@ -249,6 +254,8 @@ async function update(id, data) {
       dealership_id = ?,
       salesperson_id = ?,
       source = ?,
+      provider_source = ?,
+      provider_lead_id = ?,
       pipeline = ?,
       notes = ?
      WHERE id = ?`,
@@ -268,6 +275,12 @@ async function update(id, data) {
       data.dealershipId || null,
       data.salespersonId || null,
       data.source || null,
+      data.providerSource !== undefined
+        ? data.providerSource || null
+        : existing?.providerSource || null,
+      data.providerLeadId !== undefined
+        ? data.providerLeadId || null
+        : existing?.providerLeadId || null,
       data.pipeline || "MODEL 31",
       data.notes || null,
       id,

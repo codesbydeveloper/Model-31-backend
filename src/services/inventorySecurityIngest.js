@@ -77,7 +77,8 @@ async function activateVersion(dealershipId, version) {
     mileage: version.mileage ?? existing?.mileage ?? null,
     vehicle: vehicleName || existing?.vehicle || version.vin,
     price: Number(version.price) || existing?.price || 0,
-    status: existing?.status || "LIVE",
+    minPrice: existing?.minPrice ?? null,
+    status: existing?.status === "SOLD" ? "LIVE" : existing?.status || "LIVE",
   };
   if (existing && existing.dealershipId === dealershipId) {
     await MerchandisingVehicle.update(existing.id, payload);

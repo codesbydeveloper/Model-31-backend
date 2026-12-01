@@ -23,6 +23,51 @@ function inboundAddress(dealershipId) {
   return `${local}@${inboundDomain()}`;
 }
 
+function serviceInboundAddress(dealershipId) {
+  const local = `service_${String(dealershipId || "")}`
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, "")
+    .slice(0, 64);
+  return `${local}@${inboundDomain()}`;
+}
+
+function cleanInboundEmail(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/^\/+/, "");
+}
+
+function readCrmAdfEmail(body) {
+  const raw = body.crmAdfEmail !== undefined ? body.crmAdfEmail : body.crm_adf_email;
+  return String(raw || "").trim().toLowerCase();
+}
+
+function readAlertPhones(body, managerMobile) {
+  const raw =
+    body.salesAlertPhones !== undefined
+      ? body.salesAlertPhones
+      : body.sales_alert_phones !== undefined
+        ? body.sales_alert_phones
+        : null;
+  const list = [];
+  const manager = normalizePhone(managerMobile);
+  if (manager) list.push(manager);
+  if (raw == null) return JSON.stringify([...new Set(list)]);
+  const items = Array.isArray(raw)
+    ? raw
+    : String(raw)
+        .split(/[,;\s]+/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+  items.forEach((item) => {
+    const phone = normalizePhone(item);
+    if (phone) list.push(phone);
+  });
+  return JSON.stringify([...new Set(list)]);
+}
+
 function readName(body) {
   return String(body.name || body.dealershipName || "").trim();
 }
@@ -46,7 +91,10 @@ function publicOnboard(row, welcome) {
   return {
     planType: row.plan_type,
     emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
-    inboundEmail: row.inbound_email,
+    inboundEmail: cleanInboundEmail(row.inbound_email),
+    serviceInboundEmail: cleanInboundEmail(row.service_inbound_email),
+    crmAdfEmail: row.crm_adf_email || "",
+    salesAlertPhones: row.sales_alert_phones || "",
     dealershipName: row.name,
     managerMobile: row.sms_manager_mobile || "",
     managerEmail: row.sms_manager_email || "",
@@ -62,8 +110,9 @@ function publicOnboard(row, welcome) {
 
 async function loadDealer(dealershipId) {
   const [rows] = await pool.query(
-    `SELECT id, name, plan_type, email_ai_enabled, inbound_email, signup_at, last_synced_at,
-            sms_manager_mobile, sms_manager_email, sms_provider, sms_phone_number, sms_status
+    `SELECT id, name, plan_type, email_ai_enabled, inbound_email, service_inbound_email,
+            signup_at, last_synced_at, sms_manager_mobile, sms_manager_email, crm_adf_email,
+            sales_alert_phones, sms_provider, sms_phone_number, sms_status
      FROM dealerships
      WHERE id = ?
      LIMIT 1`,
@@ -72,13 +121,16 @@ async function loadDealer(dealershipId) {
   return rows[0] || null;
 }
 
-function welcomeText(address) {
+function welcomeText(address, serviceAddress) {
   return [
     "This is your Model 31 address.",
     "",
     address,
     "",
-    "Paste it on CarGurus and in your CRM.",
+    "Service check-ins:",
+    serviceAddress,
+    "",
+    "Paste the sales address on CarGurus and in your CRM.",
     "Texting stays off until you add Twilio.",
   ].join("\n");
 }
@@ -90,7 +142,10 @@ async function getEmailAi(dealershipId) {
   return {
     planType: current.plan_type || null,
     emailAiEnabled: Boolean(Number(current.email_ai_enabled)),
-    inboundEmail: current.inbound_email || "",
+    inboundEmail: cleanInboundEmail(current.inbound_email),
+    serviceInboundEmail: cleanInboundEmail(current.service_inbound_email),
+    crmAdfEmail: current.crm_adf_email || "",
+    salesAlertPhones: current.sales_alert_phones || "",
     dealershipName: current.name || "",
     managerMobile: current.sms_manager_mobile || "",
     managerEmail: current.sms_manager_email || "",
@@ -125,7 +180,15 @@ async function onboardEmailOnly(dealershipId, body = {}) {
     throw new AppError("Manager email must be a valid email address", 400);
   }
 
-  const address = current.inbound_email || inboundAddress(current.id);
+  const crmAdfEmail = readCrmAdfEmail(body);
+  if (crmAdfEmail && (crmAdfEmail.length > 191 || !EMAIL_PATTERN.test(crmAdfEmail))) {
+    throw new AppError("CRM ADF email must be a valid email address", 400);
+  }
+
+  const address = cleanInboundEmail(current.inbound_email) || inboundAddress(current.id);
+  const serviceAddress =
+    cleanInboundEmail(current.service_inbound_email) || serviceInboundAddress(current.id);
+  const salesAlertPhones = readAlertPhones(body, managerMobile);
 
   try {
     await pool.query(
@@ -133,17 +196,29 @@ async function onboardEmailOnly(dealershipId, body = {}) {
        SET name = ?,
            sms_manager_mobile = ?,
            sms_manager_email = ?,
+           sales_alert_phones = ?,
+           crm_adf_email = ?,
            plan_type = 'email_only',
            email_ai_enabled = 1,
            inbound_email = ?,
+           service_inbound_email = ?,
            signup_at = COALESCE(signup_at, UTC_TIMESTAMP())
        WHERE id = ?`,
-      [name, managerMobile, managerEmail, address, current.id]
+      [
+        name,
+        managerMobile,
+        managerEmail,
+        salesAlertPhones,
+        crmAdfEmail || null,
+        address,
+        serviceAddress,
+        current.id,
+      ]
     );
   } catch (err) {
     if (err.code === "ER_DUP_ENTRY") {
       const detail = String(err.message || "");
-      if (detail.includes("inbound_email")) {
+      if (detail.includes("inbound_email") || detail.includes("service_inbound_email")) {
         throw new AppError("That inbox address is already used", 409);
       }
       throw new AppError("That dealership name is already used", 409);
@@ -155,10 +230,16 @@ async function onboardEmailOnly(dealershipId, body = {}) {
   const welcome = await sendTextEmail({
     to: managerEmail,
     subject: "Your Model 31 email address",
-    text: welcomeText(saved.inbound_email),
+    text: welcomeText(saved.inbound_email, saved.service_inbound_email),
   });
 
   return publicOnboard(saved, welcome);
 }
 
-module.exports = { getEmailAi, onboardEmailOnly, inboundAddress };
+module.exports = {
+  getEmailAi,
+  onboardEmailOnly,
+  inboundAddress,
+  serviceInboundAddress,
+  cleanInboundEmail,
+};

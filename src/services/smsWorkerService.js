@@ -11,20 +11,21 @@ const {
 } = require("../utils/aiSalesTalk");
 const { prepareSmsSalesTurn, rememberOfferedFromReply, salesPromptBlock } = require("./smsSalesFlow");
 const { handleHereArrival } = require("./smsHereService");
+const { handleManagerSold, parseSoldTarget } = require("./smsSoldCommandService");
 
 let running = false;
 
 function keywordOf(text) {
-  const word = String(text || "")
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z]/g, "");
+  const raw = String(text || "").trim();
+  const word = raw.toUpperCase().replace(/[^A-Z]/g, "");
   if (["STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"].includes(word)) return "STOP";
   if (["HELP", "INFO"].includes(word)) return "HELP";
   if (["START", "UNSTOP"].includes(word)) return "START";
-  if (["HERE", "IMHERE", "IAMHERE", "HERENOW"].includes(word)) return "HERE";
-  const first = String(text || "")
-    .trim()
+  if (parseSoldTarget(raw)) return "SOLD";
+  if (/^(i'?m\s+)?here\b[!.]*$/i.test(raw) || ["HERE", "IMHERE", "IAMHERE", "HERENOW"].includes(word)) {
+    return "HERE";
+  }
+  const first = raw
     .split(/\s+/)[0]
     .toUpperCase()
     .replace(/[^A-Z]/g, "");
@@ -64,7 +65,8 @@ async function mark(id, status, lastError = null, sendAfter = null) {
 async function loadAccount(dealershipId) {
   const [rows] = await pool.query(
     `SELECT id, name, timezone, sms_provider, sms_account_sid, sms_auth_token,
-            sms_phone_number, sms_manager_mobile, sms_manager_email, sms_profile_id, sms_status
+            sms_phone_number, sms_manager_mobile, sales_alert_phones, sms_manager_email,
+            crm_adf_email, inbound_email, sms_profile_id, sms_status
      FROM dealerships
      WHERE id = ?
      LIMIT 1`,
@@ -82,7 +84,10 @@ async function loadAccount(dealershipId) {
     authToken: decryptToken(row.sms_auth_token),
     phoneNumber: row.sms_phone_number,
     managerMobile: row.sms_manager_mobile || "",
+    salesAlertPhones: row.sales_alert_phones || "",
     managerEmail: row.sms_manager_email || "",
+    crmAdfEmail: row.crm_adf_email || "",
+    inboundEmail: row.inbound_email || "",
     carrierProfileId: row.sms_profile_id || null,
     paused: String(row.sms_status || "CONNECTED").toUpperCase() === "DISCONNECTED",
   };
@@ -116,6 +121,7 @@ async function inventoryLines(dealershipId) {
       `SELECT year, make, model, trim, mileage, color, vin, stock_number, vehicle, price, min_price
        FROM merchandising_vehicles
        WHERE dealership_id = ?
+         AND status = 'LIVE'
        ORDER BY updated_at DESC
        LIMIT 30`,
       [dealershipId]
@@ -268,6 +274,15 @@ async function processOne() {
         `You are subscribed to texts from ${name} again. Reply STOP to unsubscribe.`
       );
       return true;
+    }
+
+    if (keyword === "SOLD") {
+      const sold = await handleManagerSold({ message, account });
+      if (sold?.handled) {
+        await sendAndRecord(message, account, sold.reply);
+        console.log(`[SOLD] Manager command handled for message ${message.id}.`);
+        return true;
+      }
     }
 
     if (keyword === "HERE") {

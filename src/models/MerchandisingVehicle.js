@@ -5,12 +5,14 @@ const STATUS_LABELS = {
   NEEDS_PHOTOS: "Needs Photos",
   PROCESSED: "Processed",
   LIVE: "Live",
+  SOLD: "Sold",
 };
 
 const STATUS_ALIASES = {
   NEEDS_PHOTOS: "NEEDS_PHOTOS",
   PROCESSED: "PROCESSED",
   LIVE: "LIVE",
+  SOLD: "SOLD",
   "NEEDS PHOTOS": "NEEDS_PHOTOS",
 };
 

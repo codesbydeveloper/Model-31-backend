@@ -47,7 +47,7 @@ function storedStatus(value) {
   if (merchandising) return merchandising;
   const alias = STATUS_ALIASES[raw.toUpperCase()];
   if (alias) return alias;
-  if (raw.toUpperCase() === "SOLD") return null;
+  if (raw.toUpperCase() === "SOLD") return "SOLD";
   return raw;
 }
 
