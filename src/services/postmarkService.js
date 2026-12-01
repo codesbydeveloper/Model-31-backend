@@ -1,7 +1,17 @@
+function defaultFromAddress() {
+  const from = String(process.env.POSTMARK_FROM || "").trim();
+  if (from) return from;
+  const domain = String(process.env.POSTMARK_FROM_DOMAIN || process.env.EMAIL_AI_DOMAIN || "")
+    .trim()
+    .replace(/^@/, "");
+  if (domain) return `noreply@${domain}`;
+  return "";
+}
+
 function postmarkConfig() {
   const token = String(process.env.POSTMARK_SERVER_TOKEN || "").trim();
-  const from = String(process.env.POSTMARK_FROM || "").trim();
-  return { token, from, ready: Boolean(token && from) };
+  const from = defaultFromAddress();
+  return { token, from, ready: Boolean(token) };
 }
 
 async function sendDealSheetEmail({ to, customerName, phone, sheet }) {
@@ -51,10 +61,15 @@ async function sendDealSheetEmail({ to, customerName, phone, sheet }) {
   }
 }
 
-async function sendTextEmail({ to, subject, text }) {
-  const { token, from, ready } = postmarkConfig();
+async function sendTextEmail({ to, subject, text, from: fromOverride }) {
+  const { token, from: fallbackFrom, ready } = postmarkConfig();
   if (!ready) {
     console.log("[EMAIL] Postmark is not in .env yet; skip email.");
+    return { sent: false, skipped: true };
+  }
+  const sender = String(fromOverride || fallbackFrom || "").trim();
+  if (!sender) {
+    console.log("[EMAIL] From address is missing; skip email.");
     return { sent: false, skipped: true };
   }
   const recipient = String(to || "").trim();
@@ -72,7 +87,7 @@ async function sendTextEmail({ to, subject, text }) {
         "X-Postmark-Server-Token": token,
       },
       body: JSON.stringify({
-        From: from,
+        From: sender,
         To: recipient,
         Subject: String(subject || "Model 31").slice(0, 200),
         TextBody: String(text || ""),
@@ -85,7 +100,7 @@ async function sendTextEmail({ to, subject, text }) {
       console.error("[EMAIL] Postmark failed:", data?.Message || data?.ErrorCode || response.status);
       return { sent: false, skipped: false };
     }
-    console.log(`[EMAIL] Sent to ${recipient}.`);
+    console.log(`[EMAIL] Sent from ${sender} to ${recipient}.`);
     return { sent: true, skipped: false };
   } catch (err) {
     console.error("[EMAIL] Postmark failed:", err.message);

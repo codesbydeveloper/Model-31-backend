@@ -408,12 +408,22 @@ async function answerQuestion(dealer, mail, fields) {
   const text = String(reply?.reply || "").trim();
   if (!text) return result("question_saved", { leadId, replySent: false });
   await addThread(leadId, "AI", text);
+  const replyFrom = String(dealer.inbound_email || "").trim();
+  if (!replyFrom) {
+    console.log("[EMAIL] Dealer inbound email is missing; skip AI reply send.");
+    return result("ai_reply", { leadId, replySent: false, reason: "missing_dealer_from" });
+  }
   const sent = await sendTextEmail({
     to: fromEmail,
+    from: replyFrom,
     subject: mail.subject ? `Re: ${mail.subject}` : `${dealer.name} inventory`,
     text,
   });
-  return result("ai_reply", { leadId, replySent: Boolean(sent.sent) });
+  return result("ai_reply", {
+    leadId,
+    replySent: Boolean(sent.sent),
+    from: replyFrom,
+  });
 }
 
 async function handleEmailWebhook(req) {
