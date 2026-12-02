@@ -138,6 +138,7 @@ async function getOverview(dealershipId, query = {}) {
       "color",
       "price",
       "min_price",
+      "image_url",
     ],
     soldColumns: ["buyer_name", "buyer_phone", "vin", "stock_number", "sold_date"],
   };
@@ -249,12 +250,13 @@ async function uploadInventory(dealershipId, file) {
       minPrice: Number.isFinite(minPrice) && minPrice > 0 ? minPrice : existing?.minPrice ?? null,
       status: existing?.status === "SOLD" ? "LIVE" : existing?.status || "LIVE",
     };
+    let savedVehicle = null;
     if (existing && existing.dealershipId === dealershipId) {
-      await MerchandisingVehicle.update(existing.id, payload);
+      savedVehicle = await MerchandisingVehicle.update(existing.id, payload);
       updated += 1;
     } else {
       try {
-        await MerchandisingVehicle.create(payload);
+        savedVehicle = await MerchandisingVehicle.create(payload);
         created += 1;
       } catch (err) {
         if (err.code === "ER_DUP_ENTRY") {
@@ -263,6 +265,10 @@ async function uploadInventory(dealershipId, file) {
         }
         throw err;
       }
+    }
+    const imageUrl = cell(row, "image_url", "image", "photo_url", "photo");
+    if (savedVehicle?.id && imageUrl) {
+      await MerchandisingVehicle.upsertPrimaryImage(savedVehicle.id, imageUrl);
     }
   }
 
@@ -489,10 +495,10 @@ const SAMPLE_LEADS_CSV =
   "Mary Lee,+13058885678,,Toyota RAV4,\n";
 
 const SAMPLE_INVENTORY_CSV =
-  "vin,stock_number,year,make,model,trim,mileage,color,price,min_price\n" +
-  "1HGCV1F3XPA000001,A1023,2023,Honda,Accord,LX,12500,Silver,24500,23000\n" +
-  "2T3P1RFV5PW000002,T2047,2024,Toyota,RAV4,XLE,8200,Blue,29800,28500\n" +
-  "3FA6P0H70ER000003,,2022,Ford,Fusion,,,White,18900,17500\n";
+  "vin,stock_number,year,make,model,trim,mileage,color,price,min_price,image_url\n" +
+  "1HGCV1F3XPA000001,A1023,2023,Honda,Accord,LX,12500,Silver,24500,23000,https://example.com/accord.jpg\n" +
+  "2T3P1RFV5PW000002,T2047,2024,Toyota,RAV4,XLE,8200,Blue,29800,28500,https://example.com/rav4.jpg\n" +
+  "3FA6P0H70ER000003,,2022,Ford,Fusion,,,White,18900,17500,https://example.com/fusion.jpg\n";
 
 const SAMPLE_SOLD_CSV =
   "buyer_name,buyer_phone,vin,sold_date\n" +

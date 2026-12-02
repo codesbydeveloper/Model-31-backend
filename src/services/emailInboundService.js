@@ -210,10 +210,15 @@ async function saveVehicle(dealer, row) {
     minPrice: Number.isFinite(minPrice) && minPrice > 0 ? minPrice : existing?.minPrice ?? null,
     status: existing?.status === "SOLD" ? "LIVE" : existing?.status || "LIVE",
   };
+  let savedVehicle = null;
   if (existing && existing.dealershipId === dealer.id) {
-    await MerchandisingVehicle.update(existing.id, payload);
+    savedVehicle = await MerchandisingVehicle.update(existing.id, payload);
   } else {
-    await MerchandisingVehicle.create(payload);
+    savedVehicle = await MerchandisingVehicle.create(payload);
+  }
+  const imageUrl = cell(row, "image_url", "image", "photo_url", "photo");
+  if (savedVehicle?.id && imageUrl) {
+    await MerchandisingVehicle.upsertPrimaryImage(savedVehicle.id, imageUrl);
   }
   return true;
 }

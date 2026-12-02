@@ -81,10 +81,9 @@ async function activateVersion(dealershipId, version) {
     status: existing?.status === "SOLD" ? "LIVE" : existing?.status || "LIVE",
   };
   if (existing && existing.dealershipId === dealershipId) {
-    await MerchandisingVehicle.update(existing.id, payload);
-  } else {
-    await MerchandisingVehicle.create(payload);
+    return MerchandisingVehicle.update(existing.id, payload);
   }
+  return MerchandisingVehicle.create(payload);
 }
 
 async function processSecureInventoryCsv({
@@ -160,6 +159,7 @@ async function processSecureInventoryCsv({
       let price = null;
       let mileage = null;
       let description = "";
+      let imageUrl = "";
 
       try {
         stockNumber = normalizeText(String(cell(row, "stocknumber", "stock_number", "stock") || ""), 50);
@@ -171,6 +171,7 @@ async function processSecureInventoryCsv({
         price = priceRaw === "" ? null : parseStrictNumber(String(priceRaw));
         const milesRaw = cell(row, "mileage", "miles");
         mileage = milesRaw === "" ? null : Number(String(milesRaw).replace(/[^0-9]/g, "")) || null;
+        imageUrl = normalizeText(String(cell(row, "image_url", "image", "photo_url", "photo") || ""), 500);
         const desc = cell(row, "description", "notes");
         if (desc) {
           const inspected = inspectUntrustedText(desc);
@@ -258,7 +259,10 @@ async function processSecureInventoryCsv({
         `SELECT * FROM inventory_versions WHERE batch_id = ? AND vin = ? LIMIT 1`,
         [batchId, vin]
       );
-      await activateVersion(dealershipId, versionRows[0]);
+      const activated = await activateVersion(dealershipId, versionRows[0]);
+      if (activated?.id && imageUrl) {
+        await MerchandisingVehicle.upsertPrimaryImage(activated.id, imageUrl);
+      }
       accepted += 1;
       await writeAudit({
         dealershipId,

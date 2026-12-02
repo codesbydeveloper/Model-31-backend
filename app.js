@@ -106,6 +106,7 @@ app.use("/api/buyer-personas", buyerPersonaRoutes);
 app.use("/api/scoring-rules", scoringRulesRoutes);
 app.use("/api/ai-configuration", aiConfigurationRoutes);
 app.use("/api/negotiation-templates", negotiationTemplateRoutes);
+app.use("/api/dealership", require("./src/routes/socialBillboardRoutes"));
 app.use("/api/dealership", dealershipPortalRoutes);
 app.use("/api/bdc", bdcPortalRoutes);
 app.use("/api/salesperson", salespersonPortalRoutes);

@@ -12,6 +12,11 @@ const {
 const { prepareSmsSalesTurn, rememberOfferedFromReply, salesPromptBlock } = require("./smsSalesFlow");
 const { handleHereArrival } = require("./smsHereService");
 const { handleManagerSold, parseSoldTarget } = require("./smsSoldCommandService");
+const {
+  parseInfoStock,
+  isVipText,
+  handleBillboardSms,
+} = require("./socialBillboardService");
 
 let running = false;
 
@@ -19,6 +24,8 @@ function keywordOf(text) {
   const raw = String(text || "").trim();
   const word = raw.toUpperCase().replace(/[^A-Z]/g, "");
   if (["STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"].includes(word)) return "STOP";
+  if (parseInfoStock(raw)) return "INFO";
+  if (isVipText(raw)) return "VIP";
   if (["HELP", "INFO"].includes(word)) return "HELP";
   if (["START", "UNSTOP"].includes(word)) return "START";
   if (parseSoldTarget(raw)) return "SOLD";
@@ -295,6 +302,15 @@ async function processOne() {
     if (await isOptedOut(account.dealershipId, message.from_number)) {
       await mark(message.id, "skipped", "Customer texted STOP");
       return true;
+    }
+
+    if (keyword === "INFO" || keyword === "VIP") {
+      const billboard = await handleBillboardSms({ message, account });
+      if (billboard?.handled) {
+        await sendAndRecord(message, account, billboard.reply);
+        console.log(`[BILLBOARD] ${billboard.kind} handled for message ${message.id}.`);
+        return true;
+      }
     }
 
     if (isQuietHours(account.timezone)) {

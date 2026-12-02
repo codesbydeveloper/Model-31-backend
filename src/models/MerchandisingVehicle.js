@@ -475,6 +475,55 @@ async function addImages(vehicleId, urls) {
   return clean;
 }
 
+async function addImageIfMissing(vehicleId, rawUrl) {
+  const url = String(rawUrl || "")
+    .split(/[|;]/)[0]
+    .trim()
+    .slice(0, 500);
+  if (!vehicleId || !/^https?:\/\//i.test(url)) return false;
+  const existing = await listImageUrls(vehicleId);
+  if (existing.includes(url)) return false;
+  await addImages(vehicleId, [url]);
+  return true;
+}
+
+async function upsertPrimaryImage(vehicleId, rawUrl) {
+  const url = String(rawUrl || "")
+    .split(/[|;]/)[0]
+    .trim()
+    .slice(0, 500);
+  if (!vehicleId || !/^https?:\/\//i.test(url)) return false;
+  await pool.query(
+    `UPDATE merchandising_vehicle_images SET sort_order = sort_order + 1 WHERE vehicle_id = ?`,
+    [vehicleId]
+  );
+  const [rows] = await pool.query(
+    `SELECT id FROM merchandising_vehicle_images WHERE vehicle_id = ? AND image_url = ? LIMIT 1`,
+    [vehicleId, url]
+  );
+  if (rows[0]) {
+    await pool.query(
+      `UPDATE merchandising_vehicle_images SET sort_order = 0 WHERE id = ?`,
+      [rows[0].id]
+    );
+  } else {
+    await pool.query(
+      `INSERT INTO merchandising_vehicle_images (id, vehicle_id, image_url, sort_order)
+       VALUES (?, ?, ?, 0)`,
+      [`img_${randomUUID().slice(0, 8)}`, vehicleId, url]
+    );
+  }
+  const [countRows] = await pool.query(
+    `SELECT COUNT(*) AS total FROM merchandising_vehicle_images WHERE vehicle_id = ?`,
+    [vehicleId]
+  );
+  await pool.query(
+    `UPDATE merchandising_vehicles SET photos_count = ? WHERE id = ?`,
+    [Number(countRows[0]?.total) || 0, vehicleId]
+  );
+  return true;
+}
+
 async function deleteImage(vehicleId, imageId) {
   const [rows] = await pool.query(
     `SELECT id, image_url
@@ -527,6 +576,8 @@ module.exports = {
   create,
   update,
   addImages,
+  addImageIfMissing,
+  upsertPrimaryImage,
   deleteImage,
   listImageUrls,
   deleteById,
