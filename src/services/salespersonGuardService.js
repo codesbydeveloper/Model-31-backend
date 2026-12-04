@@ -4,6 +4,7 @@ const Lead = require("../models/Lead");
 const AppError = require("../utils/AppError");
 const { routeLeadRealtime } = require("./routingEngineService");
 const { recordTimelineEvent } = require("./timelineService");
+const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 
 const DEAD_STATUSES = new Set(["LOST", "DEAD", "BAD_NUMBER", "CLOSED"]);
 const SLA_MINUTES = 5;
@@ -95,6 +96,14 @@ async function assertStatusChangeAllowed(leadId, newStatus) {
 }
 
 async function autoTextCustomer(lead) {
+  const guard = await tcpaConsentGuard({
+    dealershipId: lead.dealershipId,
+    leadId: lead.id,
+    phone: lead.customerPhone,
+    path: "followup_auto_text",
+  });
+  if (!guard.allowed) return guard;
+
   const message =
     "Model 31: We received your inquiry and a specialist will reach out shortly.";
   await pool.query(

@@ -3,6 +3,8 @@ const Lead = require("../models/Lead");
 const { normalizePhone } = require("../utils/smsPhone");
 const { decryptToken } = require("../utils/tokenCrypto");
 const { sendSms } = require("./smsCarrierService");
+const { tcpaConsentGuard } = require("./tcpaConsentGuard");
+const { withFirstSmsIntro, markFirstSmsSent } = require("./firstSmsService");
 const { sendTextEmail } = require("./postmarkService");
 const { parseXmlLead } = require("./emailInboundParse");
 
@@ -91,18 +93,45 @@ async function processServiceCheckIn(dealer, mail, askModel) {
     accountRow.sms_auth_token &&
     phone;
 
+  let smsGuard = null;
   if (canSms) {
-    await sendSms(
-      {
-        providerType: accountRow.sms_provider,
-        accountSid: accountRow.sms_account_sid,
-        authToken: decryptToken(accountRow.sms_auth_token),
-        phoneNumber: accountRow.sms_phone_number,
-        carrierProfileId: accountRow.sms_profile_id || null,
-      },
-      { to: phone, body: text }
-    );
-    return { action: "service_tradein_sms", leadId: lead.id, sent: true, channel: "sms" };
+    smsGuard = await tcpaConsentGuard({
+      dealershipId: dealer.id,
+      leadId: lead.id,
+      phone,
+      path: "service_tradein_sms",
+    });
+    if (smsGuard.allowed) {
+      // B8: first SMS to this number gets the legal-name + opt-out intro.
+      const intro = await withFirstSmsIntro({
+        dealershipId: dealer.id,
+        phone,
+        body: text,
+      });
+      await sendSms(
+        {
+          providerType: accountRow.sms_provider,
+          accountSid: accountRow.sms_account_sid,
+          authToken: decryptToken(accountRow.sms_auth_token),
+          phoneNumber: accountRow.sms_phone_number,
+          carrierProfileId: accountRow.sms_profile_id || null,
+        },
+        { to: phone, body: intro.body }
+      );
+      if (intro.first) await markFirstSmsSent(dealer.id, phone);
+      return { action: "service_tradein_sms", leadId: lead.id, sent: true, channel: "sms" };
+    }
+    if (!email) {
+      return {
+        action: "service_tradein_blocked",
+        leadId: lead.id,
+        sent: false,
+        channel: null,
+        tcpaAction: smsGuard.action,
+        tcpaReason: smsGuard.reason,
+        sendAfter: smsGuard.sendAfterSql || null,
+      };
+    }
   }
 
   if (email) {
@@ -117,6 +146,9 @@ async function processServiceCheckIn(dealer, mail, askModel) {
       leadId: lead.id,
       sent: Boolean(sent.sent),
       channel: "email",
+      ...(smsGuard
+        ? { smsBlocked: true, tcpaAction: smsGuard.action, tcpaReason: smsGuard.reason }
+        : {}),
     };
   }
 

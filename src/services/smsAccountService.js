@@ -22,6 +22,26 @@ function smsStatusOf(row) {
     : "CONNECTED";
 }
 
+const A2P_STATUSES = ["registered", "pending", "none"];
+
+function normalizeA2pStatus(value, fallback = "none") {
+  const status = String(value || "").trim().toLowerCase();
+  if (A2P_STATUSES.includes(status)) return status;
+  return fallback;
+}
+
+function tcpaFields(row) {
+  const legalName = String(row?.legal_name || "").trim();
+  const smsA2pStatus = normalizeA2pStatus(row?.sms_a2p_status, "none");
+  const previewName = legalName || String(row?.name || "").trim() || "your dealership";
+  return {
+    legalName,
+    smsA2pStatus,
+    a2pStatus: smsA2pStatus,
+    firstMessagePreview: `${previewName}: Hi, thanks for contacting us. Reply STOP to opt out`,
+  };
+}
+
 function publicAccount(row, extra = {}) {
   const status = smsStatusOf(row);
   const connected = status === "CONNECTED";
@@ -39,6 +59,7 @@ function publicAccount(row, extra = {}) {
     planType: row.plan_type || null,
     emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
     inboundEmail: row.inbound_email || "",
+    ...tcpaFields(row),
     status,
     connected,
     lastUpdated: row.updated_at || null,
@@ -52,15 +73,75 @@ function publicAccount(row, extra = {}) {
 
 async function loadRow(dealershipId) {
   const [rows] = await pool.query(
-    `SELECT id, name, timezone, plan_type, email_ai_enabled, inbound_email,
+    `SELECT id, name, legal_name, timezone, plan_type, email_ai_enabled, inbound_email,
             sms_provider, sms_account_sid, sms_auth_token,
-            sms_phone_number, sms_manager_mobile, sms_manager_email, sms_profile_id, sms_status, updated_at
+            sms_phone_number, sms_a2p_status, sms_manager_mobile, sms_manager_email, sms_profile_id, sms_status, updated_at
      FROM dealerships
      WHERE id = ?
      LIMIT 1`,
     [dealershipId]
   );
   return rows[0] || null;
+}
+
+function readLegalName(body, current) {
+  if (body.legalName === undefined && body.legal_name === undefined) {
+    return current?.legal_name == null ? null : String(current.legal_name).trim();
+  }
+  const raw = body.legalName !== undefined ? body.legalName : body.legal_name;
+  return String(raw || "").trim();
+}
+
+function readA2pStatus(body, current) {
+  if (
+    body.smsA2pStatus === undefined &&
+    body.sms_a2p_status === undefined &&
+    body.a2pStatus === undefined &&
+    body.a2p_status === undefined
+  ) {
+    return normalizeA2pStatus(current?.sms_a2p_status, "none");
+  }
+  const raw =
+    body.smsA2pStatus !== undefined
+      ? body.smsA2pStatus
+      : body.sms_a2p_status !== undefined
+        ? body.sms_a2p_status
+        : body.a2pStatus !== undefined
+          ? body.a2pStatus
+          : body.a2p_status;
+  const status = normalizeA2pStatus(raw, "");
+  if (!status) {
+    throw new AppError("smsA2pStatus must be registered, pending, or none", 400);
+  }
+  return status;
+}
+
+async function saveTcpaFields(dealershipId, body, current) {
+  const legalName = readLegalName(body, current);
+  if (legalName && legalName.length > 191) {
+    throw new AppError("Legal dealership name must be 191 characters or less", 400);
+  }
+  const smsA2pStatus = readA2pStatus(body, current);
+  await pool.query(
+    `UPDATE dealerships SET legal_name = ?, sms_a2p_status = ? WHERE id = ?`,
+    [legalName || null, smsA2pStatus, dealershipId]
+  );
+  const saved = await loadRow(dealershipId);
+  if (saved?.sms_provider && saved?.sms_phone_number) {
+    return publicAccount(saved, { message: "Legal name saved." });
+  }
+  return {
+    connected: false,
+    planType: saved.plan_type || null,
+    emailAiEnabled: Boolean(Number(saved.email_ai_enabled)),
+    inboundEmail: saved.inbound_email || "",
+    managerMobile: saved.sms_manager_mobile || "",
+    managerMobileLabel: ALERT_CELL_LABEL,
+    managerEmail: saved.sms_manager_email || "",
+    managerEmailLabel: ALERT_EMAIL_LABEL,
+    ...tcpaFields(saved),
+    message: "Legal name saved.",
+  };
 }
 
 function readManagerMobile(body, current) {
@@ -151,6 +232,7 @@ async function getSmsAccount(dealershipId) {
       managerMobileLabel: ALERT_CELL_LABEL,
       managerEmail: row.sms_manager_email || "",
       managerEmailLabel: ALERT_EMAIL_LABEL,
+      ...tcpaFields(row),
     };
   }
   return publicAccount(row);
@@ -159,6 +241,18 @@ async function getSmsAccount(dealershipId) {
 async function saveSmsAccount(dealershipId, body) {
   const current = await loadRow(dealershipId);
   if (!current) throw new AppError("Dealership not found", 404);
+
+  // Frontend Screen 1 saves legal name alone via PUT { legalName }.
+  const wantsSmsFields =
+    body.providerType !== undefined ||
+    body.accountSid !== undefined ||
+    body.phoneNumber !== undefined ||
+    body.authToken !== undefined;
+  if (!wantsSmsFields && (body.legalName !== undefined || body.legal_name !== undefined ||
+      body.smsA2pStatus !== undefined || body.sms_a2p_status !== undefined ||
+      body.a2pStatus !== undefined || body.a2p_status !== undefined)) {
+    return saveTcpaFields(dealershipId, body, current);
+  }
 
   const providerType = canonicalProvider(body.providerType);
   if (!providerType) {
@@ -213,6 +307,12 @@ async function saveSmsAccount(dealershipId, body) {
     throw new AppError("That phone number is already used by another dealership", 409);
   }
 
+  const legalName = readLegalName(body, current);
+  if (legalName && legalName.length > 191) {
+    throw new AppError("Legal dealership name must be 191 characters or less", 400);
+  }
+  const smsA2pStatus = readA2pStatus(body, current);
+
   await pool.query(
     `UPDATE dealerships
      SET sms_provider = ?,
@@ -224,7 +324,9 @@ async function saveSmsAccount(dealershipId, body) {
          sms_profile_id = ?,
          sms_status = 'CONNECTED',
          plan_type = 'full',
-         timezone = ?
+         timezone = ?,
+         legal_name = ?,
+         sms_a2p_status = ?
      WHERE id = ?`,
     [
       providerType,
@@ -235,6 +337,8 @@ async function saveSmsAccount(dealershipId, body) {
       managerEmail,
       carrierProfileId,
       timezone,
+      legalName || null,
+      smsA2pStatus,
       dealershipId,
     ]
   );

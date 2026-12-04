@@ -80,6 +80,110 @@ function fileText(file) {
   return file.buffer.toString("utf8");
 }
 
+function parseConsentStatus(raw) {
+  const value = String(raw || "").trim().toLowerCase();
+  if (!value) return null;
+  if (["1", "true", "yes", "y", "consented", "opt_in", "opted_in", "opt-in"].includes(value)) return 1;
+  if (["0", "false", "no", "n", "not_consented", "opt_out", "opted_out", "opt-out"].includes(value)) return 0;
+  return null;
+}
+
+function validDateParts(year, month, day) {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
+function formatMysqlDateTime(date) {
+  const pad = (value) => String(value).padStart(2, "0");
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  );
+}
+
+function parseConsentTimestamp(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return { ok: false, reason: "no consent", value: null };
+
+  let date = null;
+  let match = value.match(
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/
+  );
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = match[4] === undefined ? 0 : Number(match[4]);
+    const minute = match[5] === undefined ? 0 : Number(match[5]);
+    const second = match[6] === undefined ? 0 : Number(match[6]);
+    if (!validDateParts(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+      return { ok: false, reason: "invalid consent date", value: null };
+    }
+    date = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value) ? new Date(value) : new Date(year, month - 1, day, hour, minute, second);
+  } else {
+    match = value.match(
+      /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?$/i
+    );
+    if (!match) return { ok: false, reason: "invalid consent date", value: null };
+    const month = Number(match[1]);
+    const day = Number(match[2]);
+    const year = Number(match[3]);
+    let hour = match[4] === undefined ? 0 : Number(match[4]);
+    const minute = match[5] === undefined ? 0 : Number(match[5]);
+    const second = match[6] === undefined ? 0 : Number(match[6]);
+    const meridiem = String(match[7] || "").toUpperCase();
+    if (meridiem) {
+      if (hour < 1 || hour > 12) return { ok: false, reason: "invalid consent date", value: null };
+      if (meridiem === "PM" && hour < 12) hour += 12;
+      if (meridiem === "AM" && hour === 12) hour = 0;
+    }
+    if (!validDateParts(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+      return { ok: false, reason: "invalid consent date", value: null };
+    }
+    date = new Date(year, month - 1, day, hour, minute, second);
+  }
+
+  if (!date || Number.isNaN(date.getTime())) {
+    return { ok: false, reason: "invalid consent date", value: null };
+  }
+  if (date.getTime() > Date.now()) {
+    return { ok: false, reason: "consent date is in the future", value: null };
+  }
+  return { ok: true, reason: "", value: formatMysqlDateTime(date) };
+}
+
+function parseCsvConsent(row) {
+  const statusRaw = cell(row, "tcpa_consent_status", "consent_status", "tcpa_consent");
+  const timestampRaw = cell(row, "consent_timestamp", "consent_date", "consent_datetime");
+  const source = cell(row, "consent_source", "consent_method");
+  const signature = cell(row, "consent_ip_or_signature", "consent_ip", "consent_signature", "ip_or_signature");
+  const status = parseConsentStatus(statusRaw);
+  const timestamp = parseConsentTimestamp(timestampRaw);
+  const valid = status === 1 && timestamp.ok && Boolean(source) && Boolean(signature);
+
+  let reason = "";
+  if (!statusRaw && !timestampRaw && !source && !signature) reason = "no consent";
+  else if (status !== 1) reason = "no consent";
+  else if (!timestampRaw || !source || !signature) reason = "consent details incomplete";
+  else if (!timestamp.ok) reason = timestamp.reason;
+
+  return {
+    valid,
+    reason,
+    data: {
+      tcpaConsentStatus: valid ? 1 : 0,
+      consentTimestamp: valid ? timestamp.value : null,
+      consentSource: source || null,
+      consentIpOrSignature: signature || null,
+    },
+  };
+}
+
 function bdcLead(lead) {
   const sold = String(lead.status || "").toUpperCase() === "CLOSED";
   return {
@@ -151,8 +255,11 @@ async function uploadLeads(dealershipId, file) {
   let updated = 0;
   let skipped = 0;
   const errors = [];
+  const rowReport = [];
 
-  for (const row of rows) {
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    const rowNumber = index + 2;
     const name = cell(row, "name", "customer_name");
     const phone = normalizePhone(cell(row, "phone", "customer_phone"));
     const vehicle = cell(row, "vehicle_interest", "vehicle");
@@ -163,6 +270,7 @@ async function uploadLeads(dealershipId, file) {
     }
     const email = cell(row, "email", "customer_email");
     const tradeIn = cell(row, "trade_in", "tradein");
+    const consent = parseCsvConsent(row);
     const match = await Lead.findByPhone(dealershipId, phone);
     if (match) {
       await Lead.update(match.id, {
@@ -173,6 +281,7 @@ async function uploadLeads(dealershipId, file) {
         vehicle,
         tradeIn: tradeIn || match.tradeIn,
         source: match.source || "CSV",
+        ...consent.data,
       });
       updated += 1;
     } else {
@@ -188,8 +297,12 @@ async function uploadLeads(dealershipId, file) {
         status: "NEW",
         score: 50,
         tier: "Tier C",
+        ...consent.data,
       });
       created += 1;
+    }
+    if (!consent.valid) {
+      rowReport.push(`Row ${rowNumber}: ${consent.reason}, imported but texting blocked`);
     }
   }
 
@@ -200,6 +313,7 @@ async function uploadLeads(dealershipId, file) {
     updated,
     skipped,
     errors: errors.slice(0, 8),
+    rowReport,
     ...overview,
   };
 }
@@ -490,9 +604,9 @@ async function markSold(dealershipId, leadId) {
 }
 
 const SAMPLE_LEADS_CSV =
-  "name,phone,email,vehicle_interest,trade_in\n" +
-  "John Smith,+13057771234,john@gmail.com,Honda Accord,2015 Honda Civic\n" +
-  "Mary Lee,+13058885678,,Toyota RAV4,\n";
+  "name,phone,email,vehicle_interest,trade_in,tcpa_consent_status,consent_timestamp,consent_source,consent_ip_or_signature\n" +
+  "John Smith,+13057771234,john@gmail.com,Honda Accord,2015 Honda Civic,1,2026-11-20 10:30:00,web_form,203.0.113.10\n" +
+  "Mary Lee,+13058885678,,Toyota RAV4,,,,\n";
 
 const SAMPLE_INVENTORY_CSV =
   "vin,stock_number,year,make,model,trim,mileage,color,price,min_price,image_url\n" +

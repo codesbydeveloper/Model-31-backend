@@ -8,6 +8,7 @@ const pool = require("../config/database");
 const { randomUUID } = require("crypto");
 const AppError = require("../utils/AppError");
 const { assertStatusChangeAllowed } = require("./salespersonGuardService");
+const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 const { LEAD_STATUSES } = require("../utils/constants");
 
 async function assertOwnLead(leadId, salespersonId) {
@@ -307,17 +308,34 @@ async function getConversation(salespersonId, leadId) {
 }
 
 async function sendMessage(salespersonId, leadId, body) {
-  await assertOwnLead(leadId, salespersonId);
+  const lead = await assertOwnLead(leadId, salespersonId);
   if (!body.message || String(body.message).trim() === "") {
     throw new AppError("message is required", 400);
   }
   const text = String(body.message).trim();
+  const senderType = body.senderType || "STAFF";
   const { sendFacebookReplyToLead } = require("./facebookReplyService");
   const facebook = await sendFacebookReplyToLead(leadId, text);
   if (facebook.sent) return facebook.message;
+  if (senderType !== "CUSTOMER") {
+    const guard = await tcpaConsentGuard({
+      dealershipId: lead.dealershipId,
+      leadId: lead.id,
+      phone: lead.customerPhone,
+      path: "salesperson_portal_manual_send",
+    });
+    if (!guard.allowed) {
+      throw new AppError(
+        `Texting ${guard.action === "HOLD" ? "held" : "blocked"}: ${guard.reason}${
+          guard.sendAfterSql ? ` until ${guard.sendAfterSql} UTC` : ""
+        }`,
+        403
+      );
+    }
+  }
   return Conversation.createMessage({
     leadId,
-    senderType: body.senderType || "STAFF",
+    senderType,
     message: text,
   });
 }

@@ -44,6 +44,12 @@ function mapRow(row) {
     source: row.source || "",
     providerSource: row.provider_source || "",
     providerLeadId: row.provider_lead_id || "",
+    tcpaConsentStatus: Boolean(Number(row.tcpa_consent_status)),
+    consentTimestamp: row.consent_timestamp || null,
+    consentSource: row.consent_source || "",
+    consentIpOrSignature: row.consent_ip_or_signature || "",
+    optedOut: Boolean(Number(row.opted_out)),
+    timezone: row.timezone || "",
     pipeline: row.pipeline,
     notes: row.notes || "",
     onLot: Boolean(Number(row.on_lot)),
@@ -207,8 +213,9 @@ async function create(data) {
     `INSERT INTO leads
       (id, customer_name, customer_phone, customer_email, vehicle, trade_in, budget, timeline,
        location, financing, score, tier, status, dealership_id, salesperson_id,
-       source, provider_source, provider_lead_id, pipeline, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       source, provider_source, provider_lead_id, tcpa_consent_status, consent_timestamp,
+       consent_source, consent_ip_or_signature, pipeline, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       data.customerName,
@@ -228,6 +235,10 @@ async function create(data) {
       data.source || null,
       data.providerSource || null,
       data.providerLeadId || null,
+      data.tcpaConsentStatus ? 1 : 0,
+      data.consentTimestamp || null,
+      data.consentSource || null,
+      data.consentIpOrSignature || null,
       data.pipeline || "MODEL 31",
       data.notes || null,
     ]
@@ -256,6 +267,10 @@ async function update(id, data) {
       source = ?,
       provider_source = ?,
       provider_lead_id = ?,
+      tcpa_consent_status = ?,
+      consent_timestamp = ?,
+      consent_source = ?,
+      consent_ip_or_signature = ?,
       pipeline = ?,
       notes = ?
      WHERE id = ?`,
@@ -281,6 +296,22 @@ async function update(id, data) {
       data.providerLeadId !== undefined
         ? data.providerLeadId || null
         : existing?.providerLeadId || null,
+      data.tcpaConsentStatus !== undefined
+        ? data.tcpaConsentStatus
+          ? 1
+          : 0
+        : existing?.tcpaConsentStatus
+          ? 1
+          : 0,
+      data.consentTimestamp !== undefined
+        ? data.consentTimestamp || null
+        : existing?.consentTimestamp || null,
+      data.consentSource !== undefined
+        ? data.consentSource || null
+        : existing?.consentSource || null,
+      data.consentIpOrSignature !== undefined
+        ? data.consentIpOrSignature || null
+        : existing?.consentIpOrSignature || null,
       data.pipeline || "MODEL 31",
       data.notes || null,
       id,

@@ -3,6 +3,8 @@ const { decryptToken } = require("../utils/tokenCrypto");
 const { partsInZone } = require("../utils/dealerClock");
 const { sendSms } = require("./smsCarrierService");
 const { sendTextEmail } = require("./postmarkService");
+const { tcpaConsentGuard } = require("./tcpaConsentGuard");
+const { withFirstSmsIntro, markFirstSmsSent } = require("./firstSmsService");
 
 function messageFor(row) {
   const who = row.customer_name ? `Hi ${row.customer_name}, ` : "";
@@ -19,18 +21,35 @@ async function sendOne(row) {
     row.sms_auth_token &&
     row.phone;
   if (full) {
-    const authToken = decryptToken(row.sms_auth_token);
-    await sendSms(
-      {
-        providerType: row.sms_provider,
-        accountSid: row.sms_account_sid,
-        authToken,
-        phoneNumber: row.sms_phone_number,
-        carrierProfileId: row.sms_profile_id || null,
-      },
-      { to: row.phone, body: text }
-    );
-    return;
+    const guard = await tcpaConsentGuard({
+      dealershipId: row.dealership_id,
+      phone: row.phone,
+      path: "service_outreach_sms",
+    });
+    if (guard.allowed) {
+      // B8: first SMS to this number gets the legal-name + opt-out intro.
+      const intro = await withFirstSmsIntro({
+        dealershipId: row.dealership_id,
+        phone: row.phone,
+        body: text,
+      });
+      const authToken = decryptToken(row.sms_auth_token);
+      await sendSms(
+        {
+          providerType: row.sms_provider,
+          accountSid: row.sms_account_sid,
+          authToken,
+          phoneNumber: row.sms_phone_number,
+          carrierProfileId: row.sms_profile_id || null,
+        },
+        { to: row.phone, body: intro.body }
+      );
+      if (intro.first) await markFirstSmsSent(row.dealership_id, row.phone);
+      return;
+    }
+    if (!row.email) {
+      throw new Error(`TCPA_${guard.action}:${guard.reason}`);
+    }
   }
   if (row.email) {
     const sent = await sendTextEmail({
@@ -46,8 +65,8 @@ async function sendOne(row) {
 
 async function processServiceOutreach() {
   const [rows] = await pool.query(
-    `SELECT s.id, s.customer_name, s.phone, s.email, s.vehicle,
-            d.name AS dealer_name, d.plan_type, d.timezone, d.sms_status, d.sms_provider,
+    `SELECT s.id, s.dealership_id, s.customer_name, s.phone, s.email, s.vehicle,
+            d.id AS dealer_id, d.name AS dealer_name, d.plan_type, d.timezone, d.sms_status, d.sms_provider,
             d.sms_account_sid, d.sms_auth_token, d.sms_phone_number, d.sms_profile_id
      FROM email_service_contacts s
      JOIN dealerships d ON d.id = s.dealership_id
@@ -67,7 +86,12 @@ async function processServiceOutreach() {
       await pool.query(`UPDATE email_service_contacts SET outreach_status = 'sent' WHERE id = ?`, [row.id]);
     } catch (err) {
       console.error("[EMAIL] Service outreach failed:", err.message);
-      const status = String(err.message || "").includes("No phone") ? "skipped" : "failed";
+      const errorText = String(err.message || "");
+      const status = errorText.startsWith("TCPA_HOLD:")
+        ? "pending"
+        : errorText.startsWith("TCPA_") || errorText.includes("No phone")
+          ? "skipped"
+          : "failed";
       await pool.query(`UPDATE email_service_contacts SET outreach_status = ? WHERE id = ?`, [status, row.id]);
     }
   }

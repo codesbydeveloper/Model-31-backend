@@ -10,7 +10,7 @@ const Dealership = require("../models/Dealership");
 const pool = require("../config/database");
 const AppError = require("../utils/AppError");
 const { assertStatusChangeAllowed } = require("./salespersonGuardService");
-const { LEAD_STATUSES } = require("../utils/constants");
+const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 
 async function getDealershipContext(dealershipId) {
   const dealership = await Dealership.findById(dealershipId);
@@ -33,6 +33,7 @@ const QUALIFIED_STATUSES = [
   "ROUTED",
   "CLOSED",
 ];
+const DEALERSHIP_LEAD_STATUSES = ["NEW", "APPOINTMENT", "CLOSED"];
 const SOURCE_BUCKETS = ["Website", "Facebook", "Instagram", "WhatsApp", "Other"];
 
 function pad2(n) {
@@ -225,8 +226,11 @@ async function getLead(dealershipId, leadId) {
 async function setLeadStatus(dealershipId, leadId, status) {
   await assertLeadInDealership(leadId, dealershipId);
   await assertStatusChangeAllowed(leadId, status);
-  if (!LEAD_STATUSES.includes(status)) {
-    throw new AppError(`status must be one of: ${LEAD_STATUSES.join(", ")}`, 400);
+  if (!DEALERSHIP_LEAD_STATUSES.includes(status)) {
+    throw new AppError(
+      `status must be one of: ${DEALERSHIP_LEAD_STATUSES.join(", ")}`,
+      400
+    );
   }
   return Lead.updateStatus(leadId, status);
 }
@@ -272,7 +276,7 @@ async function getConversation(dealershipId, leadId, query = {}) {
 }
 
 async function sendMessage(dealershipId, leadId, body) {
-  await assertLeadInDealership(leadId, dealershipId);
+  const lead = await assertLeadInDealership(leadId, dealershipId);
   if (!body.message || String(body.message).trim() === "") {
     throw new AppError("message is required", 400);
   }
@@ -284,6 +288,22 @@ async function sendMessage(dealershipId, leadId, body) {
   const { sendFacebookReplyToLead } = require("./facebookReplyService");
   const facebook = await sendFacebookReplyToLead(leadId, text);
   if (facebook.sent) return facebook.message;
+  if (senderType !== "CUSTOMER") {
+    const guard = await tcpaConsentGuard({
+      dealershipId: lead.dealershipId,
+      leadId: lead.id,
+      phone: lead.customerPhone,
+      path: "dealership_portal_manual_send",
+    });
+    if (!guard.allowed) {
+      throw new AppError(
+        `Texting ${guard.action === "HOLD" ? "held" : "blocked"}: ${guard.reason}${
+          guard.sendAfterSql ? ` until ${guard.sendAfterSql} UTC` : ""
+        }`,
+        403
+      );
+    }
+  }
   const message = await Conversation.createMessage({
     leadId,
     senderType,

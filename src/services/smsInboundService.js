@@ -96,7 +96,7 @@ async function findDealerByPhone(phone) {
   return rows[0] || null;
 }
 
-async function findOrCreateLead(dealer, from) {
+async function findOrCreateLead(dealer, from, messageId) {
   const [rows] = await pool.query(
     `SELECT id FROM leads
      WHERE dealership_id = ? AND customer_phone = ?
@@ -105,7 +105,25 @@ async function findOrCreateLead(dealer, from) {
     [dealer.id, from]
   );
   if (rows[0]) {
-    await pool.query(`UPDATE leads SET updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [rows[0].id]);
+    await pool.query(
+      `UPDATE leads
+       SET tcpa_consent_status = 1,
+           consent_timestamp = CASE
+             WHEN tcpa_consent_status = 1 AND consent_timestamp IS NOT NULL THEN consent_timestamp
+             ELSE CURRENT_TIMESTAMP
+           END,
+           consent_source = CASE
+             WHEN tcpa_consent_status = 1 AND consent_source IS NOT NULL AND consent_source <> '' THEN consent_source
+             ELSE 'inbound_sms'
+           END,
+           consent_ip_or_signature = CASE
+             WHEN tcpa_consent_status = 1 AND consent_ip_or_signature IS NOT NULL AND consent_ip_or_signature <> '' THEN consent_ip_or_signature
+             ELSE ?
+           END,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [messageId || null, rows[0].id]
+    );
     return rows[0].id;
   }
   const lead = await Lead.create({
@@ -118,6 +136,10 @@ async function findOrCreateLead(dealer, from) {
     tier: "Tier C",
     dealershipId: dealer.id,
     notes: "Text message lead.",
+    tcpaConsentStatus: true,
+    consentTimestamp: new Date(),
+    consentSource: "inbound_sms",
+    consentIpOrSignature: messageId || null,
   });
   return lead.id;
 }
@@ -173,7 +195,7 @@ async function handleSmsWebhook(req) {
     if (existing.length) return twiml();
   }
 
-  const leadId = await findOrCreateLead(dealer, inbound.from);
+  const leadId = await findOrCreateLead(dealer, inbound.from, messageId);
   await Conversation.createMessage({
     leadId,
     senderType: "CUSTOMER",

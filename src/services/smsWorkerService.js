@@ -3,6 +3,8 @@ const Conversation = require("../models/Conversation");
 const { decryptToken } = require("../utils/tokenCrypto");
 const { isQuietHours, nextOpenUtc, formatUtcSql } = require("../utils/dealerClock");
 const { sendSms } = require("./smsCarrierService");
+const { tcpaConsentGuard } = require("./tcpaConsentGuard");
+const { withFirstSmsIntro, markFirstSmsSent } = require("./firstSmsService");
 const {
   INVOICE_FLOOR_RULES,
   SMS_SALES_PATH,
@@ -108,18 +110,38 @@ async function isOptedOut(dealershipId, phone) {
   return Boolean(rows[0]);
 }
 
-async function optOut(dealershipId, phone) {
+async function setLeadOptedOut(dealershipId, phone, leadId, optedOut) {
+  const value = optedOut ? 1 : 0;
+  let affected = 0;
+  if (leadId) {
+    const [result] = await pool.query(
+      `UPDATE leads SET opted_out = ? WHERE id = ? AND dealership_id = ?`,
+      [value, leadId, dealershipId]
+    );
+    affected = result.affectedRows || 0;
+  }
+  if (!affected && phone) {
+    await pool.query(
+      `UPDATE leads SET opted_out = ? WHERE dealership_id = ? AND customer_phone = ?`,
+      [value, dealershipId, phone]
+    );
+  }
+}
+
+async function optOut(dealershipId, phone, leadId) {
   await pool.query(
     `INSERT IGNORE INTO sms_opt_outs (dealership_id, phone_number) VALUES (?, ?)`,
     [dealershipId, phone]
   );
+  await setLeadOptedOut(dealershipId, phone, leadId, true);
 }
 
-async function optIn(dealershipId, phone) {
+async function optIn(dealershipId, phone, leadId) {
   await pool.query(
     `DELETE FROM sms_opt_outs WHERE dealership_id = ? AND phone_number = ?`,
     [dealershipId, phone]
   );
+  await setLeadOptedOut(dealershipId, phone, leadId, false);
 }
 
 async function inventoryLines(dealershipId) {
@@ -210,12 +232,54 @@ async function aiReply({ dealershipName, text, inventory, chat, sales }) {
   }
 }
 
-async function sendAndRecord(message, account, text, { humanize = false } = {}) {
+async function sendAndRecord(
+  message,
+  account,
+  text,
+  { humanize = false, path = "sms_worker_reply", skipGuard = false } = {}
+) {
   let outbound = String(text || "").trim();
   if (humanize) {
     outbound = await finishSalesReply(outbound, { label: "SMS" });
   }
+
+  let isFirstSms = false;
+  if (!skipGuard) {
+    const guard = await tcpaConsentGuard({
+      dealershipId: account.dealershipId,
+      leadId: message.lead_id || null,
+      phone: message.from_number,
+      path,
+    });
+    if (!guard.allowed) {
+      if (guard.action === "HOLD") {
+        await mark(message.id, "held", `TCPA ${guard.reason}`, guard.sendAfterSql);
+      } else {
+        await mark(message.id, "skipped", `TCPA ${guard.reason}`);
+      }
+      return {
+        sent: false,
+        blocked: true,
+        action: guard.action,
+        reason: guard.reason,
+        sendAfter: guard.sendAfterSql || null,
+      };
+    }
+
+    // B8: first SMS to this number gets the legal-name + opt-out intro.
+    const intro = await withFirstSmsIntro({
+      dealershipId: account.dealershipId,
+      phone: message.from_number,
+      body: outbound,
+    });
+    outbound = intro.body;
+    isFirstSms = intro.first;
+  }
+
   await sendSms(account, { to: message.from_number, body: outbound });
+  if (isFirstSms) {
+    await markFirstSmsSent(account.dealershipId, message.from_number);
+  }
   if (message.lead_id) {
     await Conversation.createMessage({
       leadId: message.lead_id,
@@ -225,6 +289,7 @@ async function sendAndRecord(message, account, text, { humanize = false } = {}) 
     await rememberOfferedFromReply(message.lead_id, outbound, account.timezone);
   }
   await mark(message.id, "sent");
+  return { sent: true };
 }
 
 async function processOne() {
@@ -246,7 +311,7 @@ async function processOne() {
     const name = account.dealershipName || "this dealership";
 
     if (keyword === "STOP") {
-      await optOut(account.dealershipId, message.from_number);
+      await optOut(account.dealershipId, message.from_number, message.lead_id);
       // Twilio, Telnyx, Plivo, Bandwidth already send the STOP SMS.
       // Only Sinch needs Model 31 to send it, or the customer gets no confirmation.
       const carrierSendsStop = ["Twilio", "Telnyx", "Plivo", "Bandwidth"].includes(
@@ -259,7 +324,8 @@ async function processOne() {
       await sendAndRecord(
         message,
         account,
-        `You are unsubscribed from ${name} texts and will not be texted again. Reply START to opt back in.`
+        `You are unsubscribed from ${name} texts and will not be texted again. Reply START to opt back in.`,
+        { skipGuard: true }
       );
       return true;
     }
@@ -268,17 +334,19 @@ async function processOne() {
       await sendAndRecord(
         message,
         account,
-        `${name} texts. Reply STOP to unsubscribe. Message and data rates may apply.`
+        `${name} texts. Reply STOP to unsubscribe. Message and data rates may apply.`,
+        { skipGuard: true }
       );
       return true;
     }
 
     if (keyword === "START") {
-      await optIn(account.dealershipId, message.from_number);
+      await optIn(account.dealershipId, message.from_number, message.lead_id);
       await sendAndRecord(
         message,
         account,
-        `You are subscribed to texts from ${name} again. Reply STOP to unsubscribe.`
+        `You are subscribed to texts from ${name} again. Reply STOP to unsubscribe.`,
+        { skipGuard: true }
       );
       return true;
     }
@@ -286,7 +354,7 @@ async function processOne() {
     if (keyword === "SOLD") {
       const sold = await handleManagerSold({ message, account });
       if (sold?.handled) {
-        await sendAndRecord(message, account, sold.reply);
+        await sendAndRecord(message, account, sold.reply, { skipGuard: true });
         console.log(`[SOLD] Manager command handled for message ${message.id}.`);
         return true;
       }
@@ -294,8 +362,14 @@ async function processOne() {
 
     if (keyword === "HERE") {
       const arrival = await handleHereArrival({ message, account });
-      await sendAndRecord(message, account, arrival.johnReply);
-      console.log(`[HERE] Arrival handled for message ${message.id}.`);
+      const hereSend = await sendAndRecord(message, account, arrival.johnReply, {
+        path: "sms_here_reply",
+      });
+      console.log(
+        hereSend.sent
+          ? `[HERE] Arrival handled for message ${message.id}.`
+          : `[HERE] Customer reply ${hereSend.action} for message ${message.id}: ${hereSend.reason}.`
+      );
       return true;
     }
 
@@ -307,8 +381,14 @@ async function processOne() {
     if (keyword === "INFO" || keyword === "VIP") {
       const billboard = await handleBillboardSms({ message, account });
       if (billboard?.handled) {
-        await sendAndRecord(message, account, billboard.reply);
-        console.log(`[BILLBOARD] ${billboard.kind} handled for message ${message.id}.`);
+        const billboardSend = await sendAndRecord(message, account, billboard.reply, {
+          path: "sms_billboard_reply",
+        });
+        console.log(
+          billboardSend.sent
+            ? `[BILLBOARD] ${billboard.kind} handled for message ${message.id}.`
+            : `[BILLBOARD] Reply ${billboardSend.action} for message ${message.id}: ${billboardSend.reason}.`
+        );
         return true;
       }
     }
@@ -337,8 +417,15 @@ async function processOne() {
       chat,
       sales,
     });
-    await sendAndRecord(message, account, reply, { humanize: true });
-    console.log(`[SMS] Sent reply for message ${message.id}.`);
+    const aiSend = await sendAndRecord(message, account, reply, {
+      humanize: true,
+      path: "sms_ai_reply",
+    });
+    console.log(
+      aiSend.sent
+        ? `[SMS] Sent reply for message ${message.id}.`
+        : `[SMS] Reply ${aiSend.action} for message ${message.id}: ${aiSend.reason}.`
+    );
     return true;
   } catch (err) {
     console.error(`[SMS] Message ${message.id} failed:`, err.message);

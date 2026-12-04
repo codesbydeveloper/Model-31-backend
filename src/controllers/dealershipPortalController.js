@@ -4,6 +4,22 @@ const bdcLeadManagerService = require("../services/bdcLeadManagerService");
 const emailAiService = require("../services/emailAiService");
 const { success, error } = require("../utils/response");
 
+const DEALERSHIP_LEAD_STATUSES = ["NEW", "APPOINTMENT", "CLOSED"];
+
+async function getLeadStatuses(req, res, next) {
+  try {
+    return success(res, {
+      statuses: DEALERSHIP_LEAD_STATUSES.map((status) => ({
+        value: status,
+        label: status,
+      })),
+      values: DEALERSHIP_LEAD_STATUSES,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function dashboard(req, res, next) {
   try {
     const data = await dealershipPortalService.getDashboard(
@@ -359,6 +375,7 @@ async function deleteSmsAccount(req, res, next) {
 
 module.exports = {
   dashboard,
+  getLeadStatuses,
   listLeads,
   getLead,
   setLeadStatus,

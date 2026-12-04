@@ -2,6 +2,7 @@ const Lead = require("../models/Lead");
 const User = require("../models/User");
 const Conversation = require("../models/Conversation");
 const pool = require("../config/database");
+const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 const AppError = require("../utils/AppError");
 const {
   BDC_DISPATCH_STATUSES,
@@ -279,7 +280,7 @@ async function getConversation(leadId) {
 }
 
 async function sendMessage(leadId, body) {
-  await getLead(leadId);
+  const lead = await getLead(leadId);
   if (!body.message || String(body.message).trim() === "") {
     throw new AppError("message is required", 400);
   }
@@ -291,6 +292,22 @@ async function sendMessage(leadId, body) {
   const { sendFacebookReplyToLead } = require("./facebookReplyService");
   const facebook = await sendFacebookReplyToLead(leadId, text);
   if (facebook.sent) return facebook.message;
+  if (senderType !== "CUSTOMER") {
+    const guard = await tcpaConsentGuard({
+      dealershipId: lead.dealershipId,
+      leadId: lead.id,
+      phone: lead.customerPhone,
+      path: "bdc_portal_manual_send",
+    });
+    if (!guard.allowed) {
+      throw new AppError(
+        `Texting ${guard.action === "HOLD" ? "held" : "blocked"}: ${guard.reason}${
+          guard.sendAfterSql ? ` until ${guard.sendAfterSql} UTC` : ""
+        }`,
+        403
+      );
+    }
+  }
   return Conversation.createMessage({
     leadId,
     senderType,

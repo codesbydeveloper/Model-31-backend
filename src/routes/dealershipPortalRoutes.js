@@ -12,6 +12,7 @@ router.use(authMiddleware, requireDealershipPortal);
 
 router.get("/dashboard", ctrl.dashboard);
 
+router.get("/leads/statuses", ctrl.getLeadStatuses);
 router.get("/leads", ctrl.listLeads);
 router.post("/leads/upload", csvUpload, ctrl.uploadCrmLeads);
 router.post("/leads/:id/mark-sold", ctrl.markLeadSold);
