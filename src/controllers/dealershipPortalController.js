@@ -2,6 +2,7 @@ const dealershipPortalService = require("../services/dealershipPortalService");
 const smsAccountService = require("../services/smsAccountService");
 const bdcLeadManagerService = require("../services/bdcLeadManagerService");
 const emailAiService = require("../services/emailAiService");
+const AppError = require("../utils/AppError");
 const { success, error } = require("../utils/response");
 
 const DEALERSHIP_LEAD_STATUSES = ["NEW", "APPOINTMENT", "CLOSED"];
@@ -65,12 +66,31 @@ async function setLeadStatus(req, res, next) {
 
 async function assignLead(req, res, next) {
   try {
-    const lead = await dealershipPortalService.assignLead(
+    const data = await dealershipPortalService.assignLead(
       req.dealershipId,
       req.params.id,
       req.body.salespersonId
     );
-    return success(res, { message: "Salesperson assigned", lead });
+    return success(res, {
+      message: data.message || "Salesperson assigned",
+      ...data,
+      lead: data.lead,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function reassignBillboardLead(req, res, next) {
+  try {
+    const salespersonId =
+      req.body.salespersonId ?? req.body.salesperson_id ?? req.body.toSalespersonId ?? null;
+    const data = await dealershipPortalService.reassignBillboardLead(
+      req.dealershipId,
+      req.params.id || req.params.leadId,
+      salespersonId
+    );
+    return success(res, data);
   } catch (err) {
     next(err);
   }
@@ -119,6 +139,47 @@ async function listSalespeople(req, res, next) {
     const data = await dealershipPortalService.listSalespeople(
       req.dealershipId,
       req.query
+    );
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listBillboardReps(req, res, next) {
+  try {
+    const data = await dealershipPortalService.listBillboardReps(req.dealershipId);
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function setBillboardRepActive(req, res, next) {
+  try {
+    const raw = req.body?.isActive ?? req.body?.is_active ?? req.body?.active;
+    if (raw === undefined) {
+      throw new AppError("isActive is required (true or false)", 400);
+    }
+    const isActive =
+      raw === true ||
+      raw === 1 ||
+      String(raw).toLowerCase() === "true" ||
+      String(raw).toLowerCase() === "1" ||
+      String(raw).toLowerCase() === "active";
+    const isInactive =
+      raw === false ||
+      raw === 0 ||
+      String(raw).toLowerCase() === "false" ||
+      String(raw).toLowerCase() === "0" ||
+      String(raw).toLowerCase() === "inactive";
+    if (!isActive && !isInactive) {
+      throw new AppError("isActive must be true or false", 400);
+    }
+    const data = await dealershipPortalService.setBillboardRepActive(
+      req.dealershipId,
+      req.params.salespersonId,
+      Boolean(isActive)
     );
     return success(res, data);
   } catch (err) {
@@ -380,10 +441,13 @@ module.exports = {
   getLead,
   setLeadStatus,
   assignLead,
+  reassignBillboardLead,
   listConversations,
   getConversation,
   sendMessage,
   listSalespeople,
+  listBillboardReps,
+  setBillboardRepActive,
   listSocialAccounts,
   updateSocialAccount,
   disconnectSocialAccount,

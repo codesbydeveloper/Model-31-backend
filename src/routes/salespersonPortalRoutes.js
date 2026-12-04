@@ -38,4 +38,7 @@ router.get("/sold-deals/:id", ctrl.getSoldDeal);
 
 router.get("/commission", ctrl.getCommission);
 
+router.get("/billboard-link", ctrl.getMyBillboardLink);
+router.get("/my-billboard-link", ctrl.getMyBillboardLink);
+
 module.exports = router;

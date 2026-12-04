@@ -11,6 +11,8 @@ const pool = require("../config/database");
 const AppError = require("../utils/AppError");
 const { assertStatusChangeAllowed } = require("./salespersonGuardService");
 const { tcpaConsentGuard } = require("./tcpaConsentGuard");
+const { getRepLinkKit } = require("./socialBillboardService");
+const { DEALER_CODE } = require("./billboardRepCodeService");
 
 async function getDealershipContext(dealershipId) {
   const dealership = await Dealership.findById(dealershipId);
@@ -236,14 +238,103 @@ async function setLeadStatus(dealershipId, leadId, status) {
 }
 
 async function assignLead(dealershipId, leadId, salespersonId) {
-  await assertLeadInDealership(leadId, dealershipId);
-  if (salespersonId) {
-    const user = await User.findById(salespersonId);
-    if (!user || user.dealershipId !== dealershipId || user.role !== "Salesperson") {
-      throw new AppError("Salesperson not found in this dealership", 404);
+  // Existing assign path now also updates Billboard lock (Rule H).
+  return reassignBillboardLead(dealershipId, leadId, salespersonId);
+}
+
+/**
+ * Step 8: manager reassigns a lead (Mike → Sara) and changes the phone lock.
+ * salespersonId null / "" → send back to DEALER pool (unlocked).
+ */
+async function reassignBillboardLead(dealershipId, leadId, salespersonId) {
+  const lead = await assertLeadInDealership(leadId, dealershipId);
+  const nextId =
+    salespersonId === undefined || salespersonId === null || salespersonId === ""
+      ? null
+      : String(salespersonId).trim();
+
+  if (!nextId) {
+    await pool.query(
+      `UPDATE leads
+       SET salesperson_id = NULL,
+           source_code = ?,
+           locked = 0,
+           assigned_at = NULL,
+           dispatch_status = 'WAITING',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND dealership_id = ?`,
+      [DEALER_CODE, leadId, dealershipId]
+    );
+    if (lead.customerPhone) {
+      await pool.query(
+        `UPDATE leads
+         SET locked = 0
+         WHERE dealership_id = ?
+           AND customer_phone = ?
+           AND id <> ?`,
+        [dealershipId, lead.customerPhone, leadId]
+      );
     }
+    const updated = await Lead.findById(leadId);
+    return {
+      message: "Lead moved to dealership pool",
+      lead: updated,
+      route: "pool",
+      sourceCode: DEALER_CODE,
+      locked: false,
+    };
   }
-  return Lead.assignSalesperson(leadId, salespersonId || null);
+
+  let user = await User.findById(nextId);
+  if (!user || user.dealershipId !== dealershipId || user.role !== "Salesperson") {
+    throw new AppError("Salesperson not found in this dealership", 404);
+  }
+  if (!user.repCode) {
+    const { ensureSalespersonRepCode } = require("./billboardRepCodeService");
+    user = await ensureSalespersonRepCode(user);
+  }
+  if (!user.repCode) {
+    throw new AppError("Salesperson has no Billboard code", 400);
+  }
+
+  // Move this lead to the new rep and lock it.
+  await pool.query(
+    `UPDATE leads
+     SET salesperson_id = ?,
+         source_code = ?,
+         locked = 1,
+         assigned_at = COALESCE(assigned_at, NOW()),
+         dispatch_status = 'ASSIGNED',
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = ? AND dealership_id = ?`,
+    [user.id, user.repCode, leadId, dealershipId]
+  );
+
+  // Rule H: future texts from this phone follow the new lock.
+  if (lead.customerPhone) {
+    await pool.query(
+      `UPDATE leads
+       SET salesperson_id = ?,
+           source_code = ?,
+           locked = 1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE dealership_id = ?
+         AND customer_phone = ?
+         AND locked = 1`,
+      [user.id, user.repCode, dealershipId, lead.customerPhone]
+    );
+  }
+
+  const updated = await Lead.findById(leadId);
+  return {
+    message: `Lead reassigned to ${user.name}`,
+    lead: updated,
+    route: "assigned",
+    sourceCode: user.repCode,
+    salespersonId: user.id,
+    salespersonName: user.name,
+    locked: true,
+  };
 }
 
 async function listConversations(dealershipId, query = {}) {
@@ -338,10 +429,102 @@ async function listSalespeople(dealershipId, query) {
       assigned: Number(assignedRows[0]?.total) || 0,
       sold: Number(soldRows[0]?.total) || 0,
       status: user.status,
+      repCode: user.repCode || null,
+      isActive: user.isActive !== false,
     });
   }
 
   return { salespeople, pagination: result.pagination };
+}
+
+/**
+ * Step 6 Manager API: DEALER + every rep with code, link, QR, lead count, active flag.
+ */
+async function listBillboardReps(dealershipId) {
+  await getDealershipContext(dealershipId);
+  const kit = await getRepLinkKit(dealershipId);
+
+  const [poolCountRows] = await pool.query(
+    `SELECT COUNT(*) AS total
+     FROM leads
+     WHERE dealership_id = ?
+       AND source_code = ?`,
+    [dealershipId, DEALER_CODE]
+  );
+
+  const dealer = {
+    ...kit.dealer,
+    leadCount: Number(poolCountRows[0]?.total) || 0,
+    lead_count: Number(poolCountRows[0]?.total) || 0,
+  };
+
+  const reps = [];
+  for (const rep of kit.reps || []) {
+    const [countRows] = await pool.query(
+      `SELECT COUNT(*) AS total
+       FROM leads
+       WHERE dealership_id = ?
+         AND salesperson_id = ?`,
+      [dealershipId, rep.salespersonId]
+    );
+    const leadCount = Number(countRows[0]?.total) || 0;
+    reps.push({
+      id: rep.salespersonId,
+      salespersonId: rep.salespersonId,
+      name: rep.name,
+      code: rep.code,
+      repCode: rep.code,
+      isActive: Boolean(rep.isActive),
+      is_active: Boolean(rep.isActive),
+      phone: kit.phone || "",
+      sms_body: rep.sms_body,
+      sms_link: rep.sms_link,
+      sms_deep_link: rep.sms_deep_link,
+      qr_code_url: rep.qr_code_url,
+      leadCount,
+      lead_count: leadCount,
+    });
+  }
+
+  return {
+    dealership_id: kit.dealership_id,
+    dealership_name: kit.dealership_name,
+    phone: kit.phone || "",
+    display_phone: kit.display_phone || "",
+    dealer,
+    reps,
+  };
+}
+
+/**
+ * Step 6: manager active/inactive toggle (Rule G).
+ * Inactive → new REP texts go to dealership pool.
+ */
+async function setBillboardRepActive(dealershipId, salespersonId, isActive) {
+  await getDealershipContext(dealershipId);
+  if (!salespersonId) throw new AppError("salespersonId is required", 400);
+  if (typeof isActive !== "boolean") {
+    throw new AppError("isActive must be true or false", 400);
+  }
+
+  const user = await User.findById(salespersonId);
+  if (!user || user.dealershipId !== dealershipId || user.role !== "Salesperson") {
+    throw new AppError("Salesperson not found in this dealership", 404);
+  }
+
+  await pool.query(
+    `UPDATE users SET is_active = ? WHERE id = ? AND dealership_id = ?`,
+    [isActive ? 1 : 0, salespersonId, dealershipId]
+  );
+
+  const data = await listBillboardReps(dealershipId);
+  const updated = (data.reps || []).find((r) => r.id === salespersonId) || null;
+  return {
+    message: isActive ? "Salesperson set to Active" : "Salesperson set to Inactive",
+    rep: updated,
+    dealer: data.dealer,
+    reps: data.reps,
+  };
 }
 
 function smsAccountCard(sms) {
@@ -486,6 +669,9 @@ module.exports = {
   getConversation,
   sendMessage,
   listSalespeople,
+  listBillboardReps,
+  setBillboardRepActive,
+  reassignBillboardLead,
   listSocialAccounts,
   updateSocialAccount,
   disconnectSocialAccount,

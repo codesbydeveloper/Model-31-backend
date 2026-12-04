@@ -5,6 +5,11 @@ const Dealership = require("../models/Dealership");
 const AppError = require("../utils/AppError");
 const { ROLES, STATUSES } = require("../utils/constants");
 const { toPublicUser } = require("./authService");
+const {
+  DEALER_CODE,
+  ensureSalespersonRepCode,
+  assignRepCodeToUser,
+} = require("./billboardRepCodeService");
 
 function formatUser(user) {
   const publicUser = toPublicUser(user);
@@ -14,6 +19,7 @@ function formatUser(user) {
     dealership:
       user.dealershipName ||
       (user.role === "Super Admin" ? "Model 31 Corporate" : "Unassigned"),
+    dealershipCode: DEALER_CODE,
     lastActive: user.lastActive || null,
     createdAt: user.createdAt || null,
   };
@@ -123,7 +129,7 @@ async function createUser(body) {
 
   const hashedPassword = await bcrypt.hash(String(body.password), 10);
 
-  const user = await User.create({
+  let user = await User.create({
     name: String(body.name).trim(),
     email: normalizedEmail,
     password: hashedPassword,
@@ -132,7 +138,13 @@ async function createUser(body) {
     phone: body.phone || null,
     status: body.status || "Active",
     salespersonId,
+    isActive: body.isActive === undefined ? true : Boolean(body.isActive),
   });
+
+  // Step 2: new salesperson automatically gets the next never-reused REP_XX.
+  if (user.role === "Salesperson" && user.dealershipId) {
+    user = await ensureSalespersonRepCode(user);
+  }
 
   return formatUser(user);
 }
@@ -184,7 +196,7 @@ async function updateUser(id, body) {
     await User.updatePassword(id, hashedPassword);
   }
 
-  const user = await User.update(id, {
+  let user = await User.update(id, {
     name: body.name !== undefined ? String(body.name).trim() : current.name,
     email: normalizedEmail,
     role,
@@ -192,7 +204,18 @@ async function updateUser(id, body) {
     phone: body.phone !== undefined ? body.phone : current.phone,
     status: body.status !== undefined ? body.status : current.status,
     salespersonId,
+    repCode: current.repCode || null,
+    isActive:
+      body.isActive !== undefined
+        ? Boolean(body.isActive)
+        : current.isActive !== false,
   });
+
+  // Promoting to Salesperson (or still salesperson without a code) → assign REP_XX once.
+  if (user.role === "Salesperson" && user.dealershipId && !user.repCode) {
+    await assignRepCodeToUser(user.id, user.dealershipId);
+    user = await User.findById(user.id);
+  }
 
   return formatUser(user);
 }

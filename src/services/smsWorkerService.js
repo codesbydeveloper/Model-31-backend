@@ -330,6 +330,20 @@ async function processOne() {
       return true;
     }
 
+    // Step 4: after STOP, run / confirm multi-rep lock/assign (idempotent with inbound).
+    try {
+      const { applyBillboardRepScan } = require("./billboardRepScanService");
+      await applyBillboardRepScan({
+        dealershipId: account.dealershipId,
+        leadId: message.lead_id,
+        phone: message.from_number,
+        text: message.body,
+        skipStop: true,
+      });
+    } catch (err) {
+      console.error("[BILLBOARD] Worker rep scan failed:", err.message);
+    }
+
     if (keyword === "HELP") {
       await sendAndRecord(
         message,

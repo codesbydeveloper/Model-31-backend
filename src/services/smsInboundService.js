@@ -196,6 +196,35 @@ async function handleSmsWebhook(req) {
   }
 
   const leadId = await findOrCreateLead(dealer, inbound.from, messageId);
+  // TCPA consent already saved above. Multi-rep scan: lock/assign (STOP skipped here).
+  try {
+    const { applyBillboardRepScan } = require("./billboardRepScanService");
+    const { sendBillboardLeadAlert } = require("./billboardRepAlertService");
+    const routed = await applyBillboardRepScan({
+      dealershipId: dealer.id,
+      leadId,
+      phone: inbound.from,
+      text: inbound.text,
+    });
+    if (routed.route === "assigned" || routed.route === "locked") {
+      console.log(
+        `[BILLBOARD] Lead ${leadId} → ${routed.repCode || routed.sourceCode} (${routed.route}).`
+      );
+    } else if (routed.route === "pool") {
+      console.log(`[BILLBOARD] Lead ${leadId} → DEALER pool.`);
+    }
+    // Step 5: new assign → alert rep; new pool → alert manager (not on locked follow-ups).
+    await sendBillboardLeadAlert({
+      dealershipId: dealer.id,
+      leadId,
+      phone: inbound.from,
+      text: inbound.text,
+      routing: routed,
+    });
+  } catch (err) {
+    console.error("[BILLBOARD] Rep scan/alert failed:", err.message);
+  }
+
   await Conversation.createMessage({
     leadId,
     senderType: "CUSTOMER",

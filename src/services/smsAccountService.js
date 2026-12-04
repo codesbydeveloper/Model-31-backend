@@ -9,6 +9,7 @@ const {
   registerInboundWebhook,
   sendSms,
 } = require("./smsCarrierService");
+const { syncDealershipA2pStatus } = require("./smsA2pSyncService");
 
 const ALERT_CELL_LABEL = "Cell phone for buyer arrival alerts";
 const ALERT_EMAIL_LABEL = "Manager email for deal sheets";
@@ -220,6 +221,13 @@ async function sendConnectTest(row, plainToken) {
 }
 
 async function getSmsAccount(dealershipId) {
+  // Auto-sync A2P badge from Twilio when Settings loads (Option 2).
+  if (String(dealershipId || "").trim()) {
+    await syncDealershipA2pStatus(dealershipId).catch((err) => {
+      console.error(`[A2P] ${dealershipId}: settings sync skipped:`, err.message);
+    });
+  }
+
   const row = await loadRow(dealershipId);
   if (!row) throw new AppError("Dealership not found", 404);
   if (!row.sms_provider || !row.sms_phone_number) {
@@ -243,7 +251,7 @@ async function saveSmsAccount(dealershipId, body) {
   if (!current) throw new AppError("Dealership not found", 404);
 
   // Frontend Screen 1 saves legal name alone via PUT { legalName }.
-  const wantsSmsFields =
+    const wantsSmsFields =
     body.providerType !== undefined ||
     body.accountSid !== undefined ||
     body.phoneNumber !== undefined ||

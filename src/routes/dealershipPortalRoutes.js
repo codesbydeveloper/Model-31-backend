@@ -19,12 +19,17 @@ router.post("/leads/:id/mark-sold", ctrl.markLeadSold);
 router.get("/leads/:id", ctrl.getLead);
 router.patch("/leads/:id/status", ctrl.setLeadStatus);
 router.patch("/leads/:id/assign", ctrl.assignLead);
+router.patch("/leads/:id/reassign", ctrl.reassignBillboardLead);
+router.post("/leads/:id/reassign", ctrl.reassignBillboardLead);
 
 router.get("/conversations", ctrl.listConversations);
 router.get("/conversations/:leadId", ctrl.getConversation);
 router.post("/conversations/:leadId/messages", ctrl.sendMessage);
 
 router.get("/salespeople", ctrl.listSalespeople);
+
+router.get("/billboard-reps", ctrl.listBillboardReps);
+router.patch("/billboard-reps/:salespersonId/active", ctrl.setBillboardRepActive);
 
 router.get("/social-accounts", ctrl.listSocialAccounts);
 router.put("/social-accounts/:id", ctrl.updateSocialAccount);

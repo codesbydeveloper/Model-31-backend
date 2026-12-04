@@ -15,6 +15,8 @@ function mapUser(row) {
     status: row.status,
     presence: row.presence || "OFFLINE",
     salespersonId: row.salesperson_id || null,
+    repCode: row.rep_code || null,
+    isActive: row.is_active === undefined || row.is_active === null ? true : Boolean(Number(row.is_active)),
     lastActive: row.last_active || null,
     createdAt: row.created_at || null,
     updatedAt: row.updated_at || null,
@@ -101,12 +103,14 @@ async function create({
   phone,
   status,
   salespersonId,
+  repCode,
+  isActive,
 }) {
   const userId = id || `usr_${randomUUID().slice(0, 8)}`;
   await pool.query(
     `INSERT INTO users
-      (id, name, email, password, role, dealership_id, phone, status, salesperson_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, name, email, password, role, dealership_id, phone, status, salesperson_id, rep_code, is_active)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       userId,
       name,
@@ -117,12 +121,25 @@ async function create({
       phone || null,
       status || "Active",
       salespersonId || null,
+      repCode || null,
+      isActive === false || isActive === 0 ? 0 : 1,
     ]
   );
   return findById(userId);
 }
 
 async function update(id, data) {
+  const existing = await findById(id);
+  const nextRepCode =
+    data.repCode !== undefined ? data.repCode || null : existing?.repCode || null;
+  const nextIsActive =
+    data.isActive !== undefined
+      ? data.isActive === false || data.isActive === 0
+        ? 0
+        : 1
+      : existing?.isActive === false
+        ? 0
+        : 1;
   await pool.query(
     `UPDATE users SET
       name = ?,
@@ -131,7 +148,9 @@ async function update(id, data) {
       dealership_id = ?,
       phone = ?,
       status = ?,
-      salesperson_id = ?
+      salesperson_id = ?,
+      rep_code = ?,
+      is_active = ?
      WHERE id = ?`,
     [
       data.name,
@@ -141,6 +160,8 @@ async function update(id, data) {
       data.phone || null,
       data.status || "Active",
       data.salespersonId || null,
+      nextRepCode,
+      nextIsActive,
       id,
     ]
   );

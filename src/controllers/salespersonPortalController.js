@@ -285,6 +285,15 @@ async function getCommission(req, res, next) {
   }
 }
 
+async function getMyBillboardLink(req, res, next) {
+  try {
+    const data = await salespersonPortalService.getMyBillboardLink(req.user);
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   dashboard,
   setPresence,
@@ -310,4 +319,5 @@ module.exports = {
   listSoldDeals,
   getSoldDeal,
   getCommission,
+  getMyBillboardLink,
 };

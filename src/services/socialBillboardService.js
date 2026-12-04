@@ -3,15 +3,45 @@ const AppError = require("../utils/AppError");
 const MerchandisingVehicle = require("../models/MerchandisingVehicle");
 const { normalizePhone, formatDisplayPhone } = require("../utils/smsPhone");
 const { parseAlertPhones } = require("./smsSoldCommandService");
+const {
+  DEALER_CODE,
+  normalizeRepCode,
+  backfillMissingRepCodes,
+} = require("./billboardRepCodeService");
 
 function smsDeepLink(phone, body) {
   if (!phone) return "";
-  return `sms:${phone}?body=${encodeURIComponent(body)}`;
+  // Rule J / client format: sms:+1XXXXXXXXXX?&body=Code:%20REP_01
+  return `sms:${phone}?&body=${encodeURIComponent(body)}`;
 }
 
 function qrCodeUrl(deepLink) {
   if (!deepLink) return "";
   return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(deepLink)}`;
+}
+
+function codeSmsBody(code, stock = "") {
+  const normalized = normalizeRepCode(code) || DEALER_CODE;
+  const stockNo = String(stock || "").trim().toUpperCase();
+  if (stockNo) return `INFO ${stockNo} Code: ${normalized}`;
+  return `Code: ${normalized}`;
+}
+
+function buildCodeLink({ phone, code, stock = "", name = "", salespersonId = null, isActive = true }) {
+  const normalized = normalizeRepCode(code) || DEALER_CODE;
+  const body = codeSmsBody(normalized, stock);
+  const smsLink = smsDeepLink(phone, body);
+  return {
+    code: normalized,
+    name: name || (normalized === DEALER_CODE ? "Dealership" : normalized),
+    salespersonId: salespersonId || null,
+    isActive: normalized === DEALER_CODE ? true : Boolean(isActive),
+    phone: phone || "",
+    sms_body: body,
+    sms_deep_link: smsLink,
+    sms_link: smsLink,
+    qr_code_url: qrCodeUrl(smsLink),
+  };
 }
 
 function resolvePhoneMode(dealer) {
@@ -93,6 +123,56 @@ async function loadDealer(dealerId) {
   return rows[0] || null;
 }
 
+async function listDealershipReps(dealerId) {
+  await backfillMissingRepCodes(dealerId);
+  const [rows] = await pool.query(
+    `SELECT id, name, rep_code, is_active, status
+     FROM users
+     WHERE dealership_id = ?
+       AND role = 'Salesperson'
+       AND rep_code IS NOT NULL
+       AND rep_code <> ''
+     ORDER BY rep_code ASC`,
+    [dealerId]
+  );
+  return rows;
+}
+
+/**
+ * Step 3: DEALER + every salesperson get code, SMS link, and QR.
+ * Phone always comes from carrier setup (Rule J).
+ */
+async function getRepLinkKit(dealerId) {
+  if (!dealerId) throw new AppError("Dealership is required", 400);
+  const dealer = await loadDealer(dealerId);
+  if (!dealer) throw new AppError("Dealership not found", 404);
+  const { phone, mode } = resolvePhoneMode(dealer);
+  const displayPhone = phone ? formatDisplayPhone(phone) : "";
+  const dealerLink = buildCodeLink({
+    phone,
+    code: DEALER_CODE,
+    name: dealer.name || "Dealership",
+  });
+  const reps = (await listDealershipReps(dealerId)).map((row) =>
+    buildCodeLink({
+      phone,
+      code: row.rep_code,
+      name: row.name,
+      salespersonId: row.id,
+      isActive: Boolean(Number(row.is_active)),
+    })
+  );
+  return {
+    dealership_id: dealer.id,
+    dealership_name: dealer.name,
+    mode,
+    phone,
+    display_phone: displayPhone,
+    dealer: dealerLink,
+    reps,
+  };
+}
+
 async function getBillboardKit(dealerId, query = {}) {
   if (!dealerId) throw new AppError("Dealership is required", 400);
   const dealer = await loadDealer(dealerId);
@@ -108,9 +188,18 @@ async function getBillboardKit(dealerId, query = {}) {
 
   const { phone, mode } = resolvePhoneMode(dealer);
   const displayPhone = phone ? formatDisplayPhone(phone) : "";
-  const universalLink = smsDeepLink(phone, "VIP");
+  const tracking = await getRepLinkKit(dealerId);
+  const requestedCode =
+    normalizeRepCode(query.repCode || query.rep_code || query.code) || DEALER_CODE;
+  const activeTracking =
+    requestedCode === DEALER_CODE
+      ? tracking.dealer
+      : tracking.reps.find((r) => r.code === requestedCode) || tracking.dealer;
+
+  const universalBody = codeSmsBody(activeTracking.code);
+  const universalLink = smsDeepLink(phone, universalBody);
   const universalCaption = phone
-    ? `Shopping for your next car at ${dealer.name}? Text VIP to ${captionPhone(phone, displayPhone)} for live deals, photos & availability.`
+    ? `Shopping for your next car at ${dealer.name}? Text ${universalBody} to ${captionPhone(phone, displayPhone)} for live deals, photos & availability.`
     : `${dealer.name} — ask us about live deals and availability.`;
 
   const { vehicles, pagination: vehiclePagination } =
@@ -126,7 +215,8 @@ async function getBillboardKit(dealerId, query = {}) {
     const title = vehicleTitle(car);
     const priceText = money(car.price);
     const miles = milesText(car.mileage);
-    const deepLink = smsDeepLink(phone, `INFO ${stock}`);
+    const body = codeSmsBody(activeTracking.code, stock);
+    const deepLink = smsDeepLink(phone, body);
     const photo = car.images?.[0]?.url || null;
     return {
       stock_number: stock,
@@ -137,6 +227,8 @@ async function getBillboardKit(dealerId, query = {}) {
       mileage: car.mileage ?? null,
       miles_text: miles,
       photo_url: photo,
+      source_code: activeTracking.code,
+      sms_body: body,
       sms_deep_link: deepLink,
       qr_code_url: qrCodeUrl(deepLink),
       captions: captionsFor({
@@ -161,14 +253,24 @@ async function getBillboardKit(dealerId, query = {}) {
     e164Phone: phone,
     displayPhone,
     display_phone: displayPhone,
+    // Step 3: DEALER + every rep link/QR (phone from carrier setup).
+    dealer_code: tracking.dealer,
+    reps: tracking.reps,
+    tracking: {
+      active_code: activeTracking.code,
+      dealer: tracking.dealer,
+      reps: tracking.reps,
+    },
     universal: {
-      keyword: "VIP",
+      keyword: activeTracking.code,
+      sms_body: universalBody,
       sms_deep_link: universalLink,
       qr_code_url: qrCodeUrl(universalLink),
       caption: universalCaption,
     },
     universal_billboard: {
-      keyword: "VIP",
+      keyword: activeTracking.code,
+      sms_body: universalBody,
       sms_deep_link: universalLink,
       qr_code_url: qrCodeUrl(universalLink),
       caption: universalCaption,
@@ -190,12 +292,16 @@ async function getBillboardKit(dealerId, query = {}) {
 }
 
 function parseInfoStock(text) {
-  const match = String(text || "").trim().match(/^info\s+([A-Za-z0-9-]{2,})[!.]*$/i);
+  // Allow "INFO A1023" and "INFO A1023 Code: REP_01"
+  const match = String(text || "")
+    .trim()
+    .match(/^info\s+([A-Za-z0-9-]{2,})(?:\s+code\s*:?\s*[A-Za-z0-9_-]+)?[!.]*$/i);
   return match ? match[1].toUpperCase() : "";
 }
 
 function isVipText(text) {
-  return /^\s*vip[!.]*\s*$/i.test(String(text || ""));
+  // Allow "VIP" and "VIP Code: REP_01"
+  return /^\s*vip(?:\s+code\s*:?\s*[A-Za-z0-9_-]+)?[!.]*\s*$/i.test(String(text || ""));
 }
 
 async function findVehicle(dealershipId, stock) {
@@ -289,6 +395,9 @@ async function handleBillboardSms({ message, account }) {
 
 module.exports = {
   getBillboardKit,
+  getRepLinkKit,
+  buildCodeLink,
+  codeSmsBody,
   parseInfoStock,
   isVipText,
   handleBillboardSms,

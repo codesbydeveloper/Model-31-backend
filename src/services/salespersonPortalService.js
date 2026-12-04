@@ -10,6 +10,8 @@ const AppError = require("../utils/AppError");
 const { assertStatusChangeAllowed } = require("./salespersonGuardService");
 const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 const { LEAD_STATUSES } = require("../utils/constants");
+const { getRepLinkKit } = require("./socialBillboardService");
+const { ensureSalespersonRepCode } = require("./billboardRepCodeService");
 
 async function assertOwnLead(leadId, salespersonId) {
   const lead = await Lead.findById(leadId);
@@ -409,6 +411,57 @@ async function getCommission(salespersonId) {
   return { summary, history: history.deals };
 }
 
+/**
+ * Step 7: Salesperson "My Social Billboard" link — code, SMS link, QR only for them.
+ */
+async function getMyBillboardLink(user) {
+  if (!user?.id) throw new AppError("Salesperson required", 400);
+  let me = await User.findById(user.id);
+  if (!me || me.role !== "Salesperson") {
+    throw new AppError("Salesperson not found", 404);
+  }
+  if (!me.dealershipId) {
+    throw new AppError("No dealership assigned to this salesperson", 400);
+  }
+
+  me = await ensureSalespersonRepCode(me);
+  if (!me.repCode) {
+    throw new AppError("Could not assign a Billboard code for this salesperson", 500);
+  }
+
+  const kit = await getRepLinkKit(me.dealershipId);
+  const mine =
+    (kit.reps || []).find((r) => r.salespersonId === me.id || r.code === me.repCode) || null;
+  if (!mine) {
+    throw new AppError("Billboard link not found for this salesperson", 404);
+  }
+
+  const [countRows] = await pool.query(
+    `SELECT COUNT(*) AS total FROM leads WHERE dealership_id = ? AND salesperson_id = ?`,
+    [me.dealershipId, me.id]
+  );
+
+  return {
+    title: "My Social Billboard",
+    salespersonId: me.id,
+    name: me.name,
+    dealershipId: me.dealershipId,
+    dealership_name: kit.dealership_name || "",
+    phone: kit.phone || "",
+    display_phone: kit.display_phone || "",
+    code: mine.code,
+    repCode: mine.code,
+    isActive: Boolean(mine.isActive),
+    sms_body: mine.sms_body,
+    sms_link: mine.sms_link,
+    sms_deep_link: mine.sms_deep_link,
+    qr_code_url: mine.qr_code_url,
+    leadCount: Number(countRows[0]?.total) || 0,
+    lead_count: Number(countRows[0]?.total) || 0,
+    copy_text: mine.sms_link,
+  };
+}
+
 module.exports = {
   setPresence,
   getDashboard,
@@ -436,4 +489,5 @@ module.exports = {
   listSoldDeals,
   getSoldDeal,
   getCommission,
+  getMyBillboardLink,
 };

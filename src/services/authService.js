@@ -15,6 +15,13 @@ function toPublicUser(user) {
       (user.role === "Super Admin" ? "Model 31 Corporate" : "Unassigned"),
     salespersonId: user.role === "Salesperson" ? user.salespersonId : null,
     phone: user.phone || null,
+    repCode: user.role === "Salesperson" ? user.repCode || null : null,
+    isActive:
+      user.role === "Salesperson"
+        ? user.isActive === undefined || user.isActive === null
+          ? true
+          : Boolean(user.isActive)
+        : null,
   };
 }
 
