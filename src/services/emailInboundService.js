@@ -176,7 +176,12 @@ async function saveLead(dealer, fields, source) {
 async function addThread(leadId, senderType, message) {
   const text = String(message || "").trim();
   if (!leadId || !text) return;
-  await Conversation.createMessage({ leadId, senderType, message: text.slice(0, 5000) });
+  await Conversation.createMessage({
+    leadId,
+    senderType,
+    message: text.slice(0, 5000),
+    channel: "email",
+  });
 }
 
 async function saveVehicle(dealer, row) {
@@ -559,6 +564,15 @@ async function answerQuestion(dealer, mail, fields, options = {}) {
     await emailManager(dealer, kind, { ...fields, email: fromEmail, source: sourceLabel(mail) });
   }
   await addThread(leadId, "CUSTOMER", mail.text || mail.subject);
+
+  // Screen 2: Human Takeover ON → save the email, but do not AI-reply.
+  if (await Conversation.isHumanTakeover(leadId)) {
+    return result("human_takeover", {
+      leadId,
+      replySent: false,
+      message: "Human Takeover ON — AI reply skipped",
+    });
+  }
 
   let history = "";
   try {

@@ -229,6 +229,7 @@ async function handleSmsWebhook(req) {
     leadId,
     senderType: "CUSTOMER",
     message: inbound.text,
+    channel: "sms",
   });
 
   const id = `sms_${randomUUID().slice(0, 8)}`;

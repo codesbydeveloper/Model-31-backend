@@ -10,6 +10,11 @@ const {
   sendSms,
 } = require("./smsCarrierService");
 const { syncDealershipA2pStatus } = require("./smsA2pSyncService");
+const {
+  inboundAddress,
+  serviceInboundAddress,
+  cleanInboundEmail,
+} = require("./emailAiService");
 
 const ALERT_CELL_LABEL = "Cell phone for buyer arrival alerts";
 const ALERT_EMAIL_LABEL = "Manager email for deal sheets";
@@ -43,6 +48,21 @@ function tcpaFields(row) {
   };
 }
 
+function emailFields(row) {
+  const intakeEmail =
+    cleanInboundEmail(row?.inbound_email) || inboundAddress(row?.id);
+  const serviceInboundEmail =
+    cleanInboundEmail(row?.service_inbound_email) || serviceInboundAddress(row?.id);
+  const crmAdfEmail = String(row?.crm_adf_email || "").trim();
+  return {
+    inboundEmail: intakeEmail,
+    intakeEmail,
+    serviceInboundEmail,
+    dailyCrmFeedEmail: intakeEmail,
+    crmAdfEmail,
+  };
+}
+
 function publicAccount(row, extra = {}) {
   const status = smsStatusOf(row);
   const connected = status === "CONNECTED";
@@ -59,7 +79,7 @@ function publicAccount(row, extra = {}) {
     hasAuthToken: Boolean(row.sms_auth_token),
     planType: row.plan_type || null,
     emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
-    inboundEmail: row.inbound_email || "",
+    ...emailFields(row),
     ...tcpaFields(row),
     status,
     connected,
@@ -72,11 +92,28 @@ function publicAccount(row, extra = {}) {
   };
 }
 
+function disconnectedAccount(row, extra = {}) {
+  return {
+    connected: false,
+    planType: row.plan_type || null,
+    emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
+    ...emailFields(row),
+    managerMobile: row.sms_manager_mobile || "",
+    managerMobileLabel: ALERT_CELL_LABEL,
+    managerEmail: row.sms_manager_email || "",
+    managerEmailLabel: ALERT_EMAIL_LABEL,
+    ...tcpaFields(row),
+    ...extra,
+  };
+}
+
 async function loadRow(dealershipId) {
   const [rows] = await pool.query(
-    `SELECT id, name, legal_name, timezone, plan_type, email_ai_enabled, inbound_email,
+    `SELECT id, name, legal_name, timezone, plan_type, email_ai_enabled,
+            inbound_email, service_inbound_email, crm_adf_email,
             sms_provider, sms_account_sid, sms_auth_token,
-            sms_phone_number, sms_a2p_status, sms_manager_mobile, sms_manager_email, sms_profile_id, sms_status, updated_at
+            sms_phone_number, sms_a2p_status, sms_manager_mobile, sms_manager_email,
+            sms_profile_id, sms_status, updated_at
      FROM dealerships
      WHERE id = ?
      LIMIT 1`,
@@ -117,32 +154,115 @@ function readA2pStatus(body, current) {
   return status;
 }
 
-async function saveTcpaFields(dealershipId, body, current) {
-  const legalName = readLegalName(body, current);
+function readCrmAdfEmail(body, current) {
+  if (body.crmAdfEmail === undefined && body.crm_adf_email === undefined) {
+    return String(current?.crm_adf_email || "").trim();
+  }
+  const raw = body.crmAdfEmail !== undefined ? body.crmAdfEmail : body.crm_adf_email;
+  return String(raw || "").trim().toLowerCase();
+}
+
+function optionalCrmAdfEmail(email) {
+  if (!email) return "";
+  if (email.length > 191 || !EMAIL_PATTERN.test(email)) {
+    throw new AppError("CRM ADF email must be a valid email address", 400);
+  }
+  return email;
+}
+
+function wantsSettingsOnlyFields(body) {
+  return (
+    body.managerMobile !== undefined ||
+    body.managerPhone !== undefined ||
+    body.alertPhone !== undefined ||
+    body.cellPhone !== undefined ||
+    body.managerEmail !== undefined ||
+    body.email !== undefined ||
+    body.crmAdfEmail !== undefined ||
+    body.crm_adf_email !== undefined ||
+    body.legalName !== undefined ||
+    body.legal_name !== undefined ||
+    body.smsA2pStatus !== undefined ||
+    body.sms_a2p_status !== undefined ||
+    body.a2pStatus !== undefined ||
+    body.a2p_status !== undefined
+  );
+}
+
+async function ensureIntakeEmails(dealershipId, current) {
+  const intake = cleanInboundEmail(current?.inbound_email) || inboundAddress(dealershipId);
+  const service =
+    cleanInboundEmail(current?.service_inbound_email) || serviceInboundAddress(dealershipId);
+  if (
+    cleanInboundEmail(current?.inbound_email) === intake &&
+    cleanInboundEmail(current?.service_inbound_email) === service
+  ) {
+    return current;
+  }
+  await pool.query(
+    `UPDATE dealerships
+     SET inbound_email = COALESCE(NULLIF(TRIM(inbound_email), ''), ?),
+         service_inbound_email = COALESCE(NULLIF(TRIM(service_inbound_email), ''), ?)
+     WHERE id = ?`,
+    [intake, service, dealershipId]
+  );
+  return loadRow(dealershipId);
+}
+
+async function saveSettingsFields(dealershipId, body, current) {
+  const withEmails = await ensureIntakeEmails(dealershipId, current);
+  const legalName = readLegalName(body, withEmails);
   if (legalName && legalName.length > 191) {
     throw new AppError("Legal dealership name must be 191 characters or less", 400);
   }
-  const smsA2pStatus = readA2pStatus(body, current);
+  const smsA2pStatus = readA2pStatus(body, withEmails);
+
+  let managerMobile = withEmails.sms_manager_mobile || "";
+  if (
+    body.managerMobile !== undefined ||
+    body.managerPhone !== undefined ||
+    body.alertPhone !== undefined ||
+    body.cellPhone !== undefined
+  ) {
+    managerMobile = requireManagerMobile(
+      readManagerMobile(body, withEmails),
+      withEmails.sms_phone_number || ""
+    );
+  }
+
+  let managerEmail = String(withEmails.sms_manager_email || "").trim();
+  if (body.managerEmail !== undefined || body.email !== undefined) {
+    managerEmail = optionalManagerEmail(readManagerEmail(body, withEmails));
+  }
+
+  let crmAdfEmail = String(withEmails.crm_adf_email || "").trim();
+  if (body.crmAdfEmail !== undefined || body.crm_adf_email !== undefined) {
+    crmAdfEmail = optionalCrmAdfEmail(readCrmAdfEmail(body, withEmails));
+  }
+
   await pool.query(
-    `UPDATE dealerships SET legal_name = ?, sms_a2p_status = ? WHERE id = ?`,
-    [legalName || null, smsA2pStatus, dealershipId]
+    `UPDATE dealerships
+     SET legal_name = ?,
+         sms_a2p_status = ?,
+         sms_manager_mobile = ?,
+         sms_manager_email = ?,
+         crm_adf_email = ?
+     WHERE id = ?`,
+    [
+      legalName || null,
+      smsA2pStatus,
+      managerMobile || null,
+      managerEmail || null,
+      crmAdfEmail || null,
+      dealershipId,
+    ]
   );
+
   const saved = await loadRow(dealershipId);
   if (saved?.sms_provider && saved?.sms_phone_number) {
-    return publicAccount(saved, { message: "Legal name saved." });
+    return publicAccount(saved, { message: "Settings saved." });
   }
-  return {
-    connected: false,
-    planType: saved.plan_type || null,
-    emailAiEnabled: Boolean(Number(saved.email_ai_enabled)),
-    inboundEmail: saved.inbound_email || "",
-    managerMobile: saved.sms_manager_mobile || "",
-    managerMobileLabel: ALERT_CELL_LABEL,
-    managerEmail: saved.sms_manager_email || "",
-    managerEmailLabel: ALERT_EMAIL_LABEL,
-    ...tcpaFields(saved),
-    message: "Legal name saved.",
-  };
+  return disconnectedAccount(saved, { message: "Settings saved." });
 }
 
 function readManagerMobile(body, current) {
@@ -177,14 +297,13 @@ function readManagerEmail(body, current) {
   return String(raw || "").trim();
 }
 
-function requireManagerEmail(email) {
-  if (!email) {
-    throw new AppError(`${ALERT_EMAIL_LABEL} is required`, 400);
-  }
-  if (email.length > 191 || !EMAIL_PATTERN.test(email)) {
+function optionalManagerEmail(email) {
+  const value = String(email || "").trim();
+  if (!value) return "";
+  if (value.length > 191 || !EMAIL_PATTERN.test(value)) {
     throw new AppError("Manager email must be a valid email address", 400);
   }
-  return email;
+  return value;
 }
 
 async function sendConnectTest(row, plainToken) {
@@ -228,20 +347,11 @@ async function getSmsAccount(dealershipId) {
     });
   }
 
-  const row = await loadRow(dealershipId);
-  if (!row) throw new AppError("Dealership not found", 404);
+  const loaded = await loadRow(dealershipId);
+  if (!loaded) throw new AppError("Dealership not found", 404);
+  const row = await ensureIntakeEmails(dealershipId, loaded);
   if (!row.sms_provider || !row.sms_phone_number) {
-    return {
-      connected: false,
-      planType: row.plan_type || null,
-      emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
-      inboundEmail: row.inbound_email || "",
-      managerMobile: row.sms_manager_mobile || "",
-      managerMobileLabel: ALERT_CELL_LABEL,
-      managerEmail: row.sms_manager_email || "",
-      managerEmailLabel: ALERT_EMAIL_LABEL,
-      ...tcpaFields(row),
-    };
+    return disconnectedAccount(row);
   }
   return publicAccount(row);
 }
@@ -250,16 +360,14 @@ async function saveSmsAccount(dealershipId, body) {
   const current = await loadRow(dealershipId);
   if (!current) throw new AppError("Dealership not found", 404);
 
-  // Frontend Screen 1 saves legal name alone via PUT { legalName }.
-    const wantsSmsFields =
+  // Screen 1 can save manager/CRM/TCPA without re-sending carrier keys.
+  const wantsSmsFields =
     body.providerType !== undefined ||
     body.accountSid !== undefined ||
     body.phoneNumber !== undefined ||
     body.authToken !== undefined;
-  if (!wantsSmsFields && (body.legalName !== undefined || body.legal_name !== undefined ||
-      body.smsA2pStatus !== undefined || body.sms_a2p_status !== undefined ||
-      body.a2pStatus !== undefined || body.a2p_status !== undefined)) {
-    return saveTcpaFields(dealershipId, body, current);
+  if (!wantsSmsFields && wantsSettingsOnlyFields(body)) {
+    return saveSettingsFields(dealershipId, body, current);
   }
 
   const providerType = canonicalProvider(body.providerType);
@@ -277,9 +385,11 @@ async function saveSmsAccount(dealershipId, body) {
   }
 
   const managerMobile = requireManagerMobile(readManagerMobile(body, current), phoneNumber);
-  const managerEmail = requireManagerEmail(readManagerEmail(body, current));
+  // Screen 1: Manager Email is optional.
+  const managerEmail = optionalManagerEmail(readManagerEmail(body, current));
+  const crmAdfEmail = optionalCrmAdfEmail(readCrmAdfEmail(body, current));
 
-  const timezone = String(body.timezone || "").trim();
+  const timezone = String(body.timezone || current.timezone || "America/New_York").trim();
   if (!timezone) throw new AppError("Timezone is required", 400);
   try {
     Intl.DateTimeFormat("en-US", { timeZone: timezone });
@@ -320,6 +430,9 @@ async function saveSmsAccount(dealershipId, body) {
     throw new AppError("Legal dealership name must be 191 characters or less", 400);
   }
   const smsA2pStatus = readA2pStatus(body, current);
+  const intakeEmail = cleanInboundEmail(current.inbound_email) || inboundAddress(dealershipId);
+  const serviceEmail =
+    cleanInboundEmail(current.service_inbound_email) || serviceInboundAddress(dealershipId);
 
   await pool.query(
     `UPDATE dealerships
@@ -329,6 +442,9 @@ async function saveSmsAccount(dealershipId, body) {
          sms_phone_number = ?,
          sms_manager_mobile = ?,
          sms_manager_email = ?,
+         crm_adf_email = ?,
+         inbound_email = COALESCE(NULLIF(TRIM(inbound_email), ''), ?),
+         service_inbound_email = COALESCE(NULLIF(TRIM(service_inbound_email), ''), ?),
          sms_profile_id = ?,
          sms_status = 'CONNECTED',
          plan_type = 'full',
@@ -342,7 +458,10 @@ async function saveSmsAccount(dealershipId, body) {
       encryptedToken,
       phoneNumber,
       managerMobile,
-      managerEmail,
+      managerEmail || null,
+      crmAdfEmail || null,
+      intakeEmail,
+      serviceEmail,
       carrierProfileId,
       timezone,
       legalName || null,
@@ -404,7 +523,7 @@ async function connectSmsAccount(dealershipId) {
     throw new AppError("Text account is already connected", 400);
   }
   requireManagerMobile(row.sms_manager_mobile || "", row.sms_phone_number);
-  requireManagerEmail(row.sms_manager_email || "");
+  optionalManagerEmail(row.sms_manager_email || "");
   await pool.query(
     `UPDATE dealerships SET sms_status = 'CONNECTED', plan_type = 'full' WHERE id = ?`,
     [dealershipId]

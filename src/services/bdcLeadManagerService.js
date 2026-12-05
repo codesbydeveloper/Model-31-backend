@@ -230,7 +230,19 @@ async function getOverview(dealershipId, query = {}) {
     sampleInventoryUrl: "/api/dealership/crm/inventory/sample",
     sampleSoldUrl: "/api/dealership/crm/sold/sample",
     chargesUrl: "/api/dealership/crm/sold",
-    leadColumns: ["name", "phone", "email", "vehicle_interest", "trade_in"],
+    hubUrl: "/api/dealership/crm/hub",
+    leadColumns: [
+      "name",
+      "phone",
+      "email",
+      "vehicle_interest",
+      "trade_in",
+      "tcpa_consent_status",
+      "consent_timestamp",
+      "consent_source",
+      "consent_ip_or_signature",
+    ],
+    leadRequiredColumns: ["name", "phone", "vehicle_interest"],
     inventoryColumns: [
       "vin",
       "stock_number",
@@ -244,8 +256,49 @@ async function getOverview(dealershipId, query = {}) {
       "min_price",
       "image_url",
     ],
-    soldColumns: ["buyer_name", "buyer_phone", "vin", "stock_number", "sold_date"],
+    inventoryRequiredColumns: ["vin", "year", "make", "model", "price"],
+    soldColumns: ["buyer_name", "buyer_phone", "vin", "sold_date"],
+    soldRequiredColumns: ["buyer_name", "buyer_phone", "vin", "sold_date"],
   };
+}
+
+function getCsvHub(dealershipId) {
+  return getOverview(dealershipId).then((overview) => ({
+    pageTitle: "CSV Hub",
+    description: "Inventory / Old leads / Sold — upload only these three files.",
+    blocks: [
+      {
+        key: "inventory",
+        title: "Inventory",
+        requiredColumns: overview.inventoryRequiredColumns,
+        columns: overview.inventoryColumns,
+        sampleUrl: overview.sampleInventoryUrl,
+        uploadUrl: overview.uploadInventoryUrl,
+      },
+      {
+        key: "old_leads",
+        title: "Old leads",
+        requiredColumns: overview.leadRequiredColumns,
+        columns: overview.leadColumns,
+        sampleUrl: overview.sampleLeadsUrl,
+        uploadUrl: overview.uploadLeadsUrl,
+        notes: [
+          "Consent columns required to text",
+          "No consent = imported but no text",
+          "Outreach: 2 msgs/sec, 8 AM–9 PM only",
+        ],
+      },
+      {
+        key: "sold",
+        title: "Sold",
+        requiredColumns: overview.soldRequiredColumns,
+        columns: overview.soldColumns,
+        sampleUrl: overview.sampleSoldUrl,
+        uploadUrl: overview.uploadSoldUrl,
+      },
+    ],
+    ...overview,
+  }));
 }
 
 async function uploadLeads(dealershipId, file) {
@@ -256,6 +309,7 @@ async function uploadLeads(dealershipId, file) {
   let skipped = 0;
   const errors = [];
   const rowReport = [];
+  const outreachTargets = [];
 
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index];
@@ -265,13 +319,16 @@ async function uploadLeads(dealershipId, file) {
     const vehicle = cell(row, "vehicle_interest", "vehicle");
     if (!name || !phone || !vehicle) {
       skipped += 1;
-      errors.push("Skipped a row missing name, phone, or vehicle_interest");
+      const reason = "missing name, phone, or vehicle_interest";
+      errors.push(`Row ${rowNumber}: ${reason}`);
+      rowReport.push(`Row ${rowNumber}: ${reason}`);
       continue;
     }
     const email = cell(row, "email", "customer_email");
     const tradeIn = cell(row, "trade_in", "tradein");
     const consent = parseCsvConsent(row);
     const match = await Lead.findByPhone(dealershipId, phone);
+    let leadId = match?.id || null;
     if (match) {
       await Lead.update(match.id, {
         ...match,
@@ -284,8 +341,9 @@ async function uploadLeads(dealershipId, file) {
         ...consent.data,
       });
       updated += 1;
+      leadId = match.id;
     } else {
-      await Lead.create({
+      const createdLead = await Lead.create({
         customerName: name,
         customerPhone: phone,
         customerEmail: email || null,
@@ -300,20 +358,37 @@ async function uploadLeads(dealershipId, file) {
         ...consent.data,
       });
       created += 1;
+      leadId = createdLead?.id || createdLead?.leadId || null;
+      if (!leadId) {
+        const again = await Lead.findByPhone(dealershipId, phone);
+        leadId = again?.id || null;
+      }
     }
     if (!consent.valid) {
       rowReport.push(`Row ${rowNumber}: ${consent.reason}, imported but texting blocked`);
+    } else if (leadId) {
+      outreachTargets.push({
+        leadId,
+        phone,
+        customerName: name,
+        vehicle,
+      });
+      rowReport.push(`Row ${rowNumber}: ok — consent valid, outreach queued`);
     }
   }
 
+  const { queueOldLeadOutreach } = require("./csvLeadOutreachService");
+  const outreach = await queueOldLeadOutreach(dealershipId, outreachTargets);
+
   const overview = await getOverview(dealershipId);
   return {
-    message: `Leads uploaded. ${created} new, ${updated} updated, ${skipped} skipped.`,
+    message: `Leads uploaded. ${created} new, ${updated} updated, ${skipped} skipped. ${outreach.outreachMessage}`,
     created,
     updated,
     skipped,
-    errors: errors.slice(0, 8),
+    errors: errors.slice(0, 20),
     rowReport,
+    ...outreach,
     ...overview,
   };
 }
@@ -324,8 +399,11 @@ async function uploadInventory(dealershipId, file) {
   let created = 0;
   let updated = 0;
   let skipped = 0;
+  const rowReport = [];
 
-  for (const row of rows) {
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    const rowNumber = index + 2;
     const vin = cell(row, "vin").toUpperCase();
     const year = Number(cell(row, "year")) || null;
     const make = cell(row, "make");
@@ -333,6 +411,7 @@ async function uploadInventory(dealershipId, file) {
     const price = Number(String(cell(row, "price")).replace(/[^0-9.]/g, ""));
     if (!vin || !year || !make || !model || !(price > 0)) {
       skipped += 1;
+      rowReport.push(`Row ${rowNumber}: missing vin, year, make, model, or price`);
       continue;
     }
     const trim = cell(row, "trim");
@@ -375,6 +454,7 @@ async function uploadInventory(dealershipId, file) {
       } catch (err) {
         if (err.code === "ER_DUP_ENTRY") {
           skipped += 1;
+          rowReport.push(`Row ${rowNumber}: duplicate vin/stock — skipped`);
           continue;
         }
         throw err;
@@ -384,6 +464,9 @@ async function uploadInventory(dealershipId, file) {
     if (savedVehicle?.id && imageUrl) {
       await MerchandisingVehicle.upsertPrimaryImage(savedVehicle.id, imageUrl);
     }
+    const action =
+      existing && existing.dealershipId === dealershipId ? "updated" : "created";
+    rowReport.push(`Row ${rowNumber}: ok — ${action} ${vin}`);
   }
 
   const overview = await getOverview(dealershipId);
@@ -392,6 +475,7 @@ async function uploadInventory(dealershipId, file) {
     created,
     updated,
     skipped,
+    rowReport,
     ...overview,
   };
 }
@@ -529,19 +613,24 @@ async function uploadSold(dealershipId, file) {
   let charged = 0;
   let skipped = 0;
   let duplicates = 0;
+  const rowReport = [];
 
-  for (const row of rows) {
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    const rowNumber = index + 2;
     const name = cell(row, "buyer_name", "name", "customer_name");
     const phone = normalizePhone(cell(row, "buyer_phone", "phone", "customer_phone"));
     const vin = normalizeVin(cell(row, "vin"));
     const soldDate = parseSoldDate(cell(row, "sold_date", "sale_date", "date"));
     if (!name || !phone || !vin || !soldDate) {
       skipped += 1;
+      rowReport.push(`Row ${rowNumber}: missing buyer_name, buyer_phone, vin, or sold_date`);
       continue;
     }
     const lead = await findAiLeadByPhone(dealershipId, phone);
     if (!lead) {
       skipped += 1;
+      rowReport.push(`Row ${rowNumber}: no matching AI/conversation lead for phone — skipped`);
       continue;
     }
     const result = await addCharge({
@@ -560,9 +649,16 @@ async function uploadSold(dealershipId, file) {
     } catch (err) {
       console.error("[CRM] Sold suppress failed:", err.message);
     }
-    if (result.duplicate) duplicates += 1;
-    else if (result.charged) charged += 1;
-    else skipped += 1;
+    if (result.duplicate) {
+      duplicates += 1;
+      rowReport.push(`Row ${rowNumber}: already billed — $31 not charged again`);
+    } else if (result.charged) {
+      charged += 1;
+      rowReport.push(`Row ${rowNumber}: ok — $31 charged, vehicle removed from Billboard`);
+    } else {
+      skipped += 1;
+      rowReport.push(`Row ${rowNumber}: skipped`);
+    }
   }
 
   const list = await listCharges(dealershipId, { page: 1, limit: 10 });
@@ -572,6 +668,7 @@ async function uploadSold(dealershipId, file) {
     duplicates,
     skipped,
     amount: CHARGE_AMOUNT,
+    rowReport,
     ...list,
   };
 }
@@ -582,12 +679,21 @@ async function markSold(dealershipId, leadId) {
     throw new AppError("Lead not found", 404);
   }
   if (String(lead.status).toUpperCase() === "CLOSED") {
-    throw new AppError("This lead is already marked sold", 400);
+    return {
+      message: "Already marked sold — $31 was not charged again",
+      alreadySold: true,
+      charged: false,
+      duplicate: true,
+      amount: 0,
+      lead: bdcLead(lead),
+    };
   }
   const updated = await Lead.updateStatus(leadId, "CLOSED");
+  let charged = false;
+  let duplicate = false;
   const aiLead = await findAiLeadByPhone(dealershipId, lead.customerPhone);
   if (aiLead && aiLead.id === lead.id) {
-    await addCharge({
+    const result = await addCharge({
       dealershipId,
       lead: updated,
       buyerName: updated.customerName,
@@ -596,9 +702,19 @@ async function markSold(dealershipId, leadId) {
       soldDate: todayStamp(),
       source: "MARK_SOLD",
     });
+    charged = Boolean(result?.charged);
+    duplicate = Boolean(result?.duplicate);
   }
   return {
-    message: "Lead marked sold",
+    message: charged
+      ? "Lead marked sold — $31 charged"
+      : duplicate
+        ? "Lead marked sold — $31 already billed (not charged twice)"
+        : "Lead marked sold",
+    alreadySold: false,
+    charged,
+    duplicate,
+    amount: charged ? 31 : 0,
     lead: bdcLead(updated),
   };
 }
@@ -645,6 +761,7 @@ function sampleSoldCsv() {
 
 module.exports = {
   getOverview,
+  getCsvHub,
   uploadLeads,
   uploadInventory,
   uploadSold,

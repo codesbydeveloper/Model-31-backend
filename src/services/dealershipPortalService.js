@@ -341,7 +341,38 @@ async function listConversations(dealershipId, query = {}) {
   await getDealershipContext(dealershipId);
   const search = String(query.search || "").trim();
   const conversations = await Conversation.listConversationLeads(dealershipId, search);
-  return { conversations, search };
+  return { conversations, threads: conversations, search };
+}
+
+function threadExtrasFromLead(lead, messages = []) {
+  const last = [...messages].reverse().find((item) => item.message) || null;
+  const lastChannel =
+    Conversation.normalizeChannel(last?.channel) ||
+    (lead.customerPhone ? "sms" : lead.customerEmail ? "email" : "sms");
+  const copyNote = Conversation.buildCopyNote(
+    {
+      customer_name: lead.customerName,
+      customer_phone: lead.customerPhone,
+      customer_email: lead.customerEmail,
+      vehicle: lead.vehicle,
+      source_code: lead.sourceCode,
+      salesperson_name: lead.salesperson,
+      status: lead.status,
+      on_lot: lead.onLot ? 1 : 0,
+      last_message: last?.message || "",
+    },
+    { channel: lastChannel }
+  );
+  return {
+    channel: lastChannel,
+    copyNote,
+    humanTakeover: Boolean(lead.humanTakeover),
+    sourceCode: lead.sourceCode || "DEALER",
+    locked: Boolean(lead.locked),
+    onLot: Boolean(lead.onLot),
+    vipOnLot: Boolean(lead.onLot || lead.vipOnLot),
+    onLotBadge: lead.onLot || lead.vipOnLot ? "VIP ON LOT" : "",
+  };
 }
 
 async function getConversation(dealershipId, leadId, query = {}) {
@@ -359,10 +390,40 @@ async function getConversation(dealershipId, leadId, query = {}) {
       String(item.message || "").toLowerCase().includes(needle)
     );
   }
+  const extras = threadExtrasFromLead(lead, messages);
   return {
-    lead,
+    lead: { ...lead, ...extras },
     messages,
     search,
+    ...extras,
+  };
+}
+
+async function setHumanTakeover(dealershipId, leadId, body = {}) {
+  const lead = await assertLeadInDealership(leadId, dealershipId);
+  const raw =
+    body.humanTakeover !== undefined
+      ? body.humanTakeover
+      : body.takeover !== undefined
+        ? body.takeover
+        : body.enabled;
+  if (raw === undefined) {
+    throw new AppError("humanTakeover is required (true/false)", 400);
+  }
+  const on = raw === true || raw === 1 || String(raw).toLowerCase() === "true" || String(raw) === "1";
+  await pool.query(`UPDATE leads SET human_takeover = ? WHERE id = ? AND dealership_id = ?`, [
+    on ? 1 : 0,
+    lead.id,
+    dealershipId,
+  ]);
+  const updated = await assertLeadInDealership(leadId, dealershipId);
+  return {
+    message: on
+      ? "Human Takeover ON — AI will stop auto-replies for this lead"
+      : "Human Takeover OFF — AI can reply again",
+    leadId: updated.id,
+    humanTakeover: Boolean(updated.humanTakeover),
+    lead: updated,
   };
 }
 
@@ -371,15 +432,18 @@ async function sendMessage(dealershipId, leadId, body) {
   if (!body.message || String(body.message).trim() === "") {
     throw new AppError("message is required", 400);
   }
-  const senderType = body.senderType || "AI";
+  const senderType = body.senderType || "STAFF";
   if (!["CUSTOMER", "AI", "STAFF"].includes(senderType)) {
     throw new AppError("senderType must be CUSTOMER, AI, or STAFF", 400);
   }
   const text = String(body.message).trim();
+  const channel =
+    Conversation.normalizeChannel(body.channel) ||
+    (lead.customerPhone ? "sms" : "email");
   const { sendFacebookReplyToLead } = require("./facebookReplyService");
   const facebook = await sendFacebookReplyToLead(leadId, text);
   if (facebook.sent) return facebook.message;
-  if (senderType !== "CUSTOMER") {
+  if (senderType !== "CUSTOMER" && channel === "sms") {
     const guard = await tcpaConsentGuard({
       dealershipId: lead.dealershipId,
       leadId: lead.id,
@@ -399,6 +463,7 @@ async function sendMessage(dealershipId, leadId, body) {
     leadId,
     senderType,
     message: text,
+    channel,
   });
   return message;
 }
@@ -667,6 +732,7 @@ module.exports = {
   assignLead,
   listConversations,
   getConversation,
+  setHumanTakeover,
   sendMessage,
   listSalespeople,
   listBillboardReps,

@@ -149,6 +149,10 @@ app.use("/api/service-manager", serviceManagerRoutes);
 app.use("/api/service-advisor", serviceAdvisorRoutes);
 app.use("/api/inventory-manager", inventoryManagerRoutes);
 app.use("/api/super-admin/dashboard", superAdminDashboardRoutes);
+app.use(
+  "/api/super-admin/billing",
+  require("./src/routes/superAdminBillingRoutes")
+);
 app.use("/api/super-admin/crm-integrations", crmIntegrationsRoutes);
 app.use("/api/super-admin/customer-identity", customerIdentityRoutes);
 app.use("/api/super-admin/inventory", inventoryRoutes);

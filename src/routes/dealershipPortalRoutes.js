@@ -22,9 +22,16 @@ router.patch("/leads/:id/assign", ctrl.assignLead);
 router.patch("/leads/:id/reassign", ctrl.reassignBillboardLead);
 router.post("/leads/:id/reassign", ctrl.reassignBillboardLead);
 
+// Screen 2 inbox (+ alias)
 router.get("/conversations", ctrl.listConversations);
+router.get("/inbox", ctrl.listConversations);
 router.get("/conversations/:leadId", ctrl.getConversation);
+router.get("/inbox/:leadId", ctrl.getConversation);
 router.post("/conversations/:leadId/messages", ctrl.sendMessage);
+router.patch("/conversations/:leadId/human-takeover", ctrl.setHumanTakeover);
+router.put("/conversations/:leadId/human-takeover", ctrl.setHumanTakeover);
+router.patch("/leads/:id/human-takeover", ctrl.setHumanTakeover);
+router.put("/leads/:id/human-takeover", ctrl.setHumanTakeover);
 
 router.get("/salespeople", ctrl.listSalespeople);
 
@@ -36,6 +43,7 @@ router.put("/social-accounts/:id", ctrl.updateSocialAccount);
 router.post("/social-accounts/:id/disconnect", ctrl.disconnectSocialAccount);
 
 router.get("/crm", ctrl.getCrm);
+router.get("/crm/hub", ctrl.getCrmHub);
 router.get("/crm/leads/sample", ctrl.downloadSampleLeadsCsv);
 router.get("/crm/inventory/sample", ctrl.downloadSampleInventoryCsv);
 router.get("/crm/sold/sample", ctrl.downloadSampleSoldCsv);

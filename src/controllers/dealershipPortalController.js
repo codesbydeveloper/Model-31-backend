@@ -134,6 +134,19 @@ async function sendMessage(req, res, next) {
   }
 }
 
+async function setHumanTakeover(req, res, next) {
+  try {
+    const data = await dealershipPortalService.setHumanTakeover(
+      req.dealershipId,
+      req.params.leadId || req.params.id,
+      req.body || {}
+    );
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function listSalespeople(req, res, next) {
   try {
     const data = await dealershipPortalService.listSalespeople(
@@ -234,6 +247,15 @@ function sendSampleCsv(res, file) {
   res.setHeader("Content-Type", file.contentType);
   res.setHeader("Content-Disposition", `attachment; filename="${file.filename}"`);
   return res.status(200).send(file.content);
+}
+
+async function getCrmHub(req, res, next) {
+  try {
+    const data = await bdcLeadManagerService.getCsvHub(req.dealershipId);
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
 }
 
 async function downloadSampleLeadsCsv(req, res, next) {
@@ -444,6 +466,7 @@ module.exports = {
   reassignBillboardLead,
   listConversations,
   getConversation,
+  setHumanTakeover,
   sendMessage,
   listSalespeople,
   listBillboardReps,
@@ -452,6 +475,7 @@ module.exports = {
   updateSocialAccount,
   disconnectSocialAccount,
   getCrm,
+  getCrmHub,
   downloadSampleLeadsCsv,
   downloadSampleInventoryCsv,
   downloadSampleSoldCsv,

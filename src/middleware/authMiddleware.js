@@ -26,7 +26,18 @@ async function authMiddleware(req, res, next) {
       return error(res, "Invalid or expired token", 401);
     }
 
-    req.user = user;
+    // Screen 4 View Rooftop: Super Admin short-lived token with viewRooftopId.
+    const viewRooftopId = String(decoded.viewRooftopId || "").trim();
+    if (user.role === "Super Admin" && viewRooftopId) {
+      req.viewRooftopId = viewRooftopId;
+      req.user = {
+        ...user,
+        dealershipId: viewRooftopId,
+        viewingRooftop: true,
+      };
+    } else {
+      req.user = user;
+    }
     next();
   } catch (err) {
     next(err);
@@ -42,6 +53,11 @@ function requireSuperAdmin(req, res, next) {
 
 function requireDealershipPortal(req, res, next) {
   const { DEALERSHIP_PORTAL_ROLES } = require("../utils/constants");
+  // Super Admin View Rooftop token may open dealer Screens 1–3.
+  if (req.user?.role === "Super Admin" && req.viewRooftopId) {
+    req.dealershipId = req.viewRooftopId;
+    return next();
+  }
   if (!req.user || !DEALERSHIP_PORTAL_ROLES.includes(req.user.role)) {
     return error(res, "Dealership access required", 403);
   }

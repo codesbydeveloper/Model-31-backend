@@ -285,6 +285,7 @@ async function sendAndRecord(
       leadId: message.lead_id,
       senderType: "AI",
       message: outbound,
+      channel: "sms",
     });
     await rememberOfferedFromReply(message.lead_id, outbound, account.timezone);
   }
@@ -304,6 +305,33 @@ async function processOne() {
     }
     if (account.paused) {
       await mark(message.id, "skipped", "Text account is disconnected");
+      return true;
+    }
+
+    // Screen 3: old-leads CSV outreach — send the queued body (not an AI reply).
+    const { isCsvOutreachMessage } = require("./csvLeadOutreachService");
+    if (isCsvOutreachMessage(message)) {
+      if (await isOptedOut(account.dealershipId, message.from_number)) {
+        await mark(message.id, "skipped", "Customer texted STOP");
+        return true;
+      }
+      if (message.lead_id && (await Conversation.isHumanTakeover(message.lead_id))) {
+        await mark(message.id, "skipped", "Human Takeover ON");
+        return true;
+      }
+      if (isQuietHours(account.timezone)) {
+        const sendAfter = formatUtcSql(nextOpenUtc(account.timezone));
+        await mark(message.id, "held", null, sendAfter);
+        return true;
+      }
+      const outreachSend = await sendAndRecord(message, account, message.body, {
+        path: "csv_old_leads_outreach",
+      });
+      console.log(
+        outreachSend.sent
+          ? `[CSV] Outreach sent for ${message.id}.`
+          : `[CSV] Outreach ${outreachSend.action} for ${message.id}: ${outreachSend.reason}.`
+      );
       return true;
     }
 
@@ -411,6 +439,13 @@ async function processOne() {
       const sendAfter = formatUtcSql(nextOpenUtc(account.timezone));
       await mark(message.id, "held", null, sendAfter);
       console.log(`[SMS] Held message ${message.id} until ${sendAfter} UTC.`);
+      return true;
+    }
+
+    // Screen 2: Human Takeover ON → AI must not auto-reply.
+    if (message.lead_id && (await Conversation.isHumanTakeover(message.lead_id))) {
+      await mark(message.id, "skipped", "Human Takeover ON");
+      console.log(`[SMS] Skipped AI reply for ${message.id}: Human Takeover ON.`);
       return true;
     }
 

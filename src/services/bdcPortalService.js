@@ -312,6 +312,7 @@ async function sendMessage(leadId, body) {
     leadId,
     senderType,
     message: text,
+    channel: lead.customerPhone ? "sms" : "email",
   });
 }
 
