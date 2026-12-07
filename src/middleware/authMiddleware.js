@@ -51,9 +51,22 @@ function requireSuperAdmin(req, res, next) {
   next();
 }
 
+function attachDealershipId(req, res) {
+  // Super Admin View Rooftop token may open dealer Screens 1–3.
+  if (req.user?.role === "Super Admin" && req.viewRooftopId) {
+    req.dealershipId = req.viewRooftopId;
+    return true;
+  }
+  if (!req.user?.dealershipId) {
+    error(res, "No dealership assigned to this account", 403);
+    return false;
+  }
+  req.dealershipId = req.user.dealershipId;
+  return true;
+}
+
 function requireDealershipPortal(req, res, next) {
   const { DEALERSHIP_PORTAL_ROLES } = require("../utils/constants");
-  // Super Admin View Rooftop token may open dealer Screens 1–3.
   if (req.user?.role === "Super Admin" && req.viewRooftopId) {
     req.dealershipId = req.viewRooftopId;
     return next();
@@ -61,10 +74,25 @@ function requireDealershipPortal(req, res, next) {
   if (!req.user || !DEALERSHIP_PORTAL_ROLES.includes(req.user.role)) {
     return error(res, "Dealership access required", 403);
   }
-  if (!req.user.dealershipId) {
-    return error(res, "No dealership assigned to this account", 403);
+  if (!attachDealershipId(req, res)) return;
+  next();
+}
+
+/**
+ * Read-only dealership screens (Settings / CSV Hub / Verified Sold):
+ * Admin + Manager can edit elsewhere; Salesperson may VIEW only.
+ */
+function requireDealershipRead(req, res, next) {
+  const { DEALERSHIP_PORTAL_ROLES } = require("../utils/constants");
+  const role = req.user?.role;
+  const allowed =
+    role === "Salesperson" ||
+    DEALERSHIP_PORTAL_ROLES.includes(role) ||
+    (role === "Super Admin" && req.viewRooftopId);
+  if (!req.user || !allowed) {
+    return error(res, "Dealership access required", 403);
   }
-  req.dealershipId = req.user.dealershipId;
+  if (!attachDealershipId(req, res)) return;
   next();
 }
 
@@ -141,6 +169,7 @@ module.exports = {
   authMiddleware,
   requireSuperAdmin,
   requireDealershipPortal,
+  requireDealershipRead,
   requireBdcManager,
   requireSalesperson,
   requireMarketingManager,

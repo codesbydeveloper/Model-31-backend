@@ -21,8 +21,28 @@ function formatResponseTime(assignedAt, acceptedAt) {
   return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
+function normalizeBuyerTier(value) {
+  const raw = String(value || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "_");
+  if (raw === "ADVOCATE" || raw === "ADV") return "ADVOCATE";
+  return "REGULAR";
+}
+
+function buyerTierBadges(buyerTier) {
+  const tier = normalizeBuyerTier(buyerTier);
+  return {
+    buyerTier: tier,
+    tierBadge: tier,
+    tierLabel: tier === "ADVOCATE" ? "🟣 ADVOCATE" : "🔵 REGULAR",
+    isAdvocate: tier === "ADVOCATE",
+  };
+}
+
 function mapRow(row) {
   if (!row) return null;
+  const buyer = buyerTierBadges(row.buyer_tier);
   return {
     id: row.id,
     customerName: row.customer_name,
@@ -36,6 +56,7 @@ function mapRow(row) {
     financing: row.financing || "",
     score: Number(row.score) || 0,
     tier: row.tier,
+    ...buyer,
     status: row.status,
     dealershipId: row.dealership_id || null,
     dealership: row.dealership_name || null,
@@ -357,6 +378,15 @@ async function updateStatus(id, status) {
   return findById(id);
 }
 
+/**
+ * Step 13: manager sets buyer badge tier REGULAR ↔ ADVOCATE.
+ */
+async function setBuyerTier(id, buyerTier) {
+  const tier = normalizeBuyerTier(buyerTier);
+  await pool.query(`UPDATE leads SET buyer_tier = ? WHERE id = ?`, [tier, id]);
+  return findById(id);
+}
+
 async function markOnLot(id, onLot = true) {
   const flag = onLot ? 1 : 0;
   await pool.query(
@@ -472,6 +502,8 @@ async function listQueue({ search = "", page = 1, limit = 10 } = {}) {
 }
 
 module.exports = {
+  normalizeBuyerTier,
+  buyerTierBadges,
   findById,
   findByPhone,
   list,
@@ -482,6 +514,7 @@ module.exports = {
   update,
   updateSalesFacts,
   updateStatus,
+  setBuyerTier,
   markOnLot,
   assignSalesperson,
   acceptAssignment,

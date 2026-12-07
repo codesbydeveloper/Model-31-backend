@@ -70,6 +70,12 @@ function mapVehicle(row, dealershipName = "") {
     vehicle,
     price: Number(row.price) || 0,
     minPrice: row.min_price === null || row.min_price === undefined ? null : Number(row.min_price),
+    // Step 11: floor_price aliases min_price; oem_map_price is separate
+    floorPrice: row.min_price === null || row.min_price === undefined ? null : Number(row.min_price),
+    oemMapPrice:
+      row.oem_map_price === null || row.oem_map_price === undefined
+        ? null
+        : Number(row.oem_map_price),
     daysInStock: days,
     photos: Number(row.photos_count) || 0,
     status,
@@ -90,6 +96,11 @@ function mapVehicle(row, dealershipName = "") {
       color: row.color || "",
       price: Number(row.price) || 0,
       minPrice: row.min_price === null || row.min_price === undefined ? null : Number(row.min_price),
+      floorPrice: row.min_price === null || row.min_price === undefined ? null : Number(row.min_price),
+      oemMapPrice:
+        row.oem_map_price === null || row.oem_map_price === undefined
+          ? null
+          : Number(row.oem_map_price),
       daysInStock: days,
       photos: Number(row.photos_count) || 0,
       merchStatus: STATUS_LABELS[status] || status,
@@ -300,10 +311,23 @@ async function create(data) {
   const stockNumber = data.stockNumber || (await nextStockNumber(data.dealershipId));
   const arrivedAt =
     data.arrivedAt || arrivedFromDays(data.daysInStock);
+  const minPrice =
+    data.minPrice !== undefined
+      ? data.minPrice
+      : data.floorPrice !== undefined
+        ? data.floorPrice
+        : null;
+  const oemMapPrice =
+    data.oemMapPrice !== undefined
+      ? data.oemMapPrice
+      : data.oem_map_price !== undefined
+        ? data.oem_map_price
+        : null;
+
   await pool.query(
     `INSERT INTO merchandising_vehicles
-      (id, dealership_id, stock_number, vin, year, make, model, trim, mileage, color, vehicle, price, min_price, photos_count, status, arrived_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, dealership_id, stock_number, vin, year, make, model, trim, mileage, color, vehicle, price, min_price, oem_map_price, photos_count, status, arrived_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       data.dealershipId,
@@ -320,9 +344,12 @@ async function create(data) {
       data.vehicle ||
         [data.year, data.make, data.model].filter(Boolean).join(" ").trim(),
       data.price || 0,
-      data.minPrice === undefined || data.minPrice === null || data.minPrice === ""
+      minPrice === undefined || minPrice === null || minPrice === ""
         ? null
-        : data.minPrice,
+        : minPrice,
+      oemMapPrice === undefined || oemMapPrice === null || oemMapPrice === ""
+        ? null
+        : oemMapPrice,
       data.photos || data.photosCount || 0,
       data.status || "NEEDS_PHOTOS",
       arrivedAt,
@@ -340,6 +367,19 @@ async function update(id, data) {
       : data.daysInStock !== undefined
         ? arrivedFromDays(data.daysInStock)
         : arrivedFromDays(existing.daysInStock);
+  const nextMinPrice =
+    data.minPrice !== undefined
+      ? data.minPrice
+      : data.floorPrice !== undefined
+        ? data.floorPrice
+        : existing.minPrice;
+  const nextOemMapPrice =
+    data.oemMapPrice !== undefined
+      ? data.oemMapPrice
+      : data.oem_map_price !== undefined
+        ? data.oem_map_price
+        : existing.oemMapPrice;
+
   await pool.query(
     `UPDATE merchandising_vehicles SET
       stock_number = ?,
@@ -353,6 +393,7 @@ async function update(id, data) {
       vehicle = ?,
       price = ?,
       min_price = ?,
+      oem_map_price = ?,
       photos_count = ?,
       status = ?,
       arrived_at = ?,
@@ -369,7 +410,12 @@ async function update(id, data) {
       data.color !== undefined ? data.color : existing.color,
       data.vehicle !== undefined ? data.vehicle : existing.vehicle,
       data.price !== undefined ? data.price : existing.price,
-      data.minPrice !== undefined ? data.minPrice : existing.minPrice,
+      nextMinPrice === undefined || nextMinPrice === null || nextMinPrice === ""
+        ? null
+        : nextMinPrice,
+      nextOemMapPrice === undefined || nextOemMapPrice === null || nextOemMapPrice === ""
+        ? null
+        : nextOemMapPrice,
       data.photos !== undefined
         ? data.photos
         : data.photosCount !== undefined

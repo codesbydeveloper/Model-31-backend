@@ -17,6 +17,7 @@ const { isAiPaused, writeAudit } = require("./aiAuthorizationService");
 const { wantsAppointment, bookEmailAppointment } = require("./emailAppointmentService");
 const { processServiceCheckIn } = require("./emailServiceCheckInService");
 const { markBuyerSold, markVehicleSold, optOutPhone } = require("./smsSoldCommandService");
+const { guardAiReply } = require("./model31ComplianceGuard");
 const {
   extractEmails,
   normalizeInbound,
@@ -193,8 +194,18 @@ async function saveVehicle(dealer, row) {
   const trim = cell(row, "trim");
   const color = cell(row, "color");
   const price = Number(String(cell(row, "price")).replace(/[^0-9.]/g, "")) || 0;
-  const minPriceRaw = cell(row, "min_price", "floor_price", "floor");
-  const minPrice = minPriceRaw ? Number(String(minPriceRaw).replace(/[^0-9.]/g, "")) : null;
+  const floorRaw = cell(row, "floor_price", "floor", "min_price");
+  const floorParsed = floorRaw
+    ? Number(String(floorRaw).replace(/[^0-9.]/g, ""))
+    : null;
+  const minPrice =
+    Number.isFinite(floorParsed) && floorParsed > 0 ? floorParsed : null;
+  const mapRaw = cell(row, "oem_map_price", "map_price", "oem_map", "map");
+  const mapParsed = mapRaw
+    ? Number(String(mapRaw).replace(/[^0-9.]/g, ""))
+    : null;
+  const oemMapPrice =
+    Number.isFinite(mapParsed) && mapParsed > 0 ? mapParsed : null;
   const mileageRaw = cell(row, "mileage", "miles");
   const mileage = mileageRaw ? Number(String(mileageRaw).replace(/[^0-9]/g, "")) : null;
   const stockNumber = cell(row, "stock_number", "stock");
@@ -212,7 +223,9 @@ async function saveVehicle(dealer, row) {
     mileage: Number.isFinite(mileage) ? mileage : existing?.mileage ?? null,
     vehicle,
     price: price > 0 ? price : existing?.price || 0,
-    minPrice: Number.isFinite(minPrice) && minPrice > 0 ? minPrice : existing?.minPrice ?? null,
+    minPrice: minPrice != null ? minPrice : existing?.minPrice ?? null,
+    floorPrice: minPrice != null ? minPrice : existing?.floorPrice ?? null,
+    oemMapPrice: oemMapPrice != null ? oemMapPrice : existing?.oemMapPrice ?? null,
     status: existing?.status === "SOLD" ? "LIVE" : existing?.status || "LIVE",
   };
   let savedVehicle = null;
@@ -305,14 +318,31 @@ async function saveSoldRow(dealer, row) {
   const vin = cell(row, "vin").toUpperCase();
   const stock = cell(row, "stock_number", "stock");
   const soldDate = sqlDate(cell(row, "sold_date", "sale_date", "date"));
+  const buyerName = cell(row, "buyer_name", "name", "customer_name");
+  const vehicleTitle = cell(row, "vehicle", "vehicle_title", "model");
   if (!phone && !vin && !stock) return "skipped";
+  let lead = null;
   if (phone) {
-    await markBuyerSold(dealer.id, phone);
+    lead = await markBuyerSold(dealer.id, phone);
     await optOutPhone(dealer.id, phone);
   }
+  let vehicle = null;
   if (vin || stock) {
-    await markVehicleSold(dealer.id, vin || stock);
+    vehicle = await markVehicleSold(dealer.id, vin || stock);
   }
+  // Step 2: nightly / email sold CSV → sold_attribution_log (never twice).
+  const { recordSoldAttribution, SOURCES, normalizeVin } = require("./soldAttributionService");
+  await recordSoldAttribution({
+    dealershipId: dealer.id,
+    vin: normalizeVin(vin || vehicle?.vin || ""),
+    stockNumber: stock || vehicle?.stockNumber || "",
+    vehicleTitle: vehicleTitle || vehicle?.vehicle || lead?.vehicle || "",
+    buyerName: buyerName || lead?.customerName || "",
+    buyerPhone: phone || lead?.customerPhone || "",
+    attributionSource: SOURCES.EMAIL_SOLD,
+    soldAt: soldDate || new Date(),
+    leadId: lead?.id || null,
+  });
   if (!soldDate && !phone && !vin && !stock) return "skipped";
   return "sold";
 }
@@ -426,7 +456,7 @@ async function askModel(system, user) {
 
 async function inventoryLines(dealershipId) {
   const [rows] = await pool.query(
-    `SELECT year, make, model, trim, price
+    `SELECT year, make, model, trim, price, min_price, oem_map_price
      FROM merchandising_vehicles
      WHERE dealership_id = ? AND status = 'LIVE'
      ORDER BY updated_at DESC
@@ -438,8 +468,13 @@ async function inventoryLines(dealershipId) {
     .map((row) => {
       const name = [row.year, row.make, row.model, row.trim].filter(Boolean).join(" ");
       const price = Number(row.price);
-      const money = price > 0 ? ` — $${price.toLocaleString("en-US")}` : "";
-      return `${name}${money}`;
+      const map = Number(row.oem_map_price);
+      const floor = Number(row.min_price);
+      const money = price > 0 ? ` — asking $${price.toLocaleString("en-US")}` : "";
+      const mapBit = map > 0 ? ` — MAP $${map.toLocaleString("en-US")} (never below)` : "";
+      const floorBit =
+        floor > 0 && !(map > 0) ? ` — floor $${floor.toLocaleString("en-US")}` : "";
+      return `${name}${money}${mapBit}${floorBit}`;
     })
     .join("\n");
 }
@@ -610,11 +645,23 @@ async function answerQuestion(dealer, mail, fields, options = {}) {
       "If an appointment was booked, confirm that exact date and time. " +
       "If the requested time is taken or outside hours, explain that and offer only the free times listed. " +
       "If the car is not listed, say it is not on the list and offer to help with other cars. " +
-      "Do not invent prices or invent appointment times that are not listed. Keep it under 90 words. Plain text.",
+      "Never quote below MAP when MAP is listed. Do not invent prices or invent appointment times that are not listed. Keep it under 90 words. Plain text.",
     `Dealership: ${dealer.name}\nInventory:\n${cars}\n${bookingBlock}\nPrior thread:\n${history || "none"}\n\nLatest customer email:\n${mail.text}`
   );
-  const text = String(reply?.reply || "").trim();
+  let text = String(reply?.reply || "").trim();
   if (!text) return result("question_saved", { leadId, replySent: false });
+  // Step 14: MAP floor + OEM disclaimer on $ quotes
+  try {
+    const guarded = await guardAiReply({
+      dealershipId: dealer.id,
+      text,
+      leadId,
+      customerText: mail.text || "",
+    });
+    text = guarded.text;
+  } catch (err) {
+    console.error("[EMAIL] Compliance guard failed:", err.message);
+  }
   await addThread(leadId, "AI", text);
   const replyFrom = String(dealer.inbound_email || "").trim();
   if (!replyFrom) {

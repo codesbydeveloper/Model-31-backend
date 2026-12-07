@@ -349,6 +349,9 @@ function threadExtrasFromLead(lead, messages = []) {
   const lastChannel =
     Conversation.normalizeChannel(last?.channel) ||
     (lead.customerPhone ? "sms" : lead.customerEmail ? "email" : "sms");
+  const channelInfo = Conversation.channelBadge(lastChannel);
+  const buyerTier = lead.buyerTier || "REGULAR";
+  const onLot = Boolean(lead.onLot || lead.vipOnLot);
   const copyNote = Conversation.buildCopyNote(
     {
       customer_name: lead.customerName,
@@ -358,20 +361,35 @@ function threadExtrasFromLead(lead, messages = []) {
       source_code: lead.sourceCode,
       salesperson_name: lead.salesperson,
       status: lead.status,
-      on_lot: lead.onLot ? 1 : 0,
+      on_lot: onLot ? 1 : 0,
+      buyer_tier: buyerTier,
       last_message: last?.message || "",
     },
-    { channel: lastChannel }
+    { channel: channelInfo.channel, buyerTier }
   );
   return {
-    channel: lastChannel,
+    // Step 12 inbox badges
+    buyerTier,
+    tierBadge: buyerTier,
+    tierLabel: buyerTier === "ADVOCATE" ? "🟣 ADVOCATE" : "🔵 REGULAR",
+    isAdvocate: buyerTier === "ADVOCATE",
+    channel: channelInfo.channel,
+    channelBadge: channelInfo.channelBadge,
+    channelLabel: channelInfo.channelLabel,
     copyNote,
     humanTakeover: Boolean(lead.humanTakeover),
     sourceCode: lead.sourceCode || "DEALER",
     locked: Boolean(lead.locked),
-    onLot: Boolean(lead.onLot),
-    vipOnLot: Boolean(lead.onLot || lead.vipOnLot),
-    onLotBadge: lead.onLot || lead.vipOnLot ? "VIP ON LOT" : "",
+    onLot,
+    vipOnLot: onLot,
+    onLotBadge: onLot ? "VIP ON LOT" : "",
+    vipOnLotBadge: onLot ? "🟠 VIP ON LOT" : "",
+    badges: {
+      tier: buyerTier,
+      tierLabel: buyerTier === "ADVOCATE" ? "🟣 ADVOCATE" : "🔵 REGULAR",
+      vipOnLot: onLot ? "VIP ON LOT" : null,
+      channel: channelInfo.channelBadge,
+    },
   };
 }
 
@@ -423,6 +441,72 @@ async function setHumanTakeover(dealershipId, leadId, body = {}) {
       : "Human Takeover OFF — AI can reply again",
     leadId: updated.id,
     humanTakeover: Boolean(updated.humanTakeover),
+    lead: updated,
+  };
+}
+
+/**
+ * Step 13: manager toggle REGULAR ↔ ADVOCATE (badge changes on inbox).
+ */
+async function setBuyerTier(dealershipId, leadId, body = {}, actor = null) {
+  const lead = await assertLeadInDealership(leadId, dealershipId);
+
+  // Portal is Dealership Admin/Manager (+ Super Admin View Rooftop). Block other roles if present.
+  const role = String(actor?.role || "").trim();
+  const allowed =
+    !role ||
+    role === "Dealership Admin" ||
+    role === "Dealership Manager" ||
+    (role === "Super Admin" && Boolean(actor?.viewingRooftop || actor?.dealershipId));
+  if (!allowed) {
+    throw new AppError("Only a dealership manager can change buyer tier", 403);
+  }
+
+  const Lead = require("../models/Lead");
+  let nextTier = null;
+
+  if (body.buyerTier !== undefined || body.tier !== undefined || body.buyer_tier !== undefined) {
+    nextTier = Lead.normalizeBuyerTier(
+      body.buyerTier !== undefined
+        ? body.buyerTier
+        : body.tier !== undefined
+          ? body.tier
+          : body.buyer_tier
+    );
+  } else if (body.advocate !== undefined || body.isAdvocate !== undefined) {
+    const raw = body.advocate !== undefined ? body.advocate : body.isAdvocate;
+    const on =
+      raw === true || raw === 1 || String(raw).toLowerCase() === "true" || String(raw) === "1";
+    nextTier = on ? "ADVOCATE" : "REGULAR";
+  } else if (body.toggle === true || String(body.toggle).toLowerCase() === "true") {
+    nextTier = Lead.normalizeBuyerTier(lead.buyerTier) === "ADVOCATE" ? "REGULAR" : "ADVOCATE";
+  }
+
+  if (!nextTier) {
+    throw new AppError(
+      "buyerTier is required (REGULAR or ADVOCATE). Or send advocate: true/false / toggle: true",
+      400
+    );
+  }
+
+  const updated = await Lead.setBuyerTier(lead.id, nextTier);
+  const badges = {
+    tier: updated.buyerTier,
+    tierLabel: updated.tierLabel,
+    vipOnLot: updated.onLot ? "VIP ON LOT" : null,
+  };
+
+  return {
+    message:
+      updated.buyerTier === "ADVOCATE"
+        ? "Buyer set to ADVOCATE"
+        : "Buyer set to REGULAR",
+    leadId: updated.id,
+    buyerTier: updated.buyerTier,
+    tierBadge: updated.tierBadge,
+    tierLabel: updated.tierLabel,
+    isAdvocate: updated.isAdvocate,
+    badges,
     lead: updated,
   };
 }
@@ -711,17 +795,29 @@ async function getSettings(dealershipId) {
   return { settings };
 }
 
-async function saveSettings(dealershipId, body) {
+async function saveSettings(dealershipId, body = {}) {
   await getDealershipContext(dealershipId);
-  const settings = await DealershipSettings.save(dealershipId, {
-    leadAlerts: body.leadAlerts !== undefined ? Boolean(body.leadAlerts) : true,
-    crmAutoSync: body.crmAutoSync !== undefined ? Boolean(body.crmAutoSync) : true,
-    appointmentReminders:
-      body.appointmentReminders !== undefined ? Boolean(body.appointmentReminders) : true,
-    afterHoursRouting:
-      body.afterHoursRouting !== undefined ? Boolean(body.afterHoursRouting) : false,
-  });
-  return { settings };
+  // Partial save — only sent fields change (keeps OEM disclaimer / toggles on refresh).
+  const payload = {};
+  if (body.leadAlerts !== undefined) payload.leadAlerts = Boolean(body.leadAlerts);
+  if (body.crmAutoSync !== undefined) payload.crmAutoSync = Boolean(body.crmAutoSync);
+  if (body.appointmentReminders !== undefined) {
+    payload.appointmentReminders = Boolean(body.appointmentReminders);
+  }
+  if (body.afterHoursRouting !== undefined) {
+    payload.afterHoursRouting = Boolean(body.afterHoursRouting);
+  }
+  if (body.oemLegalDisclaimer !== undefined || body.oem_legal_disclaimer !== undefined) {
+    payload.oemLegalDisclaimer =
+      body.oemLegalDisclaimer !== undefined
+        ? body.oemLegalDisclaimer
+        : body.oem_legal_disclaimer;
+  }
+  const settings = await DealershipSettings.save(dealershipId, payload);
+  return {
+    message: "Settings saved",
+    settings,
+  };
 }
 
 module.exports = {
@@ -733,6 +829,7 @@ module.exports = {
   listConversations,
   getConversation,
   setHumanTakeover,
+  setBuyerTier,
   sendMessage,
   listSalespeople,
   listBillboardReps,

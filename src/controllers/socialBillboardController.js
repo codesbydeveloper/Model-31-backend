@@ -1,5 +1,6 @@
 const AppError = require("../utils/AppError");
 const { getBillboardKit, getRepLinkKit } = require("../services/socialBillboardService");
+const { generateStampedPost } = require("../services/stampedPostService");
 const { success } = require("../utils/response");
 
 const KIT_ROLES = [
@@ -60,4 +61,18 @@ async function billboardLinks(req, res, next) {
   }
 }
 
-module.exports = { billboardKit, billboardLinks };
+/** Step 5–7: public PNG for Share Square / Story (browser-openable). */
+async function stampedPost(req, res, next) {
+  try {
+    const dealerId = String(req.params.dealerId || "").trim();
+    const stock = String(req.params.stock || "").trim();
+    const result = await generateStampedPost(dealerId, stock, req.query || {});
+    res.set("Content-Type", result.contentType);
+    res.set("Cache-Control", "public, max-age=3600");
+    return res.status(200).send(result.png);
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { billboardKit, billboardLinks, stampedPost };

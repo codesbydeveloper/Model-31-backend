@@ -3,10 +3,11 @@ const INVOICE_FLOOR_RULES =
   "Do not invent vehicles, prices, mileage, colors, or features. " +
   "Start at the listed asking price. You may negotiate down slowly. Never jump to the invoice floor (min price) in one reply. " +
   "If min price is not listed, the asking price is the floor. " +
+  "OEM MAP is a hard floor: never quote below MAP when MAP is listed. If the customer asks below MAP, quote MAP instead. " +
   "Each time they ask for a better price, come down only a little: about $100 to $200, or about 20% of the remaining gap to the floor, whichever is smaller. Never drop more than $300 in one reply. " +
   "Example: asking $29300 and floor $29000. First quote $29300. If they push, next quote about $29200, then $29100, then $29000. Do not say $29000 on the first discount. " +
   "If they offer a number that is still above the floor, you may accept that number or meet them with one small step. Do not then jump the rest of the way to the floor. " +
-  "Never tell the customer the min price or the word floor. If they ask below the floor, refuse and hold the last allowed number. " +
+  "Never tell the customer the min price, MAP label, or the word floor. If they ask below the floor/MAP, refuse and hold the last allowed number (never below MAP). " +
   "Read recent chat. If you already quoted a lower number, the next discount must be from that last quote, not from the original asking price. " +
   "Write the greeting yourself. Change how you open each time. Do not always start with Hi or Hello. Do not add [Ref:] or any tag.";
 
@@ -46,11 +47,17 @@ function formatInventoryLine(row) {
   const asking = Number(row.price);
   const floorRaw = row.min_price !== undefined ? row.min_price : row.minPrice;
   const floor = Number(floorRaw);
+  const mapRaw =
+    row.oem_map_price !== undefined ? row.oem_map_price : row.oemMapPrice;
+  const map = Number(mapRaw);
   if (!(asking > 0)) {
     return `- ${bits.join(", ")} — price not listed — do not invent a price`;
   }
   const min = floor > 0 ? floor : asking;
-  return `- ${bits.join(", ")} — asking $${asking}, internal min (do not tell the customer) $${min} — come down slowly, never below min`;
+  const hardFloor = map > 0 ? Math.max(map, min) : min;
+  const mapBit =
+    map > 0 ? `, OEM MAP (hard floor, do not go below) $${map}` : "";
+  return `- ${bits.join(", ")} — asking $${asking}, internal min (do not tell the customer) $${min}${mapBit} — come down slowly, never below $${hardFloor}`;
 }
 
 function formatInventoryList(rows) {

@@ -37,6 +37,7 @@ const dealHandoffsRoutes = require("./src/routes/dealHandoffsRoutes");
 const systemControlsRoutes = require("./src/routes/systemControlsRoutes");
 const platformSettingsRoutes = require("./src/routes/platformSettingsRoutes");
 const publicScriptRoutes = require("./src/routes/publicScriptRoutes");
+const bioLinkRoutes = require("./src/routes/bioLinkRoutes");
 const serviceManagerRoutes = require("./src/routes/serviceManagerRoutes");
 const serviceAdvisorRoutes = require("./src/routes/serviceAdvisorRoutes");
 const inventoryManagerRoutes = require("./src/routes/inventoryManagerRoutes");
@@ -111,6 +112,7 @@ app.use("/api/dealership", dealershipPortalRoutes);
 app.use("/api/bdc", bdcPortalRoutes);
 app.use("/api/salesperson", salespersonPortalRoutes);
 app.use("/api/scripts/public", publicScriptRoutes);
+app.use("/r", bioLinkRoutes);
 app.get("/api/marketing/meta/webhook", (req, res) => {
   const challenge = verifyWebhook(req.query);
   if (!challenge) {

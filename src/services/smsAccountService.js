@@ -63,6 +63,18 @@ function emailFields(row) {
   };
 }
 
+function profileAppIdFields(row) {
+  const value = row?.sms_profile_id ? String(row.sms_profile_id) : "";
+  // Step 10: Profile / App ID (Telnyx / Sinch / Bandwidth) — same stored value, FE aliases
+  return {
+    carrierProfileId: value || null,
+    profileAppId: value,
+    profileId: value,
+    appId: value,
+    sms_profile_id: value || null,
+  };
+}
+
 function publicAccount(row, extra = {}) {
   const status = smsStatusOf(row);
   const connected = status === "CONNECTED";
@@ -75,7 +87,7 @@ function publicAccount(row, extra = {}) {
     managerEmail: row.sms_manager_email || "",
     managerEmailLabel: ALERT_EMAIL_LABEL,
     timezone: row.timezone || "America/New_York",
-    carrierProfileId: row.sms_profile_id || null,
+    ...profileAppIdFields(row),
     hasAuthToken: Boolean(row.sms_auth_token),
     planType: row.plan_type || null,
     emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
@@ -98,6 +110,7 @@ function disconnectedAccount(row, extra = {}) {
     planType: row.plan_type || null,
     emailAiEnabled: Boolean(Number(row.email_ai_enabled)),
     ...emailFields(row),
+    ...profileAppIdFields(row),
     managerMobile: row.sms_manager_mobile || "",
     managerMobileLabel: ALERT_CELL_LABEL,
     managerEmail: row.sms_manager_email || "",
@@ -170,6 +183,48 @@ function optionalCrmAdfEmail(email) {
   return email;
 }
 
+function bodyHasProfileAppId(body = {}) {
+  return (
+    body.carrierProfileId !== undefined ||
+    body.profileAppId !== undefined ||
+    body.profileId !== undefined ||
+    body.appId !== undefined ||
+    body.sms_profile_id !== undefined ||
+    body.messagingProfileId !== undefined
+  );
+}
+
+/**
+ * Step 10: read Profile / App ID from any FE alias.
+ * undefined = leave existing; null/"" = clear.
+ */
+function readCarrierProfileId(body, current) {
+  if (!bodyHasProfileAppId(body)) {
+    const existing = current?.sms_profile_id;
+    return existing == null || String(existing).trim() === ""
+      ? null
+      : String(existing).trim();
+  }
+  const raw =
+    body.carrierProfileId !== undefined
+      ? body.carrierProfileId
+      : body.profileAppId !== undefined
+        ? body.profileAppId
+        : body.profileId !== undefined
+          ? body.profileId
+          : body.appId !== undefined
+            ? body.appId
+            : body.messagingProfileId !== undefined
+              ? body.messagingProfileId
+              : body.sms_profile_id;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const value = String(raw).trim();
+  if (value.length > 255) {
+    throw new AppError("Profile / App ID is too long", 400);
+  }
+  return value;
+}
+
 function wantsSettingsOnlyFields(body) {
   return (
     body.managerMobile !== undefined ||
@@ -185,7 +240,8 @@ function wantsSettingsOnlyFields(body) {
     body.smsA2pStatus !== undefined ||
     body.sms_a2p_status !== undefined ||
     body.a2pStatus !== undefined ||
-    body.a2p_status !== undefined
+    body.a2p_status !== undefined ||
+    bodyHasProfileAppId(body)
   );
 }
 
@@ -240,13 +296,17 @@ async function saveSettingsFields(dealershipId, body, current) {
     crmAdfEmail = optionalCrmAdfEmail(readCrmAdfEmail(body, withEmails));
   }
 
+  // Step 10: Profile / App ID can save alone inside the carrier keys box.
+  const carrierProfileId = readCarrierProfileId(body, withEmails);
+
   await pool.query(
     `UPDATE dealerships
      SET legal_name = ?,
          sms_a2p_status = ?,
          sms_manager_mobile = ?,
          sms_manager_email = ?,
-         crm_adf_email = ?
+         crm_adf_email = ?,
+         sms_profile_id = ?
      WHERE id = ?`,
     [
       legalName || null,
@@ -254,6 +314,7 @@ async function saveSettingsFields(dealershipId, body, current) {
       managerMobile || null,
       managerEmail || null,
       crmAdfEmail || null,
+      carrierProfileId,
       dealershipId,
     ]
   );
@@ -397,16 +458,10 @@ async function saveSmsAccount(dealershipId, body) {
     throw new AppError("Timezone is not valid", 400);
   }
 
-  const profileRaw = body.carrierProfileId;
-  const carrierProfileId =
-    profileRaw === undefined || profileRaw === null || String(profileRaw).trim() === ""
-      ? null
-      : String(profileRaw).trim();
-  if (carrierProfileId && carrierProfileId.length > 255) {
-    throw new AppError("Profile ID is too long", 400);
-  }
+  // Step 10: keep existing Profile / App ID when field omitted on full save.
+  const carrierProfileId = readCarrierProfileId(body, current);
   if ((providerType === "Sinch" || providerType === "Bandwidth") && !carrierProfileId) {
-    throw new AppError("Profile ID is required for Sinch and Bandwidth", 400);
+    throw new AppError("Profile / App ID is required for Sinch and Bandwidth", 400);
   }
 
   const tokenSent = body.authToken !== undefined && body.authToken !== null && String(body.authToken).trim() !== "";

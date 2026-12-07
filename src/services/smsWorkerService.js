@@ -16,9 +16,12 @@ const { handleHereArrival } = require("./smsHereService");
 const { handleManagerSold, parseSoldTarget } = require("./smsSoldCommandService");
 const {
   parseInfoStock,
+  extractStockFromText,
   isVipText,
+  isFriendlyBillboardText,
   handleBillboardSms,
 } = require("./socialBillboardService");
+const { guardAiReply } = require("./model31ComplianceGuard");
 
 let running = false;
 
@@ -26,8 +29,9 @@ function keywordOf(text) {
   const raw = String(text || "").trim();
   const word = raw.toUpperCase().replace(/[^A-Z]/g, "");
   if (["STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"].includes(word)) return "STOP";
-  if (parseInfoStock(raw)) return "INFO";
+  if (parseInfoStock(raw) || extractStockFromText(raw)) return "INFO";
   if (isVipText(raw)) return "VIP";
+  if (isFriendlyBillboardText(raw)) return "INFO";
   if (["HELP", "INFO"].includes(word)) return "HELP";
   if (["START", "UNSTOP"].includes(word)) return "START";
   if (parseSoldTarget(raw)) return "SOLD";
@@ -147,7 +151,7 @@ async function optIn(dealershipId, phone, leadId) {
 async function inventoryLines(dealershipId) {
   try {
     const [rows] = await pool.query(
-      `SELECT year, make, model, trim, mileage, color, vin, stock_number, vehicle, price, min_price
+      `SELECT year, make, model, trim, mileage, color, vin, stock_number, vehicle, price, min_price, oem_map_price
        FROM merchandising_vehicles
        WHERE dealership_id = ?
          AND status = 'LIVE'
@@ -236,11 +240,41 @@ async function sendAndRecord(
   message,
   account,
   text,
-  { humanize = false, path = "sms_worker_reply", skipGuard = false } = {}
+  {
+    humanize = false,
+    path = "sms_worker_reply",
+    skipGuard = false,
+    applyPriceCompliance = false,
+    customerText = "",
+  } = {}
 ) {
   let outbound = String(text || "").trim();
   if (humanize) {
-    outbound = await finishSalesReply(outbound, { label: "SMS" });
+    // Allow room for OEM disclaimer after humanize.
+    outbound = await finishSalesReply(outbound, {
+      label: "SMS",
+      maxLen: applyPriceCompliance ? 900 : 320,
+    });
+  }
+
+  // Step 14: never under MAP/floor + append OEM disclaimer when $ is quoted.
+  if (applyPriceCompliance && outbound) {
+    try {
+      const guarded = await guardAiReply({
+        dealershipId: account.dealershipId,
+        text: outbound,
+        leadId: message.lead_id || null,
+        customerText: customerText || message.body || "",
+      });
+      outbound = guarded.text;
+      if (guarded.adjusted || guarded.disclaimerAppended) {
+        console.log(
+          `[SMS] Compliance: raised=${guarded.pricesRaised || 0} floor=${guarded.floor || "-"} disclaimer=${guarded.disclaimerAppended}`
+        );
+      }
+    } catch (err) {
+      console.error("[SMS] Compliance guard failed:", err.message);
+    }
   }
 
   let isFirstSms = false;
@@ -469,6 +503,8 @@ async function processOne() {
     const aiSend = await sendAndRecord(message, account, reply, {
       humanize: true,
       path: "sms_ai_reply",
+      applyPriceCompliance: true,
+      customerText: message.body,
     });
     console.log(
       aiSend.sent

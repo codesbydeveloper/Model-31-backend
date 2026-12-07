@@ -21,6 +21,8 @@
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.4.0",
     "mysql2": "^3.23.3",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.35.6",
     "twitter-api-v2": "^1.29.1"
   }
 }

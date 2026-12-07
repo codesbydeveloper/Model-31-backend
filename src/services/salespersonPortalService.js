@@ -457,6 +457,8 @@ async function getMyBillboardLink(user) {
     sms_link: mine.sms_link,
     sms_deep_link: mine.sms_deep_link,
     qr_code_url: mine.qr_code_url,
+    bioLink: mine.bioLink || "",
+    bioText: mine.bioText || mine.sms_body || "",
     leadCount: Number(countRows[0]?.total) || 0,
     lead_count: Number(countRows[0]?.total) || 0,
     copy_text: mine.sms_link,

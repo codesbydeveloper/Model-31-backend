@@ -307,4 +307,100 @@ async function processSecureInventoryCsv({
   }
 }
 
-module.exports = { processSecureInventoryCsv, reasonLabel };
+/**
+ * Step 15: dealer CSV Hub upload can open a batch + quarantine bad rows
+ * so Super Admin security alerts show them (PQC / insider).
+ */
+async function beginPortalInventoryBatch(dealershipId, fileBuffer, sourceName = "inventory.csv") {
+  const batchId = `batch_${randomUUID().slice(0, 8)}`;
+  // Unique per upload so re-tests aren't blocked by checksum uniqueness.
+  const base = fileBuffer && Buffer.isBuffer(fileBuffer) ? sha256Hex(fileBuffer) : randomUUID();
+  const checksum = `${String(base).slice(0, 40)}_${Date.now().toString(36)}`;
+  await pool.query(
+    `INSERT INTO ingestion_batches
+      (id, dealership_id, file_checksum, source_type, source_name, status)
+     VALUES (?, ?, ?, 'csv_inventory_portal', ?, 'PROCESSING')`,
+    [batchId, dealershipId, checksum.slice(0, 64), String(sourceName || "inventory.csv").slice(0, 255)]
+  );
+  return { batchId, checksum };
+}
+
+async function finishPortalInventoryBatch(
+  batchId,
+  { total = 0, accepted = 0, quarantined = 0, duplicates = 0 } = {}
+) {
+  await pool.query(
+    `UPDATE ingestion_batches
+     SET status = 'COMPLETED',
+         total_rows = ?,
+         accepted_rows = ?,
+         quarantined_rows = ?,
+         duplicate_rows = ?,
+         completed_at = UTC_TIMESTAMP()
+     WHERE id = ?`,
+    [total, accepted, quarantined, duplicates, batchId]
+  );
+}
+
+async function insertQuarantineRow({
+  dealershipId,
+  batchId,
+  vin = null,
+  stockNumber = null,
+  vehicle = "",
+  uploadedPrice = null,
+  activePrice = null,
+  sourceName = "inventory.csv",
+  codes = [],
+  payload = {},
+  actor = "dealer_portal",
+}) {
+  const id = `qrow_${randomUUID().slice(0, 8)}`;
+  const cleanCodes = (codes || []).map((c) => String(c));
+  await pool.query(
+    `INSERT INTO quarantined_rows
+      (id, dealership_id, batch_id, vin, stock_number, vehicle, uploaded_price, active_price,
+       source_name, sanitized_payload, rejection_codes, detail_text)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      dealershipId,
+      batchId,
+      vin || null,
+      stockNumber || null,
+      String(vehicle || vin || "Unknown").slice(0, 255),
+      uploadedPrice,
+      activePrice,
+      String(sourceName || "inventory.csv").slice(0, 255),
+      JSON.stringify(
+        buildSafeQuarantinePayload({
+          vin,
+          stockNumber,
+          ...payload,
+        })
+      ),
+      JSON.stringify(cleanCodes),
+      cleanCodes.map(reasonLabel).join(", ").slice(0, 500),
+    ]
+  );
+  await writeAudit({
+    dealershipId,
+    action: "INGEST_QUARANTINE",
+    vin: vin || null,
+    authorized: false,
+    reasonCode: cleanCodes[0] || "QUARANTINED",
+    actor,
+    metadata: { codes: cleanCodes, batchId, alert: true },
+  });
+  return { id, codes: cleanCodes };
+}
+
+module.exports = {
+  processSecureInventoryCsv,
+  reasonLabel,
+  suspiciousPrice,
+  findActivePrice,
+  beginPortalInventoryBatch,
+  finishPortalInventoryBatch,
+  insertQuarantineRow,
+};

@@ -84,6 +84,8 @@ async function handleManagerSold({ message, account }) {
     };
   }
 
+  const { recordSoldAttribution, SOURCES, normalizeVin } = require("./soldAttributionService");
+
   if (target.kind === "phone") {
     const lead = await markBuyerSold(account.dealershipId, target.value);
     if (!lead) {
@@ -93,6 +95,16 @@ async function handleManagerSold({ message, account }) {
         reply: `No buyer found for ${target.value}.`,
       };
     }
+    await recordSoldAttribution({
+      dealershipId: account.dealershipId,
+      vin: normalizeVin(lead.vehicle),
+      vehicleTitle: lead.vehicle || "",
+      buyerName: lead.customerName || "",
+      buyerPhone: lead.customerPhone || target.value,
+      attributionSource: SOURCES.MANAGER_SMS_SOLD,
+      soldAt: new Date(),
+      leadId: lead.id,
+    });
     return {
       handled: true,
       authorized: true,
@@ -109,6 +121,17 @@ async function handleManagerSold({ message, account }) {
       reply: `No vehicle found for stock ${target.value}.`,
     };
   }
+  await recordSoldAttribution({
+    dealershipId: account.dealershipId,
+    vin: normalizeVin(vehicle.vin),
+    stockNumber: vehicle.stockNumber || target.value,
+    vehicleTitle: vehicle.vehicle || "",
+    buyerName: "",
+    buyerPhone: "",
+    attributionSource: SOURCES.MANAGER_SMS_SOLD,
+    soldAt: new Date(),
+    leadId: null,
+  });
   return {
     handled: true,
     authorized: true,

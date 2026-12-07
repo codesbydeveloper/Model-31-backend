@@ -8,10 +8,14 @@ const {
   normalizeRepCode,
   backfillMissingRepCodes,
 } = require("./billboardRepCodeService");
+const {
+  buildFriendlySmsText,
+  buildLegacySmsText,
+} = require("./friendlySmsTextService");
 
 function smsDeepLink(phone, body) {
   if (!phone) return "";
-  // Rule J / client format: sms:+1XXXXXXXXXX?&body=Code:%20REP_01
+  // Friendly body is URL-encoded into the sms: deep link.
   return `sms:${phone}?&body=${encodeURIComponent(body)}`;
 }
 
@@ -20,18 +24,61 @@ function qrCodeUrl(deepLink) {
   return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(deepLink)}`;
 }
 
-function codeSmsBody(code, stock = "") {
-  const normalized = normalizeRepCode(code) || DEALER_CODE;
-  const stockNo = String(stock || "").trim().toUpperCase();
-  if (stockNo) return `INFO ${stockNo} Code: ${normalized}`;
-  return `Code: ${normalized}`;
+/** Public origin for /r/ bio links and stamped-post image URLs. */
+function publicBaseUrl() {
+  const explicit = String(
+    process.env.PUBLIC_BASE_URL || process.env.BACKEND_PUBLIC_URL || ""
+  ).trim();
+  if (explicit) return explicit.replace(/\/$/, "");
+  const webhook = String(process.env.SMS_PUBLIC_WEBHOOK_URL || "").trim();
+  if (webhook) {
+    try {
+      return new URL(webhook).origin;
+    } catch {
+      // fall through
+    }
+  }
+  return `http://localhost:${process.env.PORT || 5000}`;
 }
 
-function buildCodeLink({ phone, code, stock = "", name = "", salespersonId = null, isActive = true }) {
+function bioLinkFor({ dealerId, repCode, stock = "" }) {
+  if (!dealerId) return "";
+  const code = normalizeRepCode(repCode) || DEALER_CODE;
+  const base = `${publicBaseUrl()}/r/${encodeURIComponent(dealerId)}/${encodeURIComponent(code)}`;
+  const stockNo = String(stock || "").trim();
+  return stockNo ? `${base}?stock=${encodeURIComponent(stockNo)}` : base;
+}
+
+function stampedPostUrl({ dealerId, stock, repCode, format }) {
+  if (!dealerId || !stock) return "";
+  const code = normalizeRepCode(repCode) || DEALER_CODE;
+  return (
+    `${publicBaseUrl()}/api/dealership/${encodeURIComponent(dealerId)}` +
+    `/stamped-post/${encodeURIComponent(stock)}` +
+    `?repId=${encodeURIComponent(code)}&format=${encodeURIComponent(format)}`
+  );
+}
+
+/** Step 2: prefer friendly text; legacy helper kept for older posts. */
+function codeSmsBody(code, stock = "", car = null) {
+  return buildFriendlySmsText({ repCode: code, stock, car });
+}
+
+function buildCodeLink({
+  phone,
+  code,
+  stock = "",
+  car = null,
+  name = "",
+  salespersonId = null,
+  isActive = true,
+  dealerId = "",
+}) {
   const normalized = normalizeRepCode(code) || DEALER_CODE;
-  const body = codeSmsBody(normalized, stock);
+  const body = codeSmsBody(normalized, stock, car);
   const smsLink = smsDeepLink(phone, body);
-  return {
+  const stockNo = stockOf(stock || car || "") || String(stock || "").trim();
+  const link = {
     code: normalized,
     name: name || (normalized === DEALER_CODE ? "Dealership" : normalized),
     salespersonId: salespersonId || null,
@@ -41,7 +88,25 @@ function buildCodeLink({ phone, code, stock = "", name = "", salespersonId = nul
     sms_deep_link: smsLink,
     sms_link: smsLink,
     qr_code_url: qrCodeUrl(smsLink),
+    // Step 9: Billboard share fields
+    bioText: body,
+    bioLink: bioLinkFor({ dealerId, repCode: normalized, stock: stockNo }),
   };
+  if (dealerId && stockNo) {
+    link.squareImageUrl = stampedPostUrl({
+      dealerId,
+      stock: stockNo,
+      repCode: normalized,
+      format: "square",
+    });
+    link.storyImageUrl = stampedPostUrl({
+      dealerId,
+      stock: stockNo,
+      repCode: normalized,
+      format: "story",
+    });
+  }
+  return link;
 }
 
 function resolvePhoneMode(dealer) {
@@ -64,6 +129,10 @@ function vehicleTitle(car) {
 }
 
 function stockOf(car) {
+  if (car == null || car === "") return "";
+  if (typeof car === "string" || typeof car === "number") {
+    return String(car).trim().toUpperCase();
+  }
   return String(car.stockNumber || car.stock_number || (car.vin ? car.vin.slice(-6) : "") || "")
     .toUpperCase()
     .trim();
@@ -152,6 +221,7 @@ async function getRepLinkKit(dealerId) {
     phone,
     code: DEALER_CODE,
     name: dealer.name || "Dealership",
+    dealerId,
   });
   const reps = (await listDealershipReps(dealerId)).map((row) =>
     buildCodeLink({
@@ -160,6 +230,7 @@ async function getRepLinkKit(dealerId) {
       name: row.name,
       salespersonId: row.id,
       isActive: Boolean(Number(row.is_active)),
+      dealerId,
     })
   );
   return {
@@ -215,7 +286,7 @@ async function getBillboardKit(dealerId, query = {}) {
     const title = vehicleTitle(car);
     const priceText = money(car.price);
     const miles = milesText(car.mileage);
-    const body = codeSmsBody(activeTracking.code, stock);
+    const body = codeSmsBody(activeTracking.code, stock, car);
     const deepLink = smsDeepLink(phone, body);
     const photo = car.images?.[0]?.url || null;
     return {
@@ -231,6 +302,25 @@ async function getBillboardKit(dealerId, query = {}) {
       sms_body: body,
       sms_deep_link: deepLink,
       qr_code_url: qrCodeUrl(deepLink),
+      // Step 9
+      bioLink: bioLinkFor({
+        dealerId: dealer.id,
+        repCode: activeTracking.code,
+        stock,
+      }),
+      bioText: body,
+      squareImageUrl: stampedPostUrl({
+        dealerId: dealer.id,
+        stock,
+        repCode: activeTracking.code,
+        format: "square",
+      }),
+      storyImageUrl: stampedPostUrl({
+        dealerId: dealer.id,
+        stock,
+        repCode: activeTracking.code,
+        format: "story",
+      }),
       captions: captionsFor({
         dealerName: dealer.name,
         displayPhone,
@@ -241,6 +331,11 @@ async function getBillboardKit(dealerId, query = {}) {
         miles,
       }),
     };
+  });
+
+  const universalBioLink = bioLinkFor({
+    dealerId: dealer.id,
+    repCode: activeTracking.code,
   });
 
   return {
@@ -261,12 +356,17 @@ async function getBillboardKit(dealerId, query = {}) {
       dealer: tracking.dealer,
       reps: tracking.reps,
     },
+    // Step 9: top-level bio for the active rep / DEALER code (no stock).
+    bioLink: universalBioLink,
+    bioText: universalBody,
     universal: {
       keyword: activeTracking.code,
       sms_body: universalBody,
       sms_deep_link: universalLink,
       qr_code_url: qrCodeUrl(universalLink),
       caption: universalCaption,
+      bioLink: universalBioLink,
+      bioText: universalBody,
     },
     universal_billboard: {
       keyword: activeTracking.code,
@@ -274,6 +374,8 @@ async function getBillboardKit(dealerId, query = {}) {
       sms_deep_link: universalLink,
       qr_code_url: qrCodeUrl(universalLink),
       caption: universalCaption,
+      bioLink: universalBioLink,
+      bioText: universalBody,
     },
     total_vehicles: vehiclePagination?.total ?? cars.length,
     returned_vehicles: cars.length,
@@ -291,17 +393,46 @@ async function getBillboardKit(dealerId, query = {}) {
   };
 }
 
+/**
+ * Step 3: pull stock from friendly or legacy SMS bodies.
+ * - Stock #A1023
+ * - INFO A1023 / INFO A1023 Code: REP_01
+ */
+function extractStockFromText(text) {
+  const raw = String(text || "");
+  if (!raw.trim()) return "";
+
+  // Friendly: "Stock #A1023"
+  const stockHash = raw.match(/\bstock\s*#\s*([A-Za-z0-9-]{2,})\b/i);
+  if (stockHash) return stockHash[1].toUpperCase();
+
+  // Legacy: "INFO A1023" (with or without Code: / [Ref:])
+  const info = raw.match(/\binfo\s+([A-Za-z0-9-]{2,})\b/i);
+  if (info) return info[1].toUpperCase();
+
+  return "";
+}
+
 function parseInfoStock(text) {
-  // Allow "INFO A1023" and "INFO A1023 Code: REP_01"
-  const match = String(text || "")
-    .trim()
-    .match(/^info\s+([A-Za-z0-9-]{2,})(?:\s+code\s*:?\s*[A-Za-z0-9_-]+)?[!.]*$/i);
-  return match ? match[1].toUpperCase() : "";
+  // Keep old exact-line INFO behavior, plus Stock # from friendly text.
+  const trimmed = String(text || "").trim();
+  const legacy = trimmed.match(
+    /^info\s+([A-Za-z0-9-]{2,})(?:\s+code\s*:?\s*[A-Za-z0-9_-]+)?[!.]*$/i
+  );
+  if (legacy) return legacy[1].toUpperCase();
+  return extractStockFromText(trimmed);
 }
 
 function isVipText(text) {
-  // Allow "VIP" and "VIP Code: REP_01"
-  return /^\s*vip(?:\s+code\s*:?\s*[A-Za-z0-9_-]+)?[!.]*\s*$/i.test(String(text || ""));
+  // Allow "VIP", "VIP Code: REP_01", "VIP [Ref: REP_01]"
+  return /^\s*vip(?:\s+(?:code|ref)\s*:?\s*[A-Za-z0-9_-]+|\s*\[\s*ref\s*:\s*[A-Za-z0-9_-]+\s*\])?[!.]*\s*$/i.test(
+    String(text || "")
+  );
+}
+
+function isFriendlyBillboardText(text) {
+  const raw = String(text || "");
+  return /\[\s*ref\s*:/i.test(raw) || /\bref\s*:/i.test(raw) || /\bstock\s*#/i.test(raw);
 }
 
 async function findVehicle(dealershipId, stock) {
@@ -336,6 +467,114 @@ async function tagLead(leadId, { vehicle = "", source = "" } = {}) {
   }
 }
 
+function escapeHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+async function findRepByCode(dealerId, repCode) {
+  const code = normalizeRepCode(repCode);
+  if (!code || code === DEALER_CODE) return null;
+  const [rows] = await pool.query(
+    `SELECT id, name, rep_code, is_active
+     FROM users
+     WHERE dealership_id = ?
+       AND role = 'Salesperson'
+       AND UPPER(rep_code) = ?
+     LIMIT 1`,
+    [dealerId, code]
+  );
+  return rows[0] || null;
+}
+
+/**
+ * Step 4: public bio handoff HTML for Instagram/TikTok in-app browsers.
+ * GET /r/:dealerId/:repCode?stock=A1023
+ */
+async function buildBioHandoffPage(dealerId, repCode, stockQuery = "") {
+  const dealer = await loadDealer(dealerId);
+  if (!dealer) {
+    const err = new AppError("Dealership not found", 404);
+    throw err;
+  }
+
+  const cleanCode = normalizeRepCode(repCode) || DEALER_CODE;
+  const { phone } = resolvePhoneMode(dealer);
+  const repRecord = await findRepByCode(dealer.id, cleanCode);
+  const repLabel =
+    (repRecord && repRecord.name) ||
+    (cleanCode === DEALER_CODE ? dealer.name || "Our Team" : cleanCode);
+
+  let activeStock = String(stockQuery || "")
+    .trim()
+    .toUpperCase()
+    .replace(/^#/, "");
+  let car = null;
+  if (activeStock) {
+    car = await findVehicle(dealer.id, activeStock);
+    // Step 8 foreshadow: sold / missing stock → general no-car text.
+    if (!car || String(car.status || "").toUpperCase() === "SOLD") {
+      activeStock = "";
+      car = null;
+    }
+  }
+
+  const bodyText = buildFriendlySmsText({
+    repCode: cleanCode,
+    stock: activeStock || "",
+    car,
+  });
+  const smsUri = phone ? smsDeepLink(phone, bodyText) : "";
+  const safeSmsHref = escapeHtml(smsUri);
+  const safeRepLabel = escapeHtml(repLabel);
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Text ${safeRepLabel}</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0f172a; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 24px; }
+  .card { max-width: 380px; width: 100%; background: #1e293b; border-radius: 16px; padding: 28px 24px; box-shadow: 0 10px 25px rgba(0,0,0,0.4); }
+  h1 { font-size: 20px; margin: 0 0 10px; }
+  p { font-size: 14px; color: #cbd5e1; margin: 0; line-height: 1.5; }
+  .btn { display: block; width: 100%; box-sizing: border-box; padding: 15px 20px; background: #22c55e; color: #052e16; font-weight: 700; font-size: 16px; text-decoration: none; border-radius: 12px; margin-top: 20px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Opening Messages…</h1>
+  <p>Tap below if your text message to ${safeRepLabel} doesn't open automatically.</p>
+  ${
+    smsUri
+      ? `<a class="btn" href="${safeSmsHref}">Tap to Text ${safeRepLabel}</a>`
+      : `<p style="margin-top:20px;color:#f87171;">Texting is not set up for this dealership yet.</p>`
+  }
+</div>
+${
+  smsUri
+    ? `<script>setTimeout(function () { window.location.href = ${JSON.stringify(smsUri)}; }, 150);</script>`
+    : ""
+}
+</body>
+</html>`;
+
+  return {
+    html,
+    smsUri,
+    bodyText,
+    phone,
+    repCode: cleanCode,
+    repLabel,
+    stock: activeStock || null,
+  };
+}
+
 async function handleBillboardSms({ message, account }) {
   const text = String(message.body || "").trim();
   const dealerName = account.dealershipName || "this dealership";
@@ -351,8 +590,15 @@ async function handleBillboardSms({ message, account }) {
     };
   }
 
-  const stock = parseInfoStock(text);
-  if (!stock) return null;
+  const stock = extractStockFromText(text) || parseInfoStock(text);
+  if (!stock) {
+    // Friendly bio text with [Ref:] but no stock — still mark source; AI can continue.
+    if (isFriendlyBillboardText(text)) {
+      await tagLead(message.lead_id, { source: "Social Billboard" });
+      return null;
+    }
+    return null;
+  }
 
   const car = await findVehicle(account.dealershipId, stock);
   if (!car) {
@@ -369,7 +615,9 @@ async function handleBillboardSms({ message, account }) {
   const title = vehicleTitle(car);
   await tagLead(message.lead_id, {
     vehicle: title,
-    source: "Social Billboard INFO",
+    source: isFriendlyBillboardText(text)
+      ? "Social Billboard"
+      : "Social Billboard INFO",
   });
 
   if (String(car.status || "").toUpperCase() !== "LIVE") {
@@ -398,9 +646,20 @@ module.exports = {
   getRepLinkKit,
   buildCodeLink,
   codeSmsBody,
+  buildFriendlySmsText,
+  buildLegacySmsText,
   parseInfoStock,
+  extractStockFromText,
   isVipText,
+  isFriendlyBillboardText,
   handleBillboardSms,
+  buildBioHandoffPage,
   smsDeepLink,
   qrCodeUrl,
+  loadDealer,
+  resolvePhoneMode,
+  findVehicle,
+  vehicleTitle,
+  money,
+  stockOf,
 };

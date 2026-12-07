@@ -147,6 +147,20 @@ async function setHumanTakeover(req, res, next) {
   }
 }
 
+async function setBuyerTier(req, res, next) {
+  try {
+    const data = await dealershipPortalService.setBuyerTier(
+      req.dealershipId,
+      req.params.leadId || req.params.id,
+      req.body || {},
+      req.user
+    );
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function listSalespeople(req, res, next) {
   try {
     const data = await dealershipPortalService.listSalespeople(
@@ -249,10 +263,22 @@ function sendSampleCsv(res, file) {
   return res.status(200).send(file.content);
 }
 
+function readOnlyFlags(req) {
+  const canEdit =
+    req.user?.role === "Dealership Admin" ||
+    req.user?.role === "Dealership Manager" ||
+    (req.user?.role === "Super Admin" && Boolean(req.viewRooftopId));
+  return {
+    canEdit,
+    readOnly: !canEdit,
+    canUpload: canEdit,
+  };
+}
+
 async function getCrmHub(req, res, next) {
   try {
     const data = await bdcLeadManagerService.getCsvHub(req.dealershipId);
-    return success(res, data);
+    return success(res, { ...data, ...readOnlyFlags(req) });
   } catch (err) {
     next(err);
   }
@@ -318,6 +344,29 @@ async function listCrmSoldCharges(req, res, next) {
   }
 }
 
+/** Step 4: Verified Sold Cars list (this dealership only). */
+async function listVerifiedSold(req, res, next) {
+  try {
+    const data = await bdcLeadManagerService.listVerifiedSold(
+      req.dealershipId,
+      req.query
+    );
+    return success(res, { ...data, ...readOnlyFlags(req) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Step 4: Export Sold Log CSV (this dealership only). */
+async function exportVerifiedSold(req, res, next) {
+  try {
+    const file = await bdcLeadManagerService.exportVerifiedSoldCsv(req.dealershipId);
+    return sendSampleCsv(res, file);
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function markLeadSold(req, res, next) {
   try {
     const data = await bdcLeadManagerService.markSold(req.dealershipId, req.params.id);
@@ -372,7 +421,7 @@ async function getReports(req, res, next) {
 async function getSettings(req, res, next) {
   try {
     const data = await dealershipPortalService.getSettings(req.dealershipId);
-    return success(res, data);
+    return success(res, { ...data, ...readOnlyFlags(req) });
   } catch (err) {
     next(err);
   }
@@ -393,10 +442,11 @@ async function saveSettings(req, res, next) {
 async function getSmsAccount(req, res, next) {
   try {
     const data = await smsAccountService.getSmsAccount(req.dealershipId);
+    const flags = readOnlyFlags(req);
     if (!data) {
-      return success(res, { connected: false });
+      return success(res, { connected: false, ...flags });
     }
-    return success(res, data);
+    return success(res, { ...data, ...flags });
   } catch (err) {
     next(err);
   }
@@ -467,6 +517,7 @@ module.exports = {
   listConversations,
   getConversation,
   setHumanTakeover,
+  setBuyerTier,
   sendMessage,
   listSalespeople,
   listBillboardReps,
@@ -483,6 +534,8 @@ module.exports = {
   uploadCrmInventory,
   uploadCrmSold,
   listCrmSoldCharges,
+  listVerifiedSold,
+  exportVerifiedSold,
   markLeadSold,
   syncCrm,
   listAiContent,

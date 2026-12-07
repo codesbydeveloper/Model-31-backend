@@ -14,12 +14,23 @@ const {
 function extractRepCodeFromText(text) {
   const raw = String(text || "");
   if (!raw.trim()) return "";
-  // Prefer an explicit "Code: REP_01" / "Code: DEALER" marker.
-  const marked = raw.match(/\bcode\s*:?\s*([A-Za-z0-9_-]+)\b/i);
-  if (marked) {
-    const normalized = normalizeRepCode(marked[1]);
+
+  // Step 3: friendly text — "[Ref: REP_01]" or "Ref: REP_01"
+  const refMarked =
+    raw.match(/\[\s*ref\s*:\s*([A-Za-z0-9_-]+)\s*\]/i) ||
+    raw.match(/\bref\s*:\s*([A-Za-z0-9_-]+)\b/i);
+  if (refMarked) {
+    const normalized = normalizeRepCode(refMarked[1]);
     if (normalized) return normalized;
   }
+
+  // Legacy: "Code: REP_01" / "Code: DEALER"
+  const codeMarked = raw.match(/\bcode\s*:?\s*([A-Za-z0-9_-]+)\b/i);
+  if (codeMarked) {
+    const normalized = normalizeRepCode(codeMarked[1]);
+    if (normalized) return normalized;
+  }
+
   return normalizeRepCode(raw);
 }
 

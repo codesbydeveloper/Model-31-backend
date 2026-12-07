@@ -230,6 +230,8 @@ async function getOverview(dealershipId, query = {}) {
     sampleInventoryUrl: "/api/dealership/crm/inventory/sample",
     sampleSoldUrl: "/api/dealership/crm/sold/sample",
     chargesUrl: "/api/dealership/crm/sold",
+    verifiedSoldUrl: "/api/dealership/crm/verified-sold",
+    verifiedSoldExportUrl: "/api/dealership/crm/verified-sold/export",
     hubUrl: "/api/dealership/crm/hub",
     leadColumns: [
       "name",
@@ -253,17 +255,24 @@ async function getOverview(dealershipId, query = {}) {
       "mileage",
       "color",
       "price",
-      "min_price",
+      "floor_price",
+      "oem_map_price",
       "image_url",
     ],
+    inventoryOptionalColumns: ["floor_price", "oem_map_price", "stock_number", "trim", "mileage", "color", "image_url"],
     inventoryRequiredColumns: ["vin", "year", "make", "model", "price"],
+    inventoryHelpText:
+      "Optional price columns: floor_price (AI never goes below) and oem_map_price (brand MAP). min_price still works as an alias for floor_price.",
     soldColumns: ["buyer_name", "buyer_phone", "vin", "sold_date"],
     soldRequiredColumns: ["buyer_name", "buyer_phone", "vin", "sold_date"],
   };
 }
 
-function getCsvHub(dealershipId) {
-  return getOverview(dealershipId).then((overview) => ({
+async function getCsvHub(dealershipId) {
+  const overview = await getOverview(dealershipId);
+  const { listVerifiedSold } = require("./soldAttributionService");
+  const verifiedSold = await listVerifiedSold(dealershipId, { page: 1, limit: 50 });
+  return {
     pageTitle: "CSV Hub",
     description: "Inventory / Old leads / Sold — upload only these three files.",
     blocks: [
@@ -271,7 +280,14 @@ function getCsvHub(dealershipId) {
         key: "inventory",
         title: "Inventory",
         requiredColumns: overview.inventoryRequiredColumns,
+        optionalColumns: overview.inventoryOptionalColumns,
         columns: overview.inventoryColumns,
+        helpText: overview.inventoryHelpText,
+        notes: [
+          "Optional: floor_price — lowest price AI may quote",
+          "Optional: oem_map_price — OEM / brand MAP price",
+          "min_price still accepted as an alias for floor_price",
+        ],
         sampleUrl: overview.sampleInventoryUrl,
         uploadUrl: overview.uploadInventoryUrl,
       },
@@ -297,8 +313,29 @@ function getCsvHub(dealershipId) {
         uploadUrl: overview.uploadSoldUrl,
       },
     ],
+    // Step 4: bottom of CSV Hub — Verified Sold Cars ($31 log), this dealer only.
+    verifiedSold: {
+      title: "Verified Sold Cars",
+      description: verifiedSold.description,
+      columns: [
+        { key: "soldDate", label: "Sold Date" },
+        { key: "buyerName", label: "Buyer Name" },
+        { key: "buyerPhone", label: "Phone" },
+        { key: "vin", label: "VIN" },
+        { key: "vehicleTitle", label: "Vehicle" },
+        { key: "attributionSource", label: "Source" },
+        { key: "feeUsd", label: "$31 Fee" },
+      ],
+      listUrl: overview.verifiedSoldUrl,
+      exportUrl: overview.verifiedSoldExportUrl,
+      total: verifiedSold.total,
+      totalFee: verifiedSold.totalFee,
+      items: verifiedSold.items,
+      soldCars: verifiedSold.soldCars,
+      pagination: verifiedSold.pagination,
+    },
     ...overview,
-  }));
+  };
 }
 
 async function uploadLeads(dealershipId, file) {
@@ -394,12 +431,28 @@ async function uploadLeads(dealershipId, file) {
 }
 
 async function uploadInventory(dealershipId, file) {
+  const fileBuffer = file?.buffer;
   const rows = rowsToObjects(fileText(file));
   if (!rows.length) throw new AppError("The inventory CSV has no data rows", 400);
   let created = 0;
   let updated = 0;
   let skipped = 0;
+  let quarantined = 0;
   const rowReport = [];
+
+  // Step 15: batch so bad rows become Super Admin PQC / insider alerts
+  const {
+    beginPortalInventoryBatch,
+    finishPortalInventoryBatch,
+    insertQuarantineRow,
+    suspiciousPrice,
+    findActivePrice,
+  } = require("./inventorySecurityIngest");
+  const { batchId } = await beginPortalInventoryBatch(
+    dealershipId,
+    fileBuffer || Buffer.from(""),
+    file?.originalname || "inventory.csv"
+  );
 
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index];
@@ -408,26 +461,82 @@ async function uploadInventory(dealershipId, file) {
     const year = Number(cell(row, "year")) || null;
     const make = cell(row, "make");
     const model = cell(row, "model");
-    const price = Number(String(cell(row, "price")).replace(/[^0-9.]/g, ""));
+    const priceRaw = cell(row, "price");
+    const price = Number(String(priceRaw).replace(/[^0-9.]/g, ""));
+    const stockNumber = cell(row, "stock_number", "stock");
+    const trim = cell(row, "trim");
+    const vehicleName = [year, make, model, trim].filter(Boolean).join(" ") || vin || "Unknown";
+
     if (!vin || !year || !make || !model || !(price > 0)) {
+      const codes = [];
+      if (!vin) codes.push("INVALID_VIN_FORMAT");
+      if (!(price > 0)) codes.push("INVALID_PRICE");
+      if (!year || !make || !model) codes.push("MISSING_REQUIRED");
+      await insertQuarantineRow({
+        dealershipId,
+        batchId,
+        vin: vin || null,
+        stockNumber: stockNumber || null,
+        vehicle: vehicleName,
+        uploadedPrice: Number.isFinite(price) && price > 0 ? price : null,
+        activePrice: null,
+        sourceName: file?.originalname || "inventory.csv",
+        codes: codes.length ? codes : ["MISSING_REQUIRED"],
+        payload: { year, make, model, price },
+      });
+      quarantined += 1;
       skipped += 1;
-      rowReport.push(`Row ${rowNumber}: missing vin, year, make, model, or price`);
+      rowReport.push(
+        `Row ${rowNumber}: quarantined — ${codes.join(", ") || "missing fields"}`
+      );
       continue;
     }
-    const trim = cell(row, "trim");
+
     const color = cell(row, "color");
     const mileageRaw = cell(row, "mileage", "miles");
     const mileage = mileageRaw ? Number(String(mileageRaw).replace(/[^0-9]/g, "")) : null;
-    const stockNumber = cell(row, "stock_number", "stock");
-    const minPriceRaw = cell(row, "min_price", "floor_price", "floor");
-    const minPrice = minPriceRaw ? Number(String(minPriceRaw).replace(/[^0-9.]/g, "")) : null;
+    // Step 11: floor_price (preferred) / min_price alias → min_price column
+    const floorRaw = cell(row, "floor_price", "floor", "min_price");
+    const floorParsed = floorRaw
+      ? Number(String(floorRaw).replace(/[^0-9.]/g, ""))
+      : null;
+    const minPrice =
+      Number.isFinite(floorParsed) && floorParsed > 0 ? floorParsed : null;
+    // Step 11: optional oem_map_price
+    const mapRaw = cell(row, "oem_map_price", "map_price", "oem_map", "map");
+    const mapParsed = mapRaw
+      ? Number(String(mapRaw).replace(/[^0-9.]/g, ""))
+      : null;
+    const oemMapPrice =
+      Number.isFinite(mapParsed) && mapParsed > 0 ? mapParsed : null;
+
     let existing = await MerchandisingVehicle.findById(vin, dealershipId);
     if (!existing && stockNumber) {
       existing = await MerchandisingVehicle.findById(stockNumber, dealershipId);
     }
-    const vehicleName = [year, make, model, trim || existing?.trim]
-      .filter(Boolean)
-      .join(" ");
+
+    const activePrice = await findActivePrice(dealershipId, vin, make, model, year);
+    if (suspiciousPrice(price, activePrice)) {
+      await insertQuarantineRow({
+        dealershipId,
+        batchId,
+        vin,
+        stockNumber: stockNumber || null,
+        vehicle: vehicleName,
+        uploadedPrice: price,
+        activePrice: activePrice || null,
+        sourceName: file?.originalname || "inventory.csv",
+        codes: ["SUSPICIOUS_PRICE"],
+        payload: { year, make, model, price, mileage },
+      });
+      quarantined += 1;
+      skipped += 1;
+      rowReport.push(
+        `Row ${rowNumber}: quarantined — unusual price $${price} (held for Super Admin)`
+      );
+      continue;
+    }
+
     const payload = {
       dealershipId,
       stockNumber: stockNumber || existing?.stockNumber || undefined,
@@ -440,7 +549,9 @@ async function uploadInventory(dealershipId, file) {
       mileage: Number.isFinite(mileage) ? mileage : existing?.mileage ?? null,
       vehicle: vehicleName,
       price,
-      minPrice: Number.isFinite(minPrice) && minPrice > 0 ? minPrice : existing?.minPrice ?? null,
+      minPrice: minPrice != null ? minPrice : existing?.minPrice ?? null,
+      floorPrice: minPrice != null ? minPrice : existing?.floorPrice ?? null,
+      oemMapPrice: oemMapPrice != null ? oemMapPrice : existing?.oemMapPrice ?? null,
       status: existing?.status === "SOLD" ? "LIVE" : existing?.status || "LIVE",
     };
     let savedVehicle = null;
@@ -469,12 +580,24 @@ async function uploadInventory(dealershipId, file) {
     rowReport.push(`Row ${rowNumber}: ok — ${action} ${vin}`);
   }
 
+  await finishPortalInventoryBatch(batchId, {
+    total: rows.length,
+    accepted: created + updated,
+    quarantined,
+    duplicates: 0,
+  });
+
   const overview = await getOverview(dealershipId);
   return {
-    message: `Inventory uploaded. ${created} new, ${updated} updated, ${skipped} skipped.`,
+    message: `Inventory uploaded. ${created} new, ${updated} updated, ${skipped} skipped${
+      quarantined ? `, ${quarantined} quarantined` : ""
+    }.`,
     created,
     updated,
     skipped,
+    quarantined,
+    batchId,
+    securityAlertsUrl: "/api/super-admin/billing/security-alerts",
     rowReport,
     ...overview,
   };
@@ -552,8 +675,21 @@ async function findAiLeadByPhone(dealershipId, phone) {
   return Lead.findById(rows[0].id);
 }
 
-async function addCharge({ dealershipId, lead, buyerName, buyerPhone, vin, soldDate, source }) {
+async function addCharge({
+  dealershipId,
+  lead,
+  buyerName,
+  buyerPhone,
+  vin,
+  soldDate,
+  source,
+  vehicleTitle = "",
+  stockNumber = "",
+}) {
   const id = `chg_${randomUUID().slice(0, 8)}`;
+  const { recordSoldAttribution, SOURCES } = require("./soldAttributionService");
+  let charged = false;
+  let duplicate = false;
   try {
     await pool.query(
       `INSERT INTO model31_charges
@@ -571,14 +707,36 @@ async function addCharge({ dealershipId, lead, buyerName, buyerPhone, vin, soldD
         source,
       ]
     );
+    charged = true;
   } catch (err) {
-    if (err.code === "ER_DUP_ENTRY") return { charged: false, duplicate: true };
-    throw err;
+    if (err.code === "ER_DUP_ENTRY") {
+      duplicate = true;
+    } else {
+      throw err;
+    }
   }
+
+  // Step 2: every sold path also writes sold_attribution_log (never twice per VIN).
+  const attrSource =
+    String(source || "").toUpperCase() === "SOLD_FILE"
+      ? SOURCES.SOLD_FILE
+      : SOURCES.MARK_SOLD;
+  await recordSoldAttribution({
+    dealershipId,
+    vin,
+    stockNumber: stockNumber || "",
+    vehicleTitle: vehicleTitle || lead.vehicle || "",
+    buyerName: buyerName || lead.customerName,
+    buyerPhone: buyerPhone || lead.customerPhone,
+    attributionSource: attrSource,
+    soldAt: soldDate,
+    leadId: lead?.id || null,
+  });
+
   if (String(lead.status || "").toUpperCase() !== "CLOSED") {
     await Lead.updateStatus(lead.id, "CLOSED");
   }
-  return { charged: true, duplicate: false };
+  return { charged, duplicate };
 }
 
 async function listCharges(dealershipId, query = {}) {
@@ -633,22 +791,30 @@ async function uploadSold(dealershipId, file) {
       rowReport.push(`Row ${rowNumber}: no matching AI/conversation lead for phone — skipped`);
       continue;
     }
+    let vehicleTitle = "";
+    let stockNumber = "";
+    try {
+      const { optOutPhone, markVehicleSold } = require("./smsSoldCommandService");
+      await optOutPhone(dealershipId, phone);
+      if (vin) {
+        const vehicle = await markVehicleSold(dealershipId, vin);
+        vehicleTitle = vehicle?.vehicle || "";
+        stockNumber = vehicle?.stockNumber || "";
+      }
+    } catch (err) {
+      console.error("[CRM] Sold suppress failed:", err.message);
+    }
     const result = await addCharge({
       dealershipId,
       lead,
       buyerName: name,
       buyerPhone: phone,
       vin,
+      stockNumber,
+      vehicleTitle,
       soldDate,
       source: "SOLD_FILE",
     });
-    try {
-      const { optOutPhone, markVehicleSold } = require("./smsSoldCommandService");
-      await optOutPhone(dealershipId, phone);
-      if (vin) await markVehicleSold(dealershipId, vin);
-    } catch (err) {
-      console.error("[CRM] Sold suppress failed:", err.message);
-    }
     if (result.duplicate) {
       duplicates += 1;
       rowReport.push(`Row ${rowNumber}: already billed — $31 not charged again`);
@@ -673,12 +839,55 @@ async function uploadSold(dealershipId, file) {
   };
 }
 
+async function resolveVinForLead(dealershipId, lead) {
+  const { normalizeVin: attrVin } = require("./soldAttributionService");
+  const fromVehicle = attrVin(lead?.vehicle) || normalizeVin(lead?.vehicle);
+  if (fromVehicle.length >= 11) {
+    return { vin: fromVehicle.slice(0, 32), stockNumber: "", title: lead.vehicle || "" };
+  }
+
+  // Try match inventory by stock / vin tokens in the vehicle interest text.
+  const token = String(lead?.vehicle || "")
+    .trim()
+    .toUpperCase();
+  if (token) {
+    const car = await MerchandisingVehicle.findById(token, dealershipId);
+    if (car && car.dealershipId === dealershipId) {
+      return {
+        vin: (attrVin(car.vin) || normalizeVin(car.vin) || "").slice(0, 32),
+        stockNumber: car.stockNumber || "",
+        title: car.vehicle || token,
+      };
+    }
+  }
+  return {
+    vin: fromVehicle.length >= 8 ? fromVehicle.slice(0, 32) : "",
+    stockNumber: "",
+    title: lead?.vehicle || "",
+  };
+}
+
 async function markSold(dealershipId, leadId) {
   const lead = await Lead.findById(leadId);
   if (!lead || lead.dealershipId !== dealershipId) {
     throw new AppError("Lead not found", 404);
   }
+  const { recordSoldAttribution, SOURCES } = require("./soldAttributionService");
+  const resolved = await resolveVinForLead(dealershipId, lead);
+
   if (String(lead.status).toUpperCase() === "CLOSED") {
+    // Still ensure attribution row exists (idempotent) for already-sold leads.
+    await recordSoldAttribution({
+      dealershipId,
+      vin: resolved.vin,
+      stockNumber: resolved.stockNumber,
+      vehicleTitle: resolved.title,
+      buyerName: lead.customerName,
+      buyerPhone: lead.customerPhone,
+      attributionSource: SOURCES.MARK_SOLD,
+      soldAt: todayStamp(),
+      leadId: lead.id,
+    });
     return {
       message: "Already marked sold — $31 was not charged again",
       alreadySold: true,
@@ -698,12 +907,28 @@ async function markSold(dealershipId, leadId) {
       lead: updated,
       buyerName: updated.customerName,
       buyerPhone: updated.customerPhone,
-      vin: normalizeVin(updated.vehicle).length >= 11 ? normalizeVin(updated.vehicle) : "",
+      vin: resolved.vin,
+      stockNumber: resolved.stockNumber,
+      vehicleTitle: resolved.title,
       soldDate: todayStamp(),
       source: "MARK_SOLD",
     });
     charged = Boolean(result?.charged);
     duplicate = Boolean(result?.duplicate);
+  } else {
+    // Non-AI lead: still log $31 attribution (never twice).
+    const attr = await recordSoldAttribution({
+      dealershipId,
+      vin: resolved.vin,
+      stockNumber: resolved.stockNumber,
+      vehicleTitle: resolved.title,
+      buyerName: updated.customerName,
+      buyerPhone: updated.customerPhone,
+      attributionSource: SOURCES.MARK_SOLD,
+      soldAt: todayStamp(),
+      leadId: updated.id,
+    });
+    duplicate = Boolean(attr.duplicate);
   }
   return {
     message: charged
@@ -725,10 +950,10 @@ const SAMPLE_LEADS_CSV =
   "Mary Lee,+13058885678,,Toyota RAV4,,,,\n";
 
 const SAMPLE_INVENTORY_CSV =
-  "vin,stock_number,year,make,model,trim,mileage,color,price,min_price,image_url\n" +
-  "1HGCV1F3XPA000001,A1023,2023,Honda,Accord,LX,12500,Silver,24500,23000,https://example.com/accord.jpg\n" +
-  "2T3P1RFV5PW000002,T2047,2024,Toyota,RAV4,XLE,8200,Blue,29800,28500,https://example.com/rav4.jpg\n" +
-  "3FA6P0H70ER000003,,2022,Ford,Fusion,,,White,18900,17500,https://example.com/fusion.jpg\n";
+  "vin,stock_number,year,make,model,trim,mileage,color,price,floor_price,oem_map_price,image_url\n" +
+  "1HGCV1F3XPA000001,A1023,2023,Honda,Accord,LX,12500,Silver,24500,23000,23900,https://example.com/accord.jpg\n" +
+  "2T3P1RFV5PW000002,T2047,2024,Toyota,RAV4,XLE,8200,Blue,29800,28500,29200,https://example.com/rav4.jpg\n" +
+  "3FA6P0H70ER000003,,2022,Ford,Fusion,,,White,18900,17500,,https://example.com/fusion.jpg\n";
 
 const SAMPLE_SOLD_CSV =
   "buyer_name,buyer_phone,vin,sold_date\n" +
@@ -773,4 +998,8 @@ module.exports = {
   headerKey,
   rowsToObjects,
   cell,
+  listVerifiedSold: (...args) =>
+    require("./soldAttributionService").listVerifiedSold(...args),
+  exportVerifiedSoldCsv: (...args) =>
+    require("./soldAttributionService").exportVerifiedSoldCsv(...args),
 };
