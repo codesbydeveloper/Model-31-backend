@@ -27,10 +27,32 @@ router.get(
 router.get("/crm/sold/sample", requireDealershipRead, ctrl.downloadSampleSoldCsv);
 router.get("/crm/sold", requireDealershipRead, ctrl.listCrmSoldCharges);
 router.get("/crm/verified-sold/export", requireDealershipRead, ctrl.exportVerifiedSold);
+// FE currently calls: GET /verified-sold/proof?vin=XXX
+router.get(
+  "/crm/verified-sold/proof",
+  requireDealershipRead,
+  ctrl.getVerifiedSoldProof
+);
+// Preferred: GET /verified-sold/:vin/proof
+router.get(
+  "/crm/verified-sold/:vin/proof",
+  requireDealershipRead,
+  ctrl.getVerifiedSoldProof
+);
 router.get("/crm/verified-sold", requireDealershipRead, ctrl.listVerifiedSold);
 
 // Everything else stays Dealership Admin / Manager (writes + full portal)
 router.use(requireDealershipPortal);
+
+// STEP 6: dealer Approve / Dispute pending_review on Verified Sold
+router.post(
+  "/crm/verified-sold/:vin/approve",
+  ctrl.approveVerifiedSoldPending
+);
+router.post(
+  "/crm/verified-sold/:vin/dispute",
+  ctrl.disputeVerifiedSoldPending
+);
 
 router.get("/dashboard", ctrl.dashboard);
 
@@ -92,5 +114,8 @@ router.put("/sms-account", ctrl.saveSmsAccount);
 router.post("/sms-account/connect", ctrl.connectSmsAccount);
 router.post("/sms-account/disconnect", ctrl.disconnectSmsAccount);
 router.delete("/sms-account", ctrl.deleteSmsAccount);
+
+// STEP 1: Brain core dry-run (no SMS send) — for Accord availability check
+router.post("/brain/test-turn", ctrl.testBrainTurn);
 
 module.exports = router;

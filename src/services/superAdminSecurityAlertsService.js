@@ -55,7 +55,61 @@ function mapQuarantineAlert(row) {
   };
 }
 
+/**
+ * metadata from MySQL JSON arrives as an object — never String(obj) (→ "[object Object]").
+ */
+function formatAuditMetadata(metadata) {
+  if (metadata == null || metadata === "") return "";
+
+  let value = metadata;
+  if (typeof metadata === "string") {
+    const trimmed = metadata.trim();
+    if (!trimmed) return "";
+    try {
+      value = JSON.parse(trimmed);
+    } catch {
+      return trimmed.slice(0, 180);
+    }
+  }
+
+  if (typeof value !== "object" || value === null) {
+    return String(value).slice(0, 180);
+  }
+
+  const money = (n) => {
+    const num = Number(n);
+    return Number.isFinite(num) ? `$${num}` : null;
+  };
+  const bits = [];
+  if (value.attemptedPrice != null) {
+    bits.push(`quoted ${money(value.attemptedPrice)}`);
+  }
+  if (value.floorPrice != null) bits.push(`floor ${money(value.floorPrice)}`);
+  if (value.approvedPrice != null) {
+    bits.push(`approved ${money(value.approvedPrice)}`);
+  }
+  if (value.uploadedPrice != null) {
+    bits.push(`uploaded ${money(value.uploadedPrice)}`);
+  }
+  if (value.activePrice != null) bits.push(`was ${money(value.activePrice)}`);
+  if (value.price != null && bits.length === 0) {
+    bits.push(`price ${money(value.price)}`);
+  }
+
+  // { codes, batchId } alone is not useful in the Reason column — skip it
+  return bits.filter(Boolean).join(", ").slice(0, 180);
+}
+
 function mapAuditInsiderAlert(row) {
+  const code = String(row.reason_code || "").trim();
+  const label = reasonLabel(code) || code || "Security alert";
+  const metaText = formatAuditMetadata(row.metadata);
+  const detail = metaText ? `${label} — ${metaText}` : label;
+  const title =
+    code === "SUSPICIOUS_PRICE"
+      ? "Possible insider price manipulation"
+      : "Unauthorized discount blocked";
+
   return {
     id: `audit_${row.id}`,
     type: "INSIDER_MANIPULATION",
@@ -63,17 +117,17 @@ function mapAuditInsiderAlert(row) {
     severity: "high",
     dealershipId: row.dealership_id,
     dealershipName: row.dealership_name || "",
-    title: "Unauthorized discount blocked",
-    detail: `${row.reason_code}${
-      row.metadata ? ` — ${String(row.metadata).slice(0, 180)}` : ""
-    }`,
+    title,
+    detail,
+    reason: detail,
+    message: detail,
     vin: row.vin || "",
     stockNumber: "",
     vehicle: "",
     uploadedPrice: null,
     activePrice: null,
-    rejectionCodes: [row.reason_code],
-    reasons: ["Blocked price"],
+    rejectionCodes: code ? [code] : [],
+    reasons: [label],
     source: "ai_action_audit_log",
     batchId: null,
     status: "open",
@@ -176,5 +230,7 @@ async function listSecurityAlerts(query = {}) {
 module.exports = {
   listSecurityAlerts,
   mapQuarantineAlert,
+  mapAuditInsiderAlert,
+  formatAuditMetadata,
   isInsiderCode,
 };

@@ -6,6 +6,7 @@ const STATUS_LABELS = {
   PROCESSED: "Processed",
   LIVE: "Live",
   SOLD: "Sold",
+  REMOVED: "Removed",
 };
 
 const STATUS_ALIASES = {
@@ -13,6 +14,7 @@ const STATUS_ALIASES = {
   PROCESSED: "PROCESSED",
   LIVE: "LIVE",
   SOLD: "SOLD",
+  REMOVED: "REMOVED",
   "NEEDS PHOTOS": "NEEDS_PHOTOS",
 };
 

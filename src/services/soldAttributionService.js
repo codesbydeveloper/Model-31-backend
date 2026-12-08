@@ -1,4 +1,4 @@
-const { randomUUID } = require("crypto");
+const { randomUUID, createHash } = require("crypto");
 const pool = require("../config/database");
 
 const FEE_USD = 31;
@@ -8,6 +8,8 @@ const SOURCES = {
   SOLD_FILE: "SOLD_FILE",
   EMAIL_SOLD: "EMAIL_SOLD",
   MANAGER_SMS_SOLD: "MANAGER_SMS_SOLD",
+  AUTO_VIN_DROP: "AUTO_VIN_DROP",
+  SWAP_ATTRIBUTED: "SWAP_ATTRIBUTED",
 };
 
 function normalizeVin(value) {
@@ -46,8 +48,56 @@ function toSoldAt(value) {
 }
 
 /**
- * Step 2: write one verified $31 sale into sold_attribution_log.
- * Duplicate (same dealership + vin key) → no second row.
+ * STEP 9: immutable SHA-256 fingerprint for a $31 billed sale (Brian ledger).
+ * Sorted JSON payload — stable for the same dealer+VIN sale content.
+ */
+function buildSoldLedgerPayload({
+  dealershipId,
+  vin,
+  feeUsd = FEE_USD,
+  attributionSource = SOURCES.MARK_SOLD,
+  soldAt,
+  leadId = null,
+  buyerName = "",
+  buyerPhone = "",
+  vehicleTitle = "",
+} = {}) {
+  const when = toSoldAt(soldAt);
+  return {
+    dealership_id: String(dealershipId || ""),
+    vin: String(vin || ""),
+    fee: Number(feeUsd) || FEE_USD,
+    status: "billed",
+    attribution_source: String(attributionSource || SOURCES.MARK_SOLD)
+      .trim()
+      .toUpperCase(),
+    sold_at: when.toISOString(),
+    lead_id: leadId ? String(leadId) : null,
+    buyer_name: String(buyerName || "").trim(),
+    buyer_phone: String(buyerPhone || "").trim(),
+    vehicle_title: String(vehicleTitle || "").trim(),
+  };
+}
+
+function sha256Fingerprint(payload) {
+  const canonical = JSON.stringify(payload, Object.keys(payload).sort());
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+async function findExistingAttribution(dealershipId, vinKey) {
+  const [rows] = await pool.query(
+    `SELECT id, sha256_fingerprint, vin, fee_usd, sold_at, attribution_source
+     FROM sold_attribution_log
+     WHERE dealership_id = ? AND vin = ?
+     LIMIT 1`,
+    [dealershipId, vinKey]
+  );
+  return rows[0] || null;
+}
+
+/**
+ * Step 2 / STEP 9: write one verified $31 sale into sold_attribution_log
+ * with SHA-256 fingerprint. Duplicate (same dealership + vin key) → no second row.
  */
 async function recordSoldAttribution({
   dealershipId,
@@ -75,33 +125,106 @@ async function recordSoldAttribution({
     .trim()
     .toUpperCase()
     .slice(0, 40);
+  const fee = Number(feeUsd) || FEE_USD;
+  const title = String(vehicleTitle || "").trim().slice(0, 191);
+  const name = String(buyerName || "").trim().slice(0, 191);
+  const phone = String(buyerPhone || "").trim().slice(0, 30);
+
+  const payload = buildSoldLedgerPayload({
+    dealershipId,
+    vin: vinKey,
+    feeUsd: fee,
+    attributionSource: source,
+    soldAt: when,
+    leadId,
+    buyerName: name,
+    buyerPhone: phone,
+    vehicleTitle: title,
+  });
+  const fingerprint = sha256Fingerprint(payload);
 
   try {
     await pool.query(
       `INSERT INTO sold_attribution_log
         (id, dealership_id, vin, vehicle_title, buyer_name, buyer_phone,
-         attribution_source, fee_usd, sold_at, lead_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         attribution_source, fee_usd, sha256_fingerprint, sold_at, lead_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         dealershipId,
         vinKey,
-        String(vehicleTitle || "").trim().slice(0, 191),
-        String(buyerName || "").trim().slice(0, 191),
-        String(buyerPhone || "").trim().slice(0, 30),
+        title,
+        name,
+        phone,
         source,
-        Number(feeUsd) || FEE_USD,
+        fee,
+        fingerprint,
         when,
         leadId || null,
       ]
     );
-    return { recorded: true, duplicate: false, id, vin: vinKey };
+    // One billing list: mirror into hash-chained ledger (append-only)
+    try {
+      const { ensureLedgerForManualSale } = require("./vanishedVinBillingEngine");
+      await ensureLedgerForManualSale({
+        dealershipId,
+        vin: vinKey,
+        leadId,
+        buyerName: name,
+        buyerPhone: phone,
+        vehicleTitle: title,
+        attributionSource: source,
+        soldAt: when,
+      });
+    } catch (err) {
+      console.error("[LEDGER] mirror manual sale failed:", err.message);
+    }
+
+    return {
+      recorded: true,
+      duplicate: false,
+      id,
+      vin: vinKey,
+      sha256Fingerprint: fingerprint,
+      fingerprint,
+      feeUsd: fee,
+      status: "billed",
+    };
   } catch (err) {
     if (err && err.code === "ER_DUP_ENTRY") {
-      return { recorded: false, duplicate: true, vin: vinKey };
+      const existing = await findExistingAttribution(dealershipId, vinKey);
+      // Backfill fingerprint on older rows that predate STEP 9
+      if (existing && !existing.sha256_fingerprint) {
+        try {
+          await pool.query(
+            `UPDATE sold_attribution_log
+             SET sha256_fingerprint = ?
+             WHERE id = ? AND (sha256_fingerprint IS NULL OR sha256_fingerprint = '')`,
+            [fingerprint, existing.id]
+          );
+          existing.sha256_fingerprint = fingerprint;
+        } catch {
+          /* ignore */
+        }
+      }
+      return {
+        recorded: false,
+        duplicate: true,
+        id: existing?.id || null,
+        vin: vinKey,
+        sha256Fingerprint: existing?.sha256_fingerprint || fingerprint,
+        fingerprint: existing?.sha256_fingerprint || fingerprint,
+        feeUsd: Number(existing?.fee_usd) || fee,
+        status: "billed",
+      };
     }
     throw err;
   }
+}
+
+function sourceBadge(source) {
+  const { sourceBadgeFor } = require("./attributionBillingRules");
+  return sourceBadgeFor(source);
 }
 
 function mapAttributionRow(row) {
@@ -111,6 +234,17 @@ function mapAttributionRow(row) {
     row.sold_at instanceof Date
       ? row.sold_at.toISOString().slice(0, 10)
       : String(row.sold_at || "").slice(0, 10);
+  const fingerprint =
+    row.ledger_fingerprint || row.sha256_fingerprint || "";
+  let proof = row.proof_json || null;
+  if (typeof proof === "string") {
+    try {
+      proof = JSON.parse(proof);
+    } catch {
+      /* keep */
+    }
+  }
+  const attributionSource = row.attribution_source || "";
   return {
     id: row.id,
     dealershipId: row.dealership_id,
@@ -121,11 +255,28 @@ function mapAttributionRow(row) {
     vin: row.vin || "",
     vehicleTitle: row.vehicle_title || "",
     vehicle: row.vehicle_title || "",
-    attributionSource: row.attribution_source || "",
-    source: row.attribution_source || "",
+    attributionSource,
+    source: attributionSource,
+    sourceBadge: sourceBadge(attributionSource),
     feeUsd: Number(row.fee_usd) || FEE_USD,
     fee: Number(row.fee_usd) || FEE_USD,
+    sha256Fingerprint: fingerprint,
+    fingerprint,
+    paymentStatus: row.payment_status || "invoiced",
+    matchType: row.match_type || null,
+    proof,
+    // Flattened proof fields for "View proof" UI
+    vanishedAt: proof?.vanished_from_inventory_at || null,
+    firstAiTouchAt: proof?.first_ai_touch_at || null,
+    lastAiTouchAt: proof?.last_ai_touch_at || null,
+    transcriptSha256: proof?.transcript_sha256 || null,
+    proofUrl: row.vin
+      ? `/api/dealership/crm/verified-sold/${encodeURIComponent(row.vin)}/proof`
+      : null,
+    viewProofLabel: "View proof",
+    status: "billed",
     leadId: row.lead_id || null,
+    ledgerId: row.ledger_id || null,
     createdAt: row.created_at || null,
   };
 }
@@ -149,11 +300,18 @@ async function listVerifiedSold(dealershipId, query = {}) {
   );
   const total = Number(countRows[0]?.total) || 0;
   const [rows] = await pool.query(
-    `SELECT id, dealership_id, vin, vehicle_title, buyer_name, buyer_phone,
-            attribution_source, fee_usd, sold_at, lead_id, created_at
-     FROM sold_attribution_log
-     WHERE dealership_id = ?
-     ORDER BY sold_at DESC, created_at DESC
+    `SELECT s.id, s.dealership_id, s.vin, s.vehicle_title, s.buyer_name, s.buyer_phone,
+            s.attribution_source, s.fee_usd, s.sha256_fingerprint, s.sold_at, s.lead_id, s.created_at,
+            l.id AS ledger_id, l.payment_status, l.match_type, l.proof_json,
+            l.sha256_fingerprint AS ledger_fingerprint
+     FROM sold_attribution_log s
+     LEFT JOIN model31_billing_ledger l
+       ON l.dealership_id = s.dealership_id
+      AND l.vin = s.vin
+      AND l.entry_type = 'CHARGE'
+      AND l.payment_status <> 'disputed_void'
+     WHERE s.dealership_id = ?
+     ORDER BY s.sold_at DESC, s.created_at DESC
      LIMIT ? OFFSET ?`,
     [dealershipId, limit, offset]
   );
@@ -163,7 +321,7 @@ async function listVerifiedSold(dealershipId, query = {}) {
 
   return {
     pageTitle: "Verified Sold Cars",
-    description: "$31 attribution log — read-only. One car = one fee.",
+    description: "$31 attribution log — read-only. One car = one fee. SHA-256 fingerprinted.",
     dealershipId,
     total,
     feeUsd: FEE_USD,
@@ -177,7 +335,10 @@ async function listVerifiedSold(dealershipId, query = {}) {
       "vin",
       "vehicle_title",
       "attribution_source",
+      "source_badge",
+      "payment_status",
       "fee_usd",
+      "sha256_fingerprint",
     ],
     listUrl: "/api/dealership/crm/verified-sold",
     exportUrl: "/api/dealership/crm/verified-sold/export",
@@ -204,7 +365,8 @@ async function exportVerifiedSoldCsv(dealershipId) {
     throw err;
   }
   const [rows] = await pool.query(
-    `SELECT vin, vehicle_title, buyer_name, buyer_phone, attribution_source, fee_usd, sold_at
+    `SELECT vin, vehicle_title, buyer_name, buyer_phone, attribution_source, fee_usd,
+            sha256_fingerprint, sold_at
      FROM sold_attribution_log
      WHERE dealership_id = ?
      ORDER BY sold_at DESC, created_at DESC`,
@@ -218,7 +380,7 @@ async function exportVerifiedSoldCsv(dealershipId) {
   };
 
   const header =
-    "sold_date,buyer_name,buyer_phone,vin,vehicle_title,attribution_source,fee_usd";
+    "sold_date,buyer_name,buyer_phone,vin,vehicle_title,attribution_source,fee_usd,sha256_fingerprint";
   const lines = rows.map((row) => {
     const soldDate =
       row.sold_at instanceof Date
@@ -232,6 +394,7 @@ async function exportVerifiedSoldCsv(dealershipId) {
       row.vehicle_title || "",
       row.attribution_source || "",
       Number(row.fee_usd) || FEE_USD,
+      row.sha256_fingerprint || "",
     ]
       .map(escape)
       .join(",");
@@ -271,20 +434,35 @@ async function listSoldCarsForSuperAdmin(dealershipId = null, query = {}) {
 
   const [rows] = await pool.query(
     `SELECT s.id, s.dealership_id, s.vin, s.vehicle_title, s.buyer_name, s.buyer_phone,
-            s.attribution_source, s.fee_usd, s.sold_at, s.lead_id, s.created_at,
-            d.name AS dealership_name
+            s.attribution_source, s.fee_usd, s.sha256_fingerprint, s.sold_at, s.lead_id, s.created_at,
+            d.name AS dealership_name,
+            l.id AS ledger_id, l.payment_status, l.match_type, l.proof_json,
+            l.sha256_fingerprint AS ledger_fingerprint
      FROM sold_attribution_log s
      LEFT JOIN dealerships d ON d.id = s.dealership_id
+     LEFT JOIN model31_billing_ledger l
+       ON l.dealership_id = s.dealership_id
+      AND l.vin = s.vin
+      AND l.entry_type = 'CHARGE'
+      AND l.payment_status <> 'disputed_void'
      ${where}
      ORDER BY s.sold_at DESC, s.created_at DESC
      LIMIT ? OFFSET ?`,
     [...params, limit, offset]
   );
 
-  const items = rows.map((row) => ({
-    ...mapAttributionRow(row),
-    dealershipName: row.dealership_name || "",
-  }));
+  const items = rows.map((row) => {
+    const mapped = mapAttributionRow(row);
+    return {
+      ...mapped,
+      dealershipName: row.dealership_name || "",
+      proofUrl: mapped?.vin
+        ? `/api/super-admin/billing/rooftops/${encodeURIComponent(
+            row.dealership_id
+          )}/sold-cars/${encodeURIComponent(mapped.vin)}/proof`
+        : null,
+    };
+  });
 
   return {
     pageTitle: dealershipId
@@ -304,8 +482,12 @@ async function listSoldCarsForSuperAdmin(dealershipId = null, query = {}) {
       "vin",
       "vehicle_title",
       "attribution_source",
+      "source_badge",
+      "payment_status",
       "fee_usd",
+      "sha256_fingerprint",
     ],
+    pendingReviewUrl: "/api/super-admin/billing/pending-review",
     items,
     soldCars: items,
     pagination: {
@@ -331,7 +513,8 @@ async function listAllSoldCarsForBilling(dealershipId = null) {
   }
   const [rows] = await pool.query(
     `SELECT s.dealership_id, d.name AS dealership_name, s.vin, s.vehicle_title,
-            s.buyer_name, s.buyer_phone, s.attribution_source, s.fee_usd, s.sold_at
+            s.buyer_name, s.buyer_phone, s.attribution_source, s.fee_usd,
+            s.sha256_fingerprint, s.sold_at
      FROM sold_attribution_log s
      LEFT JOIN dealerships d ON d.id = s.dealership_id
      ${where}
@@ -351,6 +534,8 @@ async function listAllSoldCarsForBilling(dealershipId = null) {
     buyerPhone: row.buyer_phone || "",
     attributionSource: row.attribution_source || "",
     feeUsd: Number(row.fee_usd) || FEE_USD,
+    sha256Fingerprint: row.sha256_fingerprint || "",
+    fingerprint: row.sha256_fingerprint || "",
   }));
 }
 
@@ -401,6 +586,8 @@ module.exports = {
   SOURCES,
   normalizeVin,
   attributionVinKey,
+  buildSoldLedgerPayload,
+  sha256Fingerprint,
   recordSoldAttribution,
   listVerifiedSold,
   exportVerifiedSoldCsv,

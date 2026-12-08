@@ -273,6 +273,7 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
         appointmentType: "Test Drive",
         date: offered.date,
         time: offered.time,
+        timezone,
         notes: "Booked by SMS",
         status: "SCHEDULED",
       });
@@ -281,6 +282,18 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
         status: "APPOINTMENT",
         timeline: `${offered.date} ${offered.time}`,
       });
+      // STEP 2 pillar 4: outcome log — appointment + buyer type
+      try {
+        const { recordAppointmentOutcome } = require("./brain/outcomeFeedbackService");
+        await recordAppointmentOutcome({
+          dealershipId,
+          leadId,
+          buyerPath: lead.buyerTier || "REGULAR",
+          notes: `appointment ${offered.date} ${offered.time}`,
+        });
+      } catch (err) {
+        console.error("[BRAIN] appointment outcome log failed:", err.message);
+      }
       return {
         hours,
         openSlots,

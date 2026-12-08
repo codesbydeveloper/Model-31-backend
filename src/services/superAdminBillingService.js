@@ -311,6 +311,7 @@ function billingCsv(rooftops, cars = []) {
       "buyer_phone",
       "attribution_source",
       "fee_usd",
+      "sha256_fingerprint",
     ].join(",")
   );
   for (const car of cars) {
@@ -326,6 +327,7 @@ function billingCsv(rooftops, cars = []) {
         csvEscape(car.buyerPhone),
         csvEscape(car.attributionSource),
         Number(car.feeUsd).toFixed(2),
+        csvEscape(car.sha256Fingerprint || car.fingerprint || ""),
       ].join(",")
     );
   }

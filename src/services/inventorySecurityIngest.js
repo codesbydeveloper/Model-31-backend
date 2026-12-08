@@ -27,6 +27,7 @@ function reasonLabel(code) {
     INVALID_PRICE: "Unusual price",
     MISSING_REQUIRED: "Bad VIN",
     FORMULA_OR_BAD_TEXT: "Unsafe text",
+    UNAUTHORIZED_DISCOUNT_BLOCKED: "Blocked price",
   };
   return map[code] || code;
 }

@@ -159,6 +159,41 @@ async function handleHereArrival({ message, account }) {
 
   if (message.lead_id) {
     await Lead.markOnLot(message.lead_id, true);
+    // STEP 6: HERE marks appointment arrived (skips no-show recovery).
+    try {
+      const { markAppointmentHere } = require("./appointmentReminderService");
+      await markAppointmentHere(message.lead_id);
+    } catch (err) {
+      console.error("[HERE] Appointment here_at failed:", err.message);
+    }
+    // STEP 8: HERE handoff → pause AI 48h so showroom owns the buyer.
+    try {
+      const { activateHumanTakeover } = require("./collisionGuardService");
+      await activateHumanTakeover({
+        dealershipId: account.dealershipId,
+        buyerPhone: phone,
+        leadId: message.lead_id,
+        reason: "here_or_appt_handoff",
+        vehicleName: vehicle || lead?.vehicle || "",
+      });
+    } catch (err) {
+      console.error("[HERE] Collision takeover failed:", err.message);
+    }
+    // STEP 2: save verified showroom visit (max 1 HERE per phone per day)
+    try {
+      const {
+        recordVerifiedShowroomVisit,
+        VISIT_TYPES,
+      } = require("./attributionTracker");
+      await recordVerifiedShowroomVisit({
+        dealershipId: account.dealershipId,
+        customerPhone: phone,
+        visitType: VISIT_TYPES.HERE_ARRIVAL,
+        vehicleDiscussed: vehicle || lead?.vehicle || null,
+      });
+    } catch (err) {
+      console.error("[HERE] Showroom visit log failed:", err.message);
+    }
   }
 
   const managerBody = `VIP ON LOT (${displayPhone}):\n${sheet}`;

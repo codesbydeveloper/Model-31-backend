@@ -61,6 +61,86 @@ async function listSecurityAlerts(req, res, next) {
   }
 }
 
+/** STEP E / STEP 6: Pending review — Approve / Void + Disputed label */
+async function listPendingReview(req, res, next) {
+  try {
+    const { listPendingReview: listPending } = require("../services/vanishedVinBillingEngine");
+    const dealershipId = String(req.query.dealershipId || "").trim() || null;
+    const data = await listPending(dealershipId, req.query);
+    const disputedCount = (data.items || []).filter((r) => r.disputed).length;
+    return success(res, {
+      pageTitle: "Pending review",
+      description:
+        "Pending matches — approve to bill $31, or void. Dealer disputes show as Disputed.",
+      disputedCount,
+      ...data,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function approvePendingReview(req, res, next) {
+  try {
+    const { approvePendingVanished } = require("../services/vanishedVinBillingEngine");
+    const dealershipId = String(req.body.dealershipId || req.params.dealershipId || "").trim();
+    const vin = String(req.body.vin || req.params.vin || "").trim();
+    const data = await approvePendingVanished({ dealershipId, vin });
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function voidPendingOrCharge(req, res, next) {
+  try {
+    const { voidLedgerCharge } = require("../services/vanishedVinBillingEngine");
+    const { QUEUE_STATUS } = require("../services/vanishedInventoryService");
+    const pool = require("../config/database");
+    const dealershipId = String(req.body.dealershipId || req.params.dealershipId || "").trim();
+    const vin = String(req.body.vin || req.params.vin || "").trim();
+    const reason = String(req.body.reason || "super_admin_void").trim();
+
+    // Clear pending review without billing
+    await pool.query(
+      `UPDATE vanished_inventory_queue
+       SET status = ?
+       WHERE dealership_id = ? AND vin = ? AND status = ?`,
+      [QUEUE_STATUS.REMOVED_UNBILLED, dealershipId, vin, QUEUE_STATUS.PENDING_REVIEW]
+    );
+
+    const data = await voidLedgerCharge({
+      dealershipId,
+      vin,
+      reason,
+      actor: req.user?.email || req.user?.id || "super_admin",
+    });
+    return success(res, { ...data, queueCleared: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getSoldProof(req, res, next) {
+  try {
+    const { getAttributionProof } = require("../services/vanishedVinBillingEngine");
+    const dealershipId = String(req.params.dealershipId || req.query.dealershipId || "").trim();
+    const proof = await getAttributionProof(dealershipId, req.params.vin);
+    if (!proof) {
+      return res.status(404).json({ success: false, message: "Proof not found" });
+    }
+    return success(res, {
+      ...proof,
+      fingerprint: proof.fingerprint || proof.sha256Fingerprint || null,
+      vanishedAt: proof.proof?.vanished_from_inventory_at || proof.vanishedAt || null,
+      firstAiTouchAt: proof.proof?.first_ai_touch_at || null,
+      lastAiTouchAt: proof.proof?.last_ai_touch_at || null,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   listRooftops,
   getRooftop,
@@ -68,4 +148,8 @@ module.exports = {
   exportBillingCsv,
   viewRooftop,
   listSecurityAlerts,
+  listPendingReview,
+  approvePendingReview,
+  voidPendingOrCharge,
+  getSoldProof,
 };

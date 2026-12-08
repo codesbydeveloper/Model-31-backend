@@ -18,6 +18,9 @@ const { wantsAppointment, bookEmailAppointment } = require("./emailAppointmentSe
 const { processServiceCheckIn } = require("./emailServiceCheckInService");
 const { markBuyerSold, markVehicleSold, optOutPhone } = require("./smsSoldCommandService");
 const { guardAiReply } = require("./model31ComplianceGuard");
+const { processConversationalTurn } = require("./brain/model31BrainService");
+const { prepareSmsSalesTurn } = require("./smsSalesFlow");
+const { inboundAddress } = require("./emailAiService");
 const {
   extractEmails,
   normalizeInbound,
@@ -48,7 +51,9 @@ async function findDealer(addresses) {
           String(item || "")
             .trim()
             .toLowerCase()
+            // Brian: dealer_{id}@leads.raomtech.com — strip accidental ://
             .replace(/^https?:\/\//, "")
+            .replace(/@\/\//, "@")
         )
         .filter(Boolean)
     ),
@@ -72,10 +77,15 @@ async function findDealer(addresses) {
 
   if (!row) {
     for (const address of unique) {
-      const match = address.match(/^(dealer|service)_([a-z0-9_]+)@/i);
+      const match = address.match(/^(dealer|service)_([a-z0-9_]+)@([a-z0-9.-]+)$/i);
       if (!match) continue;
       const kind = match[1].toLowerCase();
       const key = match[2];
+      const domain = match[3];
+      const expectedInbound =
+        kind === "service"
+          ? `service_${key}@${domain}`
+          : `dealer_${key}@${domain}`;
       const [fallback] = await pool.query(
         `${selectSql}
          WHERE email_ai_enabled = 1
@@ -84,9 +94,11 @@ async function findDealer(addresses) {
              OR LOWER(REPLACE(id, '-', '')) = ?
              OR inbound_email = ?
              OR service_inbound_email = ?
+             OR inbound_email = ?
+             OR service_inbound_email = ?
            )
          LIMIT 1`,
-        [key, key, `dealer_${key}@${address.split("@")[1] || ""}`, address]
+        [key, key, expectedInbound, expectedInbound, address, address]
       );
       if (fallback[0]) {
         row = fallback[0];
@@ -555,11 +567,21 @@ async function processPlain(dealer, mail) {
     normalizePhone(fields.phone),
     fields.email || fromEmail
   );
+  const bodyText = String(mail.text || "");
+  const looksLikeQuestion =
+    bodyText.includes("?") ||
+    /\b(available|availability|price|pricing|otd|how much|when can|test drive|appointment|interested)\b/i.test(
+      bodyText
+    ) ||
+    Boolean(fields.vehicle);
+
+  // STEP 5: same Brain as SMS — reply to questions/thread (fixes silent "no reply" cases).
   const wantsReply =
     kind === "question" ||
     Boolean(recent) ||
     wantsAppointment(mail, fields) ||
-    (!kind && String(mail.text || "").includes("?"));
+    looksLikeQuestion ||
+    (!kind && bodyText.includes("?"));
 
   if (wantsReply) {
     return answerQuestion(dealer, mail, fields, { existingLeadId: recent?.id || null });
@@ -600,24 +622,63 @@ async function answerQuestion(dealer, mail, fields, options = {}) {
   }
   await addThread(leadId, "CUSTOMER", mail.text || mail.subject);
 
-  // Screen 2: Human Takeover ON → save the email, but do not AI-reply.
-  if (await Conversation.isHumanTakeover(leadId)) {
-    return result("human_takeover", {
-      leadId,
-      replySent: false,
-      message: "Human Takeover ON — AI reply skipped",
-    });
-  }
-
-  let history = "";
+  // STEP 8: rep from dealer email_domain CCs intake → pause AI on buyer.
   try {
-    const messages = await Conversation.listByLead(leadId);
-    history = (messages || [])
-      .slice(-12)
-      .map((item) => `${item.senderType}: ${item.message}`)
-      .join("\n");
+    const {
+      handleEmailCollisionGuard,
+      getDealerEmailDomain,
+      shouldSkipAiReply,
+    } = require("./collisionGuardService");
+    const emailDomain = await getDealerEmailDomain(dealer.id);
+    const senderEmail = String(mail.from || "")
+      .replace(/.*</, "")
+      .replace(/>.*/, "")
+      .trim()
+      .toLowerCase();
+    const buyerPhone = normalizePhone(fields.phone) || "";
+    if (emailDomain && buyerPhone) {
+      const emailPause = await handleEmailCollisionGuard({
+        dealershipId: dealer.id,
+        emailDomain,
+        senderEmail,
+        buyerPhone,
+        leadId,
+        vehicleName: fields.vehicle || "",
+      });
+      if (emailPause.intercepted) {
+        return result("human_takeover", {
+          leadId,
+          replySent: false,
+          message: "Rep outbound email detected — AI paused 48h",
+          reason: emailPause.reason,
+          humanUntil: emailPause.humanUntil || null,
+        });
+      }
+    }
+
+    // Screen 2 / STEP 8: Human Takeover ON → save email, do not AI-reply.
+    const gate = await shouldSkipAiReply({
+      dealershipId: dealer.id,
+      leadId,
+      buyerPhone: buyerPhone || undefined,
+    });
+    if (gate.skip || (await Conversation.isHumanTakeover(leadId))) {
+      return result("human_takeover", {
+        leadId,
+        replySent: false,
+        message: "Human Takeover ON — AI reply skipped",
+        reason: gate.reason || "HUMAN_TAKEOVER_TOGGLE",
+      });
+    }
   } catch (err) {
-    console.error("[EMAIL] Thread load failed:", err.message);
+    console.error("[COLLISION] Email guard failed:", err.message);
+    if (await Conversation.isHumanTakeover(leadId)) {
+      return result("human_takeover", {
+        leadId,
+        replySent: false,
+        message: "Human Takeover ON — AI reply skipped",
+      });
+    }
   }
 
   let booking = null;
@@ -635,49 +696,114 @@ async function answerQuestion(dealer, mail, fields, options = {}) {
     }
   }
 
-  const cars = await inventoryLines(dealer.id);
-  const bookingBlock = booking?.prompt
-    ? `\nAppointment booking result:\n${booking.prompt}\n`
-    : "";
-  const reply = await askModel(
-    "You reply to a car shopper by email for one dealership. Return JSON {\"reply\":\"\"}. " +
-      "Use the prior thread, inventory list, and appointment booking result. Continue naturally. " +
-      "If an appointment was booked, confirm that exact date and time. " +
-      "If the requested time is taken or outside hours, explain that and offer only the free times listed. " +
-      "If the car is not listed, say it is not on the list and offer to help with other cars. " +
-      "Never quote below MAP when MAP is listed. Do not invent prices or invent appointment times that are not listed. Keep it under 90 words. Plain text.",
-    `Dealership: ${dealer.name}\nInventory:\n${cars}\n${bookingBlock}\nPrior thread:\n${history || "none"}\n\nLatest customer email:\n${mail.text}`
-  );
-  let text = String(reply?.reply || "").trim();
-  if (!text) return result("question_saved", { leadId, replySent: false });
-  // Step 14: MAP floor + OEM disclaimer on $ quotes
+  // STEP 5: email body → same Model 31 Brain (cars, ADVOCATE, price rules, stages).
+  const buyerMessage = String(mail.text || mail.subject || "").trim();
+  let sales = null;
   try {
+    sales = await prepareSmsSalesTurn({
+      dealershipId: dealer.id,
+      timezone: dealer.timezone || "America/New_York",
+      leadId,
+      text: buyerMessage,
+    });
+  } catch (err) {
+    console.error("[EMAIL] Sales turn prep failed:", err.message);
+  }
+
+  if (booking?.booked) {
+    sales = {
+      ...(sales || {}),
+      booked: true,
+      offered: {
+        date: booking.date,
+        time: booking.time,
+        label: booking.label || `${booking.date} at ${booking.time}`,
+      },
+    };
+  }
+
+  const decision = await processConversationalTurn({
+    dealershipId: dealer.id,
+    dealershipName: dealer.name,
+    leadId,
+    lastUserMessage: buyerMessage,
+    sales,
+    persistBuyerPath: true,
+    vehicleInterest: fields.vehicle || "",
+    maxReplyLen: 600,
+    channel: "email",
+  });
+
+  let text = String(decision.generatedResponse || "").trim();
+  if (!text) return result("question_saved", { leadId, replySent: false });
+
+  try {
+    const top = decision.inventoryMatches?.[0] || null;
     const guarded = await guardAiReply({
       dealershipId: dealer.id,
       text,
       leadId,
-      customerText: mail.text || "",
+      customerText: buyerMessage,
+      vehicleHint: top
+        ? {
+            vehicle: top.vehicle,
+            vin: top.vin,
+            stockNumber: top.stockNumber,
+            oemMapPrice: top.oemMapPrice,
+            minPrice: top.minPrice,
+            condition: "Pre-Owned",
+          }
+        : null,
     });
     text = guarded.text;
   } catch (err) {
     console.error("[EMAIL] Compliance guard failed:", err.message);
   }
+
   await addThread(leadId, "AI", text);
-  const replyFrom = String(dealer.inbound_email || "").trim();
+
+  // Intake From: dealer_{id}@leads.raomtech.com (fallback if column empty).
+  const replyFrom =
+    String(dealer.inbound_email || "")
+      .trim()
+      .replace(/^https?:\/\//, "") || inboundAddress(dealer.id);
   if (!replyFrom) {
     console.log("[EMAIL] Dealer inbound email is missing; skip AI reply send.");
-    return result("ai_reply", { leadId, replySent: false, reason: "missing_dealer_from" });
+    return result("ai_reply", {
+      leadId,
+      replySent: false,
+      reason: "missing_dealer_from",
+      buyerPath: decision.buyerPath,
+      stage: decision.stage,
+    });
   }
+  if (!fromEmail) {
+    return result("ai_reply", {
+      leadId,
+      replySent: false,
+      reason: "missing_buyer_email",
+      buyerPath: decision.buyerPath,
+      stage: decision.stage,
+    });
+  }
+
   const sent = await sendTextEmail({
     to: fromEmail,
     from: replyFrom,
     subject: mail.subject ? `Re: ${mail.subject}` : `${dealer.name} inventory`,
     text,
   });
+  console.log(
+    `[EMAIL] Brain reply lead=${leadId} path=${decision.buyerPath} stage=${decision.stage} sent=${Boolean(sent.sent)}`
+  );
   return result("ai_reply", {
     leadId,
     replySent: Boolean(sent.sent),
     from: replyFrom,
+    buyerPath: decision.buyerPath,
+    stage: decision.stage,
+    activeTactics: decision.activeTactics,
+    usedFallback: decision.usedFallback,
     appointmentBooked: Boolean(booking?.booked),
     appointment: booking?.booked
       ? { date: booking.date, time: booking.time, label: booking.label }

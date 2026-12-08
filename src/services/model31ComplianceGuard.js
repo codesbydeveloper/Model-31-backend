@@ -1,12 +1,20 @@
 /**
- * Step 14: Price safety + OEM disclaimer for AI replies.
- * - Never quote below OEM MAP (or floor_price when MAP missing)
- * - If the reply contains `$`, append the dealership OEM legal disclaimer
+ * STEP 4 / Step 14: Price safety + OEM disclaimer for AI replies.
+ * - Disclaimer on $, written prices (36,200), and monthly ($499/mo)
+ * - Stock # / condition tag on price quotes
+ * - Never quote below OEM MAP (or floor when MAP missing)
+ * - Reply STOP on re-engagement outbound
  */
 const pool = require("../config/database");
 
 const PRICE_RE =
   /\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)/g;
+
+/** Brian STEP 4: catch $, written thousands, and monthly payment phrases. */
+const HAS_PRICE_QUOTE =
+  /\$\s*\d|\b\d{2,3},\d{3}\b|\b\d{3,4}\s*(\/|per|a)\s*mo(nth)?\b/i;
+
+const STOP_LINE = "Reply STOP to opt out.";
 
 function toMoneyNumber(value) {
   const n = Number(String(value ?? "").replace(/[^0-9.]/g, ""));
@@ -25,32 +33,49 @@ function normalizeHay(value) {
     .trim();
 }
 
-function extractQuotedPrices(text) {
+function isMonthlyPaymentContext(src, matchIndex, matchLength) {
+  const after = String(src || "")
+    .slice(matchIndex + matchLength, matchIndex + matchLength + 12)
+    .toLowerCase();
+  return /^(\s*\/\s*mo|\s*per\s*mo|\s*a\s*mo|\s*\/\s*month|\s*per\s*month)/i.test(
+    after
+  );
+}
+
+function extractQuotedPrices(text, { includeMonthly = false } = {}) {
   const out = [];
   const src = String(text || "");
   let match;
   PRICE_RE.lastIndex = 0;
   while ((match = PRICE_RE.exec(src)) !== null) {
     const amount = toMoneyNumber(match[1]);
-    if (amount != null) {
-      out.push({
-        raw: match[0],
-        amount,
-        index: match.index,
-        length: match[0].length,
-      });
+    if (amount == null) continue;
+    // STEP 4: do not MAP-clamp "$499/mo" payment quotes — those are not cash OTD.
+    if (
+      !includeMonthly &&
+      isMonthlyPaymentContext(src, match.index, match[0].length)
+    ) {
+      continue;
     }
+    out.push({
+      raw: match[0],
+      amount,
+      index: match.index,
+      length: match[0].length,
+    });
   }
   return out;
 }
 
-function hasDollarPrice(text) {
-  return extractQuotedPrices(text).length > 0 || /\$\s*\d/.test(String(text || ""));
+function hasPriceQuote(text) {
+  return HAS_PRICE_QUOTE.test(String(text || ""));
 }
 
-/**
- * Effective quote floor: never below MAP; also never below floor_price.
- */
+/** @deprecated use hasPriceQuote — kept for callers */
+function hasDollarPrice(text) {
+  return hasPriceQuote(text);
+}
+
 function effectiveQuoteFloor({ oemMapPrice, floorPrice, minPrice } = {}) {
   const map = toMoneyNumber(oemMapPrice);
   const floor = toMoneyNumber(floorPrice) ?? toMoneyNumber(minPrice);
@@ -60,9 +85,6 @@ function effectiveQuoteFloor({ oemMapPrice, floorPrice, minPrice } = {}) {
   return null;
 }
 
-/**
- * Raise any $-prices in the reply that are below the floor up to the floor.
- */
 function enforceNeverBelowFloor(text, floor) {
   const min = toMoneyNumber(floor);
   if (min == null) {
@@ -76,7 +98,6 @@ function enforceNeverBelowFloor(text, floor) {
 
   let next = String(text || "");
   let raised = 0;
-  // Replace from the end so indexes stay valid.
   for (let i = prices.length - 1; i >= 0; i -= 1) {
     const hit = prices[i];
     if (hit.amount >= min) continue;
@@ -94,22 +115,66 @@ function enforceNeverBelowFloor(text, floor) {
   };
 }
 
+function stockConditionTag(vehicle = {}) {
+  const stock =
+    String(vehicle.stockNumber || vehicle.stock_number || "").trim() ||
+    (vehicle.vin ? String(vehicle.vin).slice(-6) : "");
+  if (!stock) return "";
+  const condition = String(vehicle.condition || "Pre-Owned").trim() || "Pre-Owned";
+  return `(Stock #${stock} · ${condition})`;
+}
+
+/**
+ * Ensure (Stock #… · Pre-Owned) is present before disclaimer when a price is quoted.
+ */
+function ensureStockAndCondition(text, vehicle) {
+  const body = String(text || "").trim();
+  const tag = stockConditionTag(vehicle || {});
+  if (!body || !tag) {
+    return { text: body, stockAppended: false, tag: "" };
+  }
+  if (!hasPriceQuote(body)) {
+    return { text: body, stockAppended: false, tag };
+  }
+  if (body.includes(tag) || /stock\s*#/i.test(body)) {
+    return { text: body, stockAppended: false, tag };
+  }
+  return {
+    text: `${body} ${tag}`,
+    stockAppended: true,
+    tag,
+  };
+}
+
 function appendOemDisclaimer(text, disclaimer) {
   const body = String(text || "").trim();
   const note = String(disclaimer || "").trim();
   if (!body || !note) {
     return { text: body, disclaimerAppended: false };
   }
-  if (!hasDollarPrice(body)) {
+  if (!hasPriceQuote(body)) {
     return { text: body, disclaimerAppended: false };
   }
-  // Already present
   if (body.toLowerCase().includes(note.toLowerCase().slice(0, Math.min(40, note.length)))) {
     return { text: body, disclaimerAppended: false };
   }
   return {
     text: `${body}\n\n${note}`,
     disclaimerAppended: true,
+  };
+}
+
+function appendStopOptOut(text, { isReengagement = false } = {}) {
+  const body = String(text || "").trim();
+  if (!body || !isReengagement) {
+    return { text: body, stopAppended: false };
+  }
+  if (/reply\s+stop/i.test(body)) {
+    return { text: body, stopAppended: false };
+  }
+  return {
+    text: `${body} ${STOP_LINE}`,
+    stopAppended: true,
   };
 }
 
@@ -155,16 +220,40 @@ function scoreVehicleMatch(row, hay) {
   return score;
 }
 
-function pickVehicleContext(rows, { leadVehicle = "", customerText = "", hint = null } = {}) {
-  if (hint && (hint.oemMapPrice || hint.floorPrice || hint.minPrice || hint.oem_map_price)) {
+function rowMoney(value) {
+  return toMoneyNumber(value);
+}
+
+function mapVehicleRow(best) {
+  if (!best) return null;
+  return {
+    oemMapPrice: rowMoney(best.oem_map_price),
+    floorPrice: rowMoney(best.min_price),
+    askingPrice: rowMoney(best.price),
+    vehicle:
+      best.vehicle ||
+      [best.year, best.make, best.model, best.trim].filter(Boolean).join(" "),
+    vin: best.vin || "",
+    stockNumber: best.stock_number || "",
+    stock_number: best.stock_number || "",
+    condition: best.condition || "Pre-Owned",
+  };
+}
+
+function pickVehicleContext(rows, { leadVehicle = "", customerText = "", replyText = "", hint = null } = {}) {
+  if (hint && (hint.oemMapPrice || hint.floorPrice || hint.minPrice || hint.oem_map_price || hint.stockNumber || hint.stock_number || hint.vin)) {
     return {
       oemMapPrice: hint.oemMapPrice ?? hint.oem_map_price ?? null,
       floorPrice: hint.floorPrice ?? hint.minPrice ?? hint.min_price ?? null,
       vehicle: hint.vehicle || hint.name || "",
+      vin: hint.vin || "",
+      stockNumber: hint.stockNumber || hint.stock_number || "",
+      stock_number: hint.stockNumber || hint.stock_number || "",
+      condition: hint.condition || "Pre-Owned",
     };
   }
   if (!rows.length) return null;
-  const hay = normalizeHay(`${leadVehicle} ${customerText}`);
+  const hay = normalizeHay(`${leadVehicle} ${customerText} ${replyText}`);
   let best = null;
   let bestScore = 0;
   for (const row of rows) {
@@ -174,27 +263,15 @@ function pickVehicleContext(rows, { leadVehicle = "", customerText = "", hint = 
       bestScore = score;
     }
   }
-  // If we can't match, and only one LIVE car has MAP/floor, use that.
   if (!best || bestScore < 6) {
     const priced = rows.filter(
-      (row) => toMoneyNumber(row.oem_map_price) || toMoneyNumber(row.min_price)
+      (row) => toMoneyNumber(row.oem_map_price) || toMoneyNumber(row.min_price) || toMoneyNumber(row.price)
     );
     if (priced.length === 1) best = priced[0];
+    else if (rows.length === 1) best = rows[0];
     else return null;
   }
-  return {
-    oemMapPrice: rowMoney(best.oem_map_price),
-    floorPrice: rowMoney(best.min_price),
-    askingPrice: rowMoney(best.price),
-    vehicle:
-      best.vehicle ||
-      [best.year, best.make, best.model, best.trim].filter(Boolean).join(" "),
-    vin: best.vin || "",
-  };
-}
-
-function rowMoney(value) {
-  return toMoneyNumber(value);
+  return mapVehicleRow(best);
 }
 
 async function resolveLeadVehicle(leadId) {
@@ -216,6 +293,7 @@ async function guardAiReply({
   customerText = "",
   vehicleHint = null,
   skipDisclaimer = false,
+  isReengagement = false,
 } = {}) {
   const original = String(text || "").trim();
   if (!original) {
@@ -223,6 +301,8 @@ async function guardAiReply({
       text: "",
       adjusted: false,
       disclaimerAppended: false,
+      stockAppended: false,
+      stopAppended: false,
       floor: null,
       vehicle: null,
     };
@@ -237,33 +317,45 @@ async function guardAiReply({
   const vehicle = pickVehicleContext(inventory, {
     leadVehicle,
     customerText,
+    replyText: original,
     hint: vehicleHint,
   });
   const floor = effectiveQuoteFloor(vehicle || {});
 
   const priced = enforceNeverBelowFloor(original, floor);
-  const withDisclaimer = appendOemDisclaimer(priced.text, disclaimer);
+  const withStock = ensureStockAndCondition(priced.text, vehicle);
+  const withDisclaimer = appendOemDisclaimer(withStock.text, disclaimer);
+  const withStop = appendStopOptOut(withDisclaimer.text, { isReengagement });
 
   return {
-    text: withDisclaimer.text,
+    text: withStop.text,
     adjusted: priced.adjusted,
     pricesRaised: priced.pricesRaised || 0,
     disclaimerAppended: withDisclaimer.disclaimerAppended,
+    stockAppended: withStock.stockAppended,
+    stopAppended: withStop.stopAppended,
     floor,
     vehicle,
     disclaimer: disclaimer || "",
+    hasPriceQuote: hasPriceQuote(withStop.text),
   };
 }
 
 module.exports = {
   PRICE_RE,
+  HAS_PRICE_QUOTE,
+  STOP_LINE,
   toMoneyNumber,
   formatMoney,
   extractQuotedPrices,
+  hasPriceQuote,
   hasDollarPrice,
   effectiveQuoteFloor,
   enforceNeverBelowFloor,
+  ensureStockAndCondition,
   appendOemDisclaimer,
+  appendStopOptOut,
+  stockConditionTag,
   loadOemDisclaimer,
   loadLiveInventory,
   pickVehicleContext,

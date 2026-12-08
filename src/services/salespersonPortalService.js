@@ -383,6 +383,7 @@ async function createAppointment(user, body) {
     appointmentType: body.appointmentType || "Test Drive",
     date: body.date,
     time: body.time,
+    timezone: body.timezone || undefined,
     notes: body.notes || "",
     status: "SCHEDULED",
   });

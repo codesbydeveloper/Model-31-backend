@@ -12,6 +12,7 @@ const {
   buildFriendlySmsText,
   buildLegacySmsText,
 } = require("./friendlySmsTextService");
+const { rememberRepClick } = require("./repClickAttributionService");
 
 function smsDeepLink(phone, body) {
   if (!phone) return "";
@@ -532,6 +533,21 @@ async function buildBioHandoffPage(dealerId, repCode, stockQuery = "") {
   const safeSmsHref = escapeHtml(smsUri);
   const safeRepLabel = escapeHtml(repLabel);
 
+  // Checklist #2: bio load → last_rep_click:{dealerId}:{stock}=REP_XX (15m TTL)
+  // so credit still lands if buyer deletes [Ref: …] before sending.
+  let repClick = null;
+  if (activeStock && cleanCode && cleanCode !== DEALER_CODE) {
+    try {
+      repClick = await rememberRepClick({
+        dealerId: dealer.id,
+        repCode: cleanCode,
+        stock: activeStock,
+      });
+    } catch (err) {
+      console.error("[BIO] last_rep_click store failed:", err.message);
+    }
+  }
+
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -572,6 +588,7 @@ ${
     repCode: cleanCode,
     repLabel,
     stock: activeStock || null,
+    repClick,
   };
 }
 

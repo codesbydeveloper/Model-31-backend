@@ -552,7 +552,9 @@ async function uploadInventory(dealershipId, file) {
       minPrice: minPrice != null ? minPrice : existing?.minPrice ?? null,
       floorPrice: minPrice != null ? minPrice : existing?.floorPrice ?? null,
       oemMapPrice: oemMapPrice != null ? oemMapPrice : existing?.oemMapPrice ?? null,
-      status: existing?.status === "SOLD" ? "LIVE" : existing?.status || "LIVE",
+      status: ["SOLD", "REMOVED"].includes(String(existing?.status || "").toUpperCase())
+        ? "LIVE"
+        : existing?.status || "LIVE",
     };
     let savedVehicle = null;
     if (existing && existing.dealershipId === dealershipId) {
@@ -580,6 +582,18 @@ async function uploadInventory(dealershipId, file) {
     rowReport.push(`Row ${rowNumber}: ok — ${action} ${vin}`);
   }
 
+  // STEP B: VINs present in this feed stay active; missing ones → vanished queue
+  const acceptedVins = rows
+    .map((row) => cell(row, "vin").toUpperCase())
+    .filter(Boolean);
+  let vanishedSync = null;
+  try {
+    const { syncVanishedOnInventoryUpload } = require("./vanishedInventoryService");
+    vanishedSync = await syncVanishedOnInventoryUpload(dealershipId, acceptedVins);
+  } catch (err) {
+    console.error("[VANISHED] sync on inventory upload failed:", err.message);
+  }
+
   await finishPortalInventoryBatch(batchId, {
     total: rows.length,
     accepted: created + updated,
@@ -597,6 +611,7 @@ async function uploadInventory(dealershipId, file) {
     skipped,
     quarantined,
     batchId,
+    vanishedSync,
     securityAlertsUrl: "/api/super-admin/billing/security-alerts",
     rowReport,
     ...overview,
@@ -732,6 +747,18 @@ async function addCharge({
     soldAt: soldDate,
     leadId: lead?.id || null,
   });
+
+  // STEP 10: any billed sale bumps signal/win tallies (once per lead)
+  try {
+    const { recordSoldWinTallies } = require("./brain/feedbackLearner");
+    await recordSoldWinTallies({
+      dealershipId,
+      leadId: lead?.id || null,
+      lead,
+    });
+  } catch (err) {
+    console.error("[BRAIN] charge tally failed:", err.message);
+  }
 
   if (String(lead.status || "").toUpperCase() !== "CLOSED") {
     await Lead.updateStatus(lead.id, "CLOSED");
@@ -877,7 +904,7 @@ async function markSold(dealershipId, leadId) {
 
   if (String(lead.status).toUpperCase() === "CLOSED") {
     // Still ensure attribution row exists (idempotent) for already-sold leads.
-    await recordSoldAttribution({
+    const existingAttr = await recordSoldAttribution({
       dealershipId,
       vin: resolved.vin,
       stockNumber: resolved.stockNumber,
@@ -894,12 +921,16 @@ async function markSold(dealershipId, leadId) {
       charged: false,
       duplicate: true,
       amount: 0,
+      sha256Fingerprint: existingAttr.sha256Fingerprint || existingAttr.fingerprint || null,
+      fingerprint: existingAttr.sha256Fingerprint || existingAttr.fingerprint || null,
+      attributionId: existingAttr.id || null,
       lead: bdcLead(lead),
     };
   }
   const updated = await Lead.updateStatus(leadId, "CLOSED");
   let charged = false;
   let duplicate = false;
+  let attribution = null;
   const aiLead = await findAiLeadByPhone(dealershipId, lead.customerPhone);
   if (aiLead && aiLead.id === lead.id) {
     const result = await addCharge({
@@ -915,9 +946,8 @@ async function markSold(dealershipId, leadId) {
     });
     charged = Boolean(result?.charged);
     duplicate = Boolean(result?.duplicate);
-  } else {
-    // Non-AI lead: still log $31 attribution (never twice).
-    const attr = await recordSoldAttribution({
+    // addCharge already writes attribution; re-read fingerprint idempotently
+    attribution = await recordSoldAttribution({
       dealershipId,
       vin: resolved.vin,
       stockNumber: resolved.stockNumber,
@@ -928,8 +958,54 @@ async function markSold(dealershipId, leadId) {
       soldAt: todayStamp(),
       leadId: updated.id,
     });
-    duplicate = Boolean(attr.duplicate);
+  } else {
+    // Non-AI lead: still log $31 attribution (never twice).
+    attribution = await recordSoldAttribution({
+      dealershipId,
+      vin: resolved.vin,
+      stockNumber: resolved.stockNumber,
+      vehicleTitle: resolved.title,
+      buyerName: updated.customerName,
+      buyerPhone: updated.customerPhone,
+      attributionSource: SOURCES.MARK_SOLD,
+      soldAt: todayStamp(),
+      leadId: updated.id,
+    });
+    duplicate = Boolean(attribution.duplicate);
   }
+  // STEP 2 pillar 4: outcome log — sold + buyer type
+  try {
+    const { recordSoldOutcome } = require("./brain/outcomeFeedbackService");
+    await recordSoldOutcome({
+      dealershipId,
+      leadId: updated.id,
+      buyerPath: updated.buyerTier || "REGULAR",
+      notes: charged ? "sold_charged" : duplicate ? "sold_duplicate" : "sold",
+    });
+  } catch (err) {
+    console.error("[BRAIN] sold outcome log failed:", err.message);
+  }
+
+  // STEP 10: sell a car → signal + win tallies go up
+  // Use pre-close lead fields (status/trade/financing) so appointment etc. still count.
+  let tally = null;
+  try {
+    const { recordSoldWinTallies } = require("./brain/feedbackLearner");
+    tally = await recordSoldWinTallies({
+      dealershipId,
+      leadId: updated.id,
+      lead: {
+        ...updated,
+        status: lead.status,
+        tradeIn: updated.tradeIn || lead.tradeIn,
+        financing: updated.financing || lead.financing,
+        buyerTier: updated.buyerTier || lead.buyerTier,
+      },
+    });
+  } catch (err) {
+    console.error("[BRAIN] sold tally failed:", err.message);
+  }
+
   return {
     message: charged
       ? "Lead marked sold — $31 charged"
@@ -940,6 +1016,11 @@ async function markSold(dealershipId, leadId) {
     charged,
     duplicate,
     amount: charged ? 31 : 0,
+    sha256Fingerprint: attribution?.sha256Fingerprint || attribution?.fingerprint || null,
+    fingerprint: attribution?.sha256Fingerprint || attribution?.fingerprint || null,
+    attributionId: attribution?.id || null,
+    tallySignals: tally?.signals || [],
+    tallyRecorded: Boolean(tally?.recorded),
     lead: bdcLead(updated),
   };
 }

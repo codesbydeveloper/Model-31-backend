@@ -341,7 +341,40 @@ async function listConversations(dealershipId, query = {}) {
   await getDealershipContext(dealershipId);
   const search = String(query.search || "").trim();
   const conversations = await Conversation.listConversationLeads(dealershipId, search);
-  return { conversations, threads: conversations, search };
+  // STEP 6 FE: small appointment time on Inbox list
+  const { getLeadAppointmentSummaries } = require("./appointmentReminderService");
+  const apptMap = await getLeadAppointmentSummaries(
+    (conversations || []).map((row) => row.leadId || row.id)
+  );
+  const { getTakeoverSummaryForLead } = require("./collisionGuardService");
+  const [[dealerTz]] = await pool.query(
+    `SELECT timezone FROM dealerships WHERE id = ? LIMIT 1`,
+    [dealershipId]
+  );
+  const timezone = dealerTz?.timezone || "America/New_York";
+
+  const withAppt = await Promise.all(
+    (conversations || []).map(async (row) => {
+      const appointment = apptMap.get(row.leadId || row.id) || null;
+      const takeover = await getTakeoverSummaryForLead(
+        {
+          id: row.leadId || row.id,
+          dealershipId,
+          customerPhone: row.customerPhone,
+          humanTakeover: row.humanTakeover,
+        },
+        timezone
+      );
+      return {
+        ...row,
+        appointment,
+        appointmentTime: appointment?.label || null,
+        appointmentLabel: appointment?.label || null,
+        ...takeover,
+      };
+    })
+  );
+  return { conversations: withAppt, threads: withAppt, search };
 }
 
 function threadExtrasFromLead(lead, messages = []) {
@@ -409,8 +442,32 @@ async function getConversation(dealershipId, leadId, query = {}) {
     );
   }
   const extras = threadExtrasFromLead(lead, messages);
+  // STEP 6 FE: show appointment time in Inbox thread (small)
+  const { getLeadAppointmentSummary } = require("./appointmentReminderService");
+  const appointment = await getLeadAppointmentSummary(lead.id);
+  // STEP 8 FE: "Human until [time]" on the thread
+  const { getTakeoverSummaryForLead } = require("./collisionGuardService");
+  const [[dealerTz]] = await pool.query(
+    `SELECT timezone FROM dealerships WHERE id = ? LIMIT 1`,
+    [dealershipId]
+  );
+  const takeover = await getTakeoverSummaryForLead(
+    lead,
+    dealerTz?.timezone || "America/New_York"
+  );
   return {
-    lead: { ...lead, ...extras },
+    lead: {
+      ...lead,
+      ...extras,
+      appointment,
+      appointmentTime: appointment?.label || null,
+      appointmentLabel: appointment?.label || null,
+      ...takeover,
+    },
+    appointment,
+    appointmentTime: appointment?.label || null,
+    appointmentLabel: appointment?.label || null,
+    ...takeover,
     messages,
     search,
     ...extras,
@@ -434,6 +491,51 @@ async function setHumanTakeover(dealershipId, leadId, body = {}) {
     lead.id,
     dealershipId,
   ]);
+
+  // STEP 8: toggle works alongside Collision Guard — ON starts 48h pause; OFF clears it.
+  try {
+    const {
+      activateHumanTakeover,
+      clearHumanTakeover,
+      getTakeoverSummaryForLead,
+    } = require("./collisionGuardService");
+    if (on && lead.customerPhone) {
+      await activateHumanTakeover({
+        dealershipId,
+        buyerPhone: lead.customerPhone,
+        leadId: lead.id,
+        reason: "inbox_toggle",
+        vehicleName: lead.vehicle || "",
+      });
+    } else if (!on && lead.customerPhone) {
+      await clearHumanTakeover({
+        dealershipId,
+        buyerPhone: lead.customerPhone,
+        leadId: lead.id,
+      });
+    }
+    const updated = await assertLeadInDealership(leadId, dealershipId);
+    const [[dealerTz]] = await pool.query(
+      `SELECT timezone FROM dealerships WHERE id = ? LIMIT 1`,
+      [dealershipId]
+    );
+    const takeover = await getTakeoverSummaryForLead(
+      updated,
+      dealerTz?.timezone || "America/New_York"
+    );
+    return {
+      message: on
+        ? "Human Takeover ON — AI paused for 48h"
+        : "Human Takeover OFF — AI can reply again",
+      leadId: updated.id,
+      humanTakeover: Boolean(takeover.humanTakeover),
+      ...takeover,
+      lead: { ...updated, ...takeover },
+    };
+  } catch (err) {
+    console.error("[COLLISION] Toggle sync failed:", err.message);
+  }
+
   const updated = await assertLeadInDealership(leadId, dealershipId);
   return {
     message: on
@@ -792,7 +894,17 @@ async function getReportsSummary(dealershipId) {
 async function getSettings(dealershipId) {
   await getDealershipContext(dealershipId);
   const settings = await DealershipSettings.ensureDefault(dealershipId);
-  return { settings };
+  // STEP 8 FE: optional dealer email domain (Collision Guard email pause)
+  const { getDealerEmailDomain } = require("./collisionGuardService");
+  const emailDomain = await getDealerEmailDomain(dealershipId);
+  return {
+    settings: {
+      ...settings,
+      emailDomain,
+      email_domain: emailDomain,
+      dealerEmailDomain: emailDomain,
+    },
+  };
 }
 
 async function saveSettings(dealershipId, body = {}) {
@@ -814,9 +926,35 @@ async function saveSettings(dealershipId, body = {}) {
         : body.oem_legal_disclaimer;
   }
   const settings = await DealershipSettings.save(dealershipId, payload);
+
+  let emailDomain;
+  if (
+    body.emailDomain !== undefined ||
+    body.email_domain !== undefined ||
+    body.dealerEmailDomain !== undefined
+  ) {
+    const { setDealerEmailDomain, getDealerEmailDomain } = require("./collisionGuardService");
+    emailDomain = await setDealerEmailDomain(
+      dealershipId,
+      body.emailDomain !== undefined
+        ? body.emailDomain
+        : body.dealerEmailDomain !== undefined
+          ? body.dealerEmailDomain
+          : body.email_domain
+    );
+  } else {
+    const { getDealerEmailDomain } = require("./collisionGuardService");
+    emailDomain = await getDealerEmailDomain(dealershipId);
+  }
+
   return {
     message: "Settings saved",
-    settings,
+    settings: {
+      ...settings,
+      emailDomain,
+      email_domain: emailDomain,
+      dealerEmailDomain: emailDomain,
+    },
   };
 }
 

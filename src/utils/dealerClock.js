@@ -67,4 +67,11 @@ function formatUtcSql(date) {
   return date.toISOString().slice(0, 19).replace("T", " ");
 }
 
-module.exports = { validZone, partsInZone, isQuietHours, nextOpenUtc, formatUtcSql };
+module.exports = {
+  validZone,
+  partsInZone,
+  isQuietHours,
+  zonedToUtc,
+  nextOpenUtc,
+  formatUtcSql,
+};

@@ -1,5 +1,9 @@
+/**
+ * STEP 7: service inbox email → trade-in offer SMS (service_to_sales_upgrade).
+ */
 const pool = require("../config/database");
 const Lead = require("../models/Lead");
+const Conversation = require("../models/Conversation");
 const { normalizePhone } = require("../utils/smsPhone");
 const { decryptToken } = require("../utils/tokenCrypto");
 const { sendSms } = require("./smsCarrierService");
@@ -7,12 +11,12 @@ const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 const { withFirstSmsIntro, markFirstSmsSent } = require("./firstSmsService");
 const { sendTextEmail } = require("./postmarkService");
 const { parseXmlLead } = require("./emailInboundParse");
-
-function tradeInText(dealerName, customerName, vehicle) {
-  const who = customerName ? `Hi ${customerName}, ` : "";
-  const car = vehicle ? ` your ${vehicle}` : " your car";
-  return `${who}${dealerName} here.${car} is in for service — want a free trade-in appraisal while you wait? Reply YES or STOP.`;
-}
+const {
+  tradeInOfferText,
+  markServiceOfferSent,
+  recordServiceOfferThread,
+} = require("./serviceToSalesService");
+const { processConversationalTurn } = require("./brain/model31BrainService");
 
 async function extractCheckIn(mail, askModel) {
   if (mail?.text && /<adf|<prospect|<customer/i.test(mail.text)) {
@@ -45,13 +49,46 @@ async function extractCheckIn(mail, askModel) {
 async function loadSmsAccount(dealershipId) {
   const [rows] = await pool.query(
     `SELECT id, name, plan_type, sms_status, sms_provider, sms_account_sid, sms_auth_token,
-            sms_phone_number, sms_profile_id, sms_manager_email
+            sms_phone_number, sms_profile_id, sms_manager_email, sms_manager_mobile, sales_alert_phones
      FROM dealerships
      WHERE id = ?
      LIMIT 1`,
     [dealershipId]
   );
   return rows[0] || null;
+}
+
+async function buildTradeInOffer({ dealer, lead, fields }) {
+  const vehicle = fields.vehicle || lead.vehicle || "";
+  const fallback = tradeInOfferText({
+    dealerName: dealer.name,
+    customerName: fields.name || lead.customerName,
+    vehicle,
+  });
+
+  try {
+    const decision = await processConversationalTurn({
+      dealershipId: dealer.id,
+      dealershipName: dealer.name,
+      leadId: lead.id,
+      lastUserMessage: `Service check-in: ${vehicle || "customer vehicle"} is in the shop. Offer a friendly free trade-in appraisal while they wait.`,
+      sales: null,
+      persistBuyerPath: false,
+      isServiceToSales: true,
+      vehicleInterest: vehicle,
+      maxReplyLen: 320,
+      channel: "sms",
+    });
+    const text = String(decision.generatedResponse || "").trim();
+    // Keep YES/STOP call-to-action for the manager-alert path.
+    if (text && !/\byes\b/i.test(text)) {
+      return `${text} Reply YES or STOP.`;
+    }
+    return text || fallback;
+  } catch (err) {
+    console.error("[SERVICE→SALES] Brain offer failed:", err.message);
+    return fallback;
+  }
 }
 
 async function processServiceCheckIn(dealer, mail, askModel) {
@@ -83,7 +120,21 @@ async function processServiceCheckIn(dealer, mail, askModel) {
     lead = await Lead.findById(lead.id);
   }
 
-  const text = tradeInText(dealer.name, fields.name || lead.customerName, fields.vehicle || lead.vehicle);
+  // Log inbound service event on the thread
+  try {
+    await Conversation.createMessage({
+      leadId: lead.id,
+      senderType: "CUSTOMER",
+      message:
+        String(mail.text || mail.subject || "Service check-in").trim().slice(0, 500) ||
+        "Service check-in",
+      channel: "email",
+    });
+  } catch (err) {
+    console.error("[SERVICE→SALES] Thread log failed:", err.message);
+  }
+
+  const text = await buildTradeInOffer({ dealer, lead, fields });
   const accountRow = await loadSmsAccount(dealer.id);
   const canSms =
     accountRow &&
@@ -102,7 +153,6 @@ async function processServiceCheckIn(dealer, mail, askModel) {
       path: "service_tradein_sms",
     });
     if (smsGuard.allowed) {
-      // B8: first SMS to this number gets the legal-name + opt-out intro.
       const intro = await withFirstSmsIntro({
         dealershipId: dealer.id,
         phone,
@@ -119,7 +169,15 @@ async function processServiceCheckIn(dealer, mail, askModel) {
         { to: phone, body: intro.body }
       );
       if (intro.first) await markFirstSmsSent(dealer.id, phone);
-      return { action: "service_tradein_sms", leadId: lead.id, sent: true, channel: "sms" };
+      await markServiceOfferSent(lead.id);
+      await recordServiceOfferThread(lead.id, intro.body);
+      return {
+        action: "service_tradein_sms",
+        leadId: lead.id,
+        sent: true,
+        channel: "sms",
+        strategy: "service_to_sales_upgrade",
+      };
     }
     if (!email) {
       return {
@@ -141,11 +199,16 @@ async function processServiceCheckIn(dealer, mail, askModel) {
       subject: `${dealer.name} trade-in while you wait`,
       text,
     });
+    if (sent.sent) {
+      await markServiceOfferSent(lead.id);
+      await recordServiceOfferThread(lead.id, text);
+    }
     return {
       action: "service_tradein_email",
       leadId: lead.id,
       sent: Boolean(sent.sent),
       channel: "email",
+      strategy: "service_to_sales_upgrade",
       ...(smsGuard
         ? { smsBlocked: true, tcpaAction: smsGuard.action, tcpaReason: smsGuard.reason }
         : {}),
@@ -155,4 +218,4 @@ async function processServiceCheckIn(dealer, mail, askModel) {
   return { action: "service_saved", leadId: lead.id, sent: false };
 }
 
-module.exports = { processServiceCheckIn, tradeInText };
+module.exports = { processServiceCheckIn, tradeInText: tradeInOfferText };

@@ -163,6 +163,10 @@ async function fetchRemotePhoto(url, attempt = 1) {
       },
     });
     if (!res.ok) {
+      // Missing/placeholder photos are normal — don't spam the console.
+      if (res.status === 404 || res.status === 410) {
+        return null;
+      }
       // CSV image hosts sometimes rate-limit; wait and retry.
       if ((res.status === 429 || res.status >= 500) && attempt < 4) {
         const retryAfterSec = Number(res.headers.get("retry-after"));
@@ -176,7 +180,6 @@ async function fetchRemotePhoto(url, attempt = 1) {
         await sleep(600 * attempt);
         return fetchRemotePhoto(url, attempt + 1);
       }
-      console.warn(`[STAMPED] Photo HTTP ${res.status} for ${url}`);
       return null;
     }
     const buf = Buffer.from(await res.arrayBuffer());
@@ -198,10 +201,22 @@ async function fetchRemotePhoto(url, attempt = 1) {
   }
 }
 
+function isPlaceholderPhotoUrl(url) {
+  const raw = String(url || "").trim().toLowerCase();
+  if (!raw) return true;
+  return (
+    raw.includes("example.com") ||
+    raw.includes("placeholder") ||
+    raw.includes("via.placeholder.com") ||
+    raw.endsWith("/civic.jpg")
+  );
+}
+
 async function loadPhotoBuffer(photoUrl) {
   if (!photoUrl) return null;
   const raw = String(photoUrl).trim();
   if (!raw) return null;
+  if (isPlaceholderPhotoUrl(raw)) return null;
 
   // Local upload path served by Express /uploads
   if (raw.startsWith("/uploads/") || raw.startsWith("uploads/")) {
@@ -212,12 +227,24 @@ async function loadPhotoBuffer(photoUrl) {
         const buf = await fs.promises.readFile(filePath);
         await sharp(buf).metadata();
         return buf;
-      } catch (err) {
-        console.warn(`[STAMPED] Local photo unreadable ${filePath}:`, err.message || err);
+      } catch {
+        return null;
       }
     }
-    // Fallback: fetch via local server (CSV sometimes stores /uploads path).
-    return fetchRemotePhoto(`${publicOrigin()}/uploads/${rel.replace(/\\/g, "/")}`);
+    // File not on disk — skip HTTP self-fetch (that was the 404 spam).
+    return null;
+  }
+
+  // Absolute local upload URL → read from disk, don't HTTP round-trip
+  if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/uploads\//i.test(raw)) {
+    try {
+      const pathname = new URL(raw).pathname;
+      if (pathname.startsWith("/uploads/")) {
+        return loadPhotoBuffer(pathname);
+      }
+    } catch {
+      return null;
+    }
   }
 
   if (/^https?:\/\//i.test(raw)) {
@@ -341,11 +368,25 @@ async function generateStampedPost(dealerId, stock, query = {}) {
   let stampedPng;
 
   if (isStory) {
-    // Step 6: 9:16 Story — tall image, full car visible, QR above bottom safe zone.
+    // Step 6: 9:16 Story — tall image, full car visible.
+    // Checklist #3: keep QR out of bottom 20% + right 15% (TikTok/Reels UI).
     const storyHeight = 1920;
-    const bottomSafeMargin = 220;
-    const bannerTop = storyHeight - bottomSafeMargin - BANNER_HEIGHT; // 1450
-    const carMaxHeight = bannerTop - 160; // room above banner for full car
+    const bottomUnsafe = Math.round(storyHeight * 0.2); // 384
+    const rightUnsafe = Math.round(WIDTH * 0.15); // 162
+    const qrMaxBottom = storyHeight - bottomUnsafe; // 1536
+    const qrMaxRight = WIDTH - rightUnsafe; // 918
+    const qrLeft = Math.max(0, qrMaxRight - QR_SIZE); // 708
+    const qrTopMax = qrMaxBottom - QR_SIZE; // 1326
+
+    // Banner sits just above the unsafe bottom band so it doesn't cover captions either.
+    const bannerTop = Math.min(
+      storyHeight - BANNER_HEIGHT - bottomUnsafe,
+      qrTopMax - 24
+    ); // ~1302
+    const carMaxHeight = bannerTop - 160;
+
+    // QR sits above banner, fully inside the safe zone.
+    const qrTop = Math.min(bannerTop - QR_SIZE - 16, qrTopMax);
 
     let backdrop;
     let carLayer = null;
@@ -396,7 +437,7 @@ async function generateStampedPost(dealerId, stock, query = {}) {
     const layers = [{ input: backdrop, top: 0, left: 0 }];
     if (carLayer) layers.push({ input: carLayer, top: carTop, left: carLeft });
     layers.push({ input: bannerPng, top: bannerTop, left: 0 });
-    layers.push({ input: qrPng, top: bannerTop + 20, left: 840 });
+    layers.push({ input: qrPng, top: qrTop, left: qrLeft });
 
     stampedPng = await sharp({
       create: {

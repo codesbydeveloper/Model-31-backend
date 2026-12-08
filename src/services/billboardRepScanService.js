@@ -4,12 +4,14 @@ const {
   normalizeRepCode,
   findSalespersonByRepCode,
 } = require("./billboardRepCodeService");
+const { getLastRepClick } = require("./repClickAttributionService");
 
 // Job 3 Step 4: inbound SMS scanner for DEALER / REP_XX routing.
 // Order (after TCPA STOP is handled by the worker):
  // 1) already locked phone → same salesperson
- // 2) active REP_XX → assign + lock
- // 3) else → dealership pool (DEALER / no code / wrong code / inactive rep)
+ // 2) active REP_XX from SMS text → assign + lock
+ // 3) Redis last_rep_click fallback (bio tap, Ref deleted) → assign + lock
+ // 4) else → dealership pool (DEALER / no code / wrong code / inactive rep)
 
 function extractRepCodeFromText(text) {
   const raw = String(text || "");
@@ -32,6 +34,16 @@ function extractRepCodeFromText(text) {
   }
 
   return normalizeRepCode(raw);
+}
+
+function extractStockFromText(text) {
+  const raw = String(text || "");
+  if (!raw.trim()) return "";
+  const stockHash = raw.match(/\bstock\s*#\s*([A-Za-z0-9-]{2,})\b/i);
+  if (stockHash) return stockHash[1].toUpperCase();
+  const info = raw.match(/\binfo\s+([A-Za-z0-9-]{2,})\b/i);
+  if (info) return info[1].toUpperCase();
+  return "";
 }
 
 function isStopKeyword(text) {
@@ -143,9 +155,10 @@ async function applyBillboardRepScan({
     }
   }
 
-  const code = extractRepCodeFromText(text);
+  let code = extractRepCodeFromText(text);
+  let fromClickFallback = false;
 
-  // 2) Active REP_XX → assign + lock (Rules D, I).
+  // 2) Active REP_XX in SMS → assign + lock (Rules D, I).
   if (code && code !== DEALER_CODE) {
     const rep = await findSalespersonByRepCode(dealershipId, code);
     if (rep && rep.isActive) {
@@ -164,9 +177,43 @@ async function applyBillboardRepScan({
       };
     }
     // Wrong code or inactive rep → pool (Rules F, G).
+  } else {
+    // 3) No Ref in SMS (buyer deleted it) → last_rep_click:{dealer}:{stock} (15m).
+    const stock = extractStockFromText(text);
+    if (stock) {
+      try {
+        const clicked = await getLastRepClick({
+          dealerId: dealershipId,
+          stock,
+        });
+        if (clicked) {
+          const rep = await findSalespersonByRepCode(dealershipId, clicked);
+          if (rep && rep.isActive) {
+            await writeRouting(leadId, {
+              salespersonId: rep.id,
+              sourceCode: rep.repCode,
+              locked: true,
+            });
+            return {
+              route: "assigned_click_fallback",
+              sourceCode: rep.repCode,
+              salespersonId: rep.id,
+              locked: true,
+              repName: rep.name || "",
+              repCode: rep.repCode,
+              stock,
+            };
+          }
+          code = clicked;
+          fromClickFallback = true;
+        }
+      } catch (err) {
+        console.error("[SCAN] last_rep_click lookup failed:", err.message);
+      }
+    }
   }
 
-  // 3) DEALER / no code / wrong / inactive → dealership pool.
+  // 4) DEALER / no code / wrong / inactive → dealership pool.
   await writeRouting(leadId, {
     salespersonId: null,
     sourceCode: DEALER_CODE,
@@ -178,6 +225,7 @@ async function applyBillboardRepScan({
     salespersonId: null,
     locked: false,
     attemptedCode: code || null,
+    fromClickFallback,
   };
 }
 

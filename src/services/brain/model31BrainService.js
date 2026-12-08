@@ -1,0 +1,522 @@
+/**
+ * Model 31 Brain — STEP 1 core loop + STEP 2 four pillars.
+ * 1) ADVOCATE scoring (62%+ lock forever)
+ * 2) Price: REGULAR asking-only + scrub; ADVOCATE floor
+ * 3) Re-engagement strategy (caller paces 2/sec + TCPA)
+ * 4) buyer_path persist (outcome log hooked at sold/appointment)
+ */
+const pool = require("../../config/database");
+const Lead = require("../../models/Lead");
+const { SMS_SALES_PATH } = require("../../utils/aiSalesTalk");
+const { salesPromptBlock } = require("../smsSalesFlow");
+const { matchInventory } = require("./inventoryMatchService");
+const {
+  classifyBuyer,
+  normalizeBuyerPath,
+  ADVOCATE_CONFIDENCE_THRESHOLD,
+} = require("./buyerClassifier");
+const { classifyConversationStage } = require("./classifyConversationStage");
+const { buildBehavioralSalesDirective } = require("./behavioralSalesEngine");
+const { recordTurnOutcome } = require("./outcomeFeedbackService");
+const {
+  getDealerWeights,
+  recordSignalTally,
+} = require("./feedbackLearner");
+
+const HISTORY_LIMIT = 10;
+
+const BLOCKED_PRICING_WORDS = [
+  "invoice",
+  "holdback",
+  "out-the-door",
+  "out the door",
+  "otd",
+  "firm price",
+  "dealer cost",
+];
+
+async function loadConversationHistory(leadId, limit = HISTORY_LIMIT) {
+  if (!leadId) return [];
+  const [rows] = await pool.query(
+    `SELECT sender_type, message, created_at
+     FROM conversation_messages
+     WHERE lead_id = ?
+     ORDER BY created_at DESC
+     LIMIT ?`,
+    [leadId, limit]
+  );
+  return rows.reverse().map((row) => ({
+    role: row.sender_type === "CUSTOMER" ? "user" : "assistant",
+    senderType: row.sender_type,
+    content: String(row.message || ""),
+    createdAt: row.created_at,
+  }));
+}
+
+function formatHistoryForPrompt(history) {
+  if (!history.length) return "none";
+  return history
+    .map((m) => `${m.role === "user" ? "Customer" : "Dealership"}: ${m.content}`)
+    .join("\n");
+}
+
+function money(n) {
+  const v = Number(n);
+  if (!(v > 0)) return null;
+  return `$${v.toLocaleString("en-US")}`;
+}
+
+function vehicleLabel(v) {
+  if (!v) return "";
+  return (
+    v.vehicle ||
+    [v.year, v.make, v.model, v.trim].filter(Boolean).join(" ").trim()
+  );
+}
+
+/**
+ * REGULAR → asking only (no floor/OTD in prompt).
+ * ADVOCATE → asking + authorized OTD floor (min) + MAP hard floor.
+ */
+function formatMatchedInventory(matches, buyerPath) {
+  if (!matches.length) return "No matching LIVE vehicles found for this message.";
+  const isAdvocate = normalizeBuyerPath(buyerPath) === "ADVOCATE";
+
+  return matches
+    .map((v) => {
+      const name = vehicleLabel(v) || "Vehicle";
+      const bits = [name];
+      if (v.color) bits.push(`color ${v.color}`);
+      if (v.mileage != null && v.mileage !== "") {
+        bits.push(`${Number(v.mileage).toLocaleString("en-US")} miles`);
+      }
+      if (v.stockNumber) bits.push(`stock ${v.stockNumber}`);
+      if (v.vin) bits.push(`VIN ${v.vin}`);
+
+      const asking = Number(v.askingPrice);
+      const floor = Number(v.minPrice);
+      const map = Number(v.oemMapPrice);
+
+      if (!(asking > 0)) {
+        return `- ${bits.join(", ")} — price not listed — do not invent a price`;
+      }
+
+      if (!isAdvocate) {
+        return (
+          `- ${bits.join(", ")} — Asking price only: ${money(asking)}. ` +
+          `Do NOT quote OTD, invoice, holdback, or any number below asking.`
+        );
+      }
+
+      const otdFloor = floor > 0 ? floor : asking;
+      const hardFloor = map > 0 ? Math.max(map, otdFloor) : otdFloor;
+      const mapBit = map > 0 ? ` OEM MAP hard floor ${money(map)}.` : "";
+      return (
+        `- ${bits.join(", ")} — Asking ${money(asking)} | Authorized OTD Floor ${money(otdFloor)}.` +
+        `${mapBit} Never quote below ${money(hardFloor)}.`
+      );
+    })
+    .join("\n");
+}
+
+function buildStrategy({ buyerPath, isReengagement, isServiceToSales }) {
+  const baseGoal =
+    "Book a firm appointment that is most likely to result in a verified sold car";
+
+  if (isServiceToSales) {
+    return {
+      name: "service_to_sales_upgrade",
+      goal:
+        `${baseGoal}. Customer vehicle is in service — offer a friendly free trade-in appraisal ` +
+        `while they wait and move interested buyers to a sales manager.`,
+      tone: "friendly, helpful, low-pressure",
+      rules: [
+        "Mention their car is in for service",
+        "Offer a free trade-in appraisal while they wait",
+        "Ask them to reply YES if interested",
+        "Do not hard-sell inventory unless they ask",
+      ],
+    };
+  }
+
+  if (isReengagement) {
+    return {
+      name: "silent_old_lead_reengagement",
+      goal: `${baseGoal}. Wake up cold lead and drive a high-probability appointment.`,
+      tone: "direct, value-first, urgent",
+      rules: [
+        "Get to the point fast",
+        "Reference their vehicle of interest",
+        "End with an appointment question",
+      ],
+    };
+  }
+
+  if (normalizeBuyerPath(buyerPath) === "ADVOCATE") {
+    return {
+      name: "advocate_transparent",
+      goal: `${baseGoal}. Buyer is high-intent. Move to firm numbers and close.`,
+      tone: "direct, transparent, zero fluff",
+      rules: [
+        "Discuss firm OTD pricing using authorized floor/asking numbers only",
+        "Push for appointment",
+      ],
+    };
+  }
+
+  return {
+    name: "regular_engagement",
+    goal: `${baseGoal}. Turn conversation into a booked appointment.`,
+    tone: "warm, consultative",
+    rules: [
+      "Never discuss invoice/OTD/holdback/dealer cost",
+      "Quote asking price only",
+      "Answer vehicle availability/mileage directly",
+      "Focus on value and visit",
+    ],
+  };
+}
+
+function scrubPricingLanguage(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return raw;
+  const lower = raw.toLowerCase();
+  if (BLOCKED_PRICING_WORDS.some((w) => lower.includes(w))) {
+    return "I'd be happy to review the numbers with you in person. When works for a quick visit?";
+  }
+  return raw;
+}
+
+function buildFallbackReply({
+  dealershipName,
+  matches,
+  matchedByToken,
+  sales,
+  text,
+  buyerPath,
+  isReengagement,
+  vehicleInterest,
+}) {
+  if (isReengagement) {
+    const target =
+      vehicleInterest ||
+      vehicleLabel(matches[0]) ||
+      "the vehicle you looked at";
+    return `Hi! Checking back in regarding ${target}—we have great availability right now. What day works for a quick visit?`;
+  }
+
+  if (sales?.booked && sales?.offered) {
+    return `You are booked for ${sales.offered.label}. See you then.`;
+  }
+  if (sales?.readyToOffer) {
+    return "Want to come in for a visit during store hours?";
+  }
+
+  const top = matches[0];
+  const label = vehicleLabel(top);
+  const isAdvocate = normalizeBuyerPath(buyerPath) === "ADVOCATE";
+
+  if (matchedByToken && label) {
+    const miles =
+      top.mileage != null && top.mileage !== ""
+        ? ` (${Number(top.mileage).toLocaleString("en-US")} mi)`
+        : "";
+    let priceBit = "";
+    if (isAdvocate) {
+      const floor = Number(top.minPrice) > 0 ? Number(top.minPrice) : Number(top.askingPrice);
+      if (floor > 0) priceBit = ` and we can do ${money(floor)} OTD`;
+    } else if (Number(top.askingPrice) > 0) {
+      priceBit = ` at ${money(top.askingPrice)}`;
+    }
+    return `Yes — our ${label}${miles} is available${priceBit}. Want photos or a time to see it?`;
+  }
+
+  if (/accord|camry|f-?150|silverado|civic|corolla|mustang|rav4/i.test(String(text || ""))) {
+    return `I don't see that exact unit on the live list right now at ${dealershipName}. Want me to check similar cars?`;
+  }
+
+  return `Thanks for texting ${dealershipName}. Which vehicle are you asking about?`;
+}
+
+async function callLlm({
+  dealershipName,
+  inventoryBlock,
+  historyBlock,
+  sales,
+  text,
+  strategy,
+  buyerPath,
+  vehicleInterest,
+  behavioralPromptBlock = "",
+}) {
+  const apiKey = String(process.env.OPENAI_API_KEY || "").trim();
+  if (!apiKey) {
+    return { ok: false, reason: "missing_api_key", content: "" };
+  }
+
+  const pathLabel = normalizeBuyerPath(buyerPath);
+  const priceRules =
+    pathLabel === "ADVOCATE"
+      ? "BUYER PATH ADVOCATE: You may discuss authorized OTD floor numbers from MATCHED INVENTORY. Never invent floors. "
+      : "BUYER PATH REGULAR: Quote asking price only. Never say OTD, invoice, holdback, dealer cost, or firm out-the-door numbers. ";
+
+  try {
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+        temperature: 0.4,
+        max_tokens: 180,
+        messages: [
+          {
+            role: "system",
+            content:
+              `You are a high-performing automotive sales consultant for ${dealershipName}. ` +
+              `STRATEGY: ${strategy.name}. GOAL: ${strategy.goal}. TONE: ${strategy.tone}. ` +
+              `RULES: ${strategy.rules.join("; ")}. ` +
+              priceRules +
+              SMS_SALES_PATH +
+              " Prefer the MATCHED INVENTORY list when answering availability. " +
+              "Write a natural SMS reply in plain text. Do not mention AI.\n\n" +
+              (behavioralPromptBlock || ""),
+          },
+          {
+            role: "user",
+            content:
+              `KNOWN VEHICLE OF INTEREST: ${vehicleInterest || "Not specified"}\n` +
+              `MATCHED INVENTORY:\n${inventoryBlock}\n\n` +
+              `Customer file:\n${salesPromptBlock(sales) || "none"}\n\n` +
+              `Recent chat (last ${HISTORY_LIMIT}):\n${historyBlock}\n\n` +
+              `Newest customer message: ${text}`,
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      return {
+        ok: false,
+        reason: data?.error?.message || `http_${response.status}`,
+        content: "",
+      };
+    }
+    const content = String(data.choices?.[0]?.message?.content || "").trim();
+    return { ok: Boolean(content), reason: content ? "ok" : "empty", content };
+  } catch (err) {
+    return { ok: false, reason: err.message, content: "" };
+  }
+}
+
+/**
+ * Core Brain turn for SMS / re-engagement / (later) email.
+ * Does NOT send SMS — caller sends + saves conversation AI message.
+ */
+async function processConversationalTurn({
+  dealershipId,
+  dealershipName,
+  leadId,
+  lastUserMessage,
+  sales = null,
+  persistBuyerPath = true,
+  isReengagement = false,
+  reengagementType = "old_lead",
+  isServiceToSales = false,
+  vehicleInterest = "",
+  maxReplyLen = 320,
+  channel = "sms",
+} = {}) {
+  const text = String(lastUserMessage || "").trim();
+  const name = dealershipName || "this dealership";
+
+  let existingPath = "REGULAR";
+  let interest = String(vehicleInterest || "").trim();
+  if (leadId) {
+    try {
+      const lead = await Lead.findById(leadId);
+      if (lead) {
+        existingPath = normalizeBuyerPath(lead.buyerTier || lead.buyer_tier);
+        if (!interest) interest = String(lead.vehicle || "").trim();
+      }
+    } catch {
+      /* keep defaults */
+    }
+  }
+
+  const history = await loadConversationHistory(leadId, HISTORY_LIMIT);
+
+  // STEP 10: dealer tally weights for ADVOCATE scoring
+  let tallyWeights = null;
+  try {
+    tallyWeights = await getDealerWeights(dealershipId);
+  } catch (err) {
+    console.error("[BRAIN] tally weights load failed:", err.message);
+  }
+
+  // Pillar 1: classify (lock forever if already ADVOCATE or score >= 0.62)
+  const classification = classifyBuyer({
+    lastUserMessage: text,
+    conversationHistory: history,
+    buyerPath: existingPath,
+    weights: tallyWeights || undefined,
+  });
+  const buyerPath = classification.buyerPath;
+
+  // STEP 10: count newly seen signals (once per lead) — wins counted on Mark Sold
+  if (dealershipId && Array.isArray(classification.tallySignals) && classification.tallySignals.length) {
+    try {
+      await recordSignalTally({
+        dealershipId,
+        leadId,
+        signals: classification.tallySignals,
+        isWin: false,
+      });
+    } catch (err) {
+      console.error("[BRAIN] signal tally failed:", err.message);
+    }
+  }
+
+  const inventory = await matchInventory(
+    dealershipId,
+    interest ? `${text} ${interest}` : text,
+    { limit: 5 }
+  );
+
+  // STEP 3: stage detector → only that stage's tactics in the prompt
+  const stage = classifyConversationStage({
+    lastBuyerMessage: text,
+    isReengagement: Boolean(isReengagement),
+    hasBookedAppointment: Boolean(sales?.booked),
+  });
+  const isPopularVehicle = Boolean(
+    inventory.matchedByToken && inventory.matches.length >= 1
+  );
+  const behavioral = buildBehavioralSalesDirective({
+    stage,
+    lastBuyerMessage: text,
+    isPopularVehicle,
+  });
+
+  const strategy = buildStrategy({
+    buyerPath,
+    isReengagement,
+    isServiceToSales: Boolean(isServiceToSales),
+  });
+  const inventoryBlock = formatMatchedInventory(inventory.matches, buyerPath);
+  const historyBlock = formatHistoryForPrompt(history);
+  const fallback = isServiceToSales
+    ? `Hi! While your ${interest || "vehicle"} is in for service, want a free trade-in appraisal while you wait? Reply YES or STOP.`
+    : buildFallbackReply({
+        dealershipName: name,
+        matches: inventory.matches,
+        matchedByToken: inventory.matchedByToken,
+        sales,
+        text,
+        buyerPath,
+        isReengagement,
+        vehicleInterest: interest,
+      });
+
+  const llm = await callLlm({
+    dealershipName: name,
+    inventoryBlock,
+    historyBlock,
+    sales,
+    text,
+    strategy,
+    buyerPath,
+    vehicleInterest: interest,
+    behavioralPromptBlock: behavioral.promptBlock,
+  });
+
+  const replyCap = Math.max(120, Number(maxReplyLen) || 320);
+  let generated = llm.ok ? llm.content.slice(0, replyCap) : "";
+  let usedFallback = false;
+  if (!generated) {
+    generated = fallback;
+    usedFallback = true;
+    if (!llm.ok) {
+      console.error("[BRAIN] LLM failed, using fallback:", llm.reason);
+    }
+  }
+
+  // Pillar 2: scrub blocked pricing language for REGULAR
+  if (buyerPath !== "ADVOCATE") {
+    generated = scrubPricingLanguage(generated);
+  }
+
+  // Short-buyer mirror (SMS-oriented): one sentence when buyer ≤6 words
+  if (channel !== "email" && behavioral.wordCount > 0 && behavioral.wordCount <= 6) {
+    const firstSentence = String(generated)
+      .split(/(?<=[.!?])\s+/)
+      .filter(Boolean)[0];
+    if (firstSentence) {
+      generated = firstSentence.trim().slice(0, 160);
+    }
+  }
+
+  if (persistBuyerPath && leadId) {
+    try {
+      await Lead.setBuyerTier(leadId, buyerPath);
+    } catch (err) {
+      console.error("[BRAIN] buyer_path save failed:", err.message);
+    }
+  }
+
+  // STEP 3: save stage + active tactics on every outbound turn
+  let outcomeLog = null;
+  if (dealershipId) {
+    try {
+      outcomeLog = await recordTurnOutcome({
+        dealershipId,
+        leadId,
+        buyerPath,
+        stage: behavioral.stage,
+        activeTactics: behavioral.activeTactics,
+        notes: `turn:${behavioral.stage}`,
+      });
+    } catch (err) {
+      console.error("[BRAIN] turn outcome log failed:", err.message);
+    }
+  }
+
+  return {
+    actionApproved: true,
+    generatedResponse: generated,
+    buyerPath,
+    buyer_path: buyerPath,
+    classificationConfidence: classification.confidence,
+    matchedSignals: classification.matchedSignals,
+    advocateLocked: classification.locked || existingPath === "ADVOCATE",
+    advocateThreshold: ADVOCATE_CONFIDENCE_THRESHOLD,
+    strategyUsed: strategy.name,
+    stage: behavioral.stage,
+    activeTactics: behavioral.activeTactics,
+    buyerWordCount: behavioral.wordCount,
+    outcomeLogId: outcomeLog?.id || null,
+    isReengagement: Boolean(isReengagement),
+    reengagementType: isReengagement ? reengagementType : null,
+    isServiceToSales: Boolean(isServiceToSales),
+    usedFallback,
+    llmReason: llm.reason,
+    historyCount: history.length,
+    inventoryMatches: inventory.matches,
+    matchedByToken: inventory.matchedByToken,
+    tokens: inventory.tokens,
+  };
+}
+
+module.exports = {
+  HISTORY_LIMIT,
+  normalizeBuyerPath,
+  loadConversationHistory,
+  processConversationalTurn,
+  buildFallbackReply,
+  scrubPricingLanguage,
+  formatMatchedInventory,
+  buildStrategy,
+};

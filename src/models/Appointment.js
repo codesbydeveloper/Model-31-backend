@@ -14,8 +14,13 @@ function mapRow(row) {
     appointmentType: row.appointment_type,
     date: row.appointment_date,
     time: row.appointment_time,
+    startsAt: row.appointment_starts_at || null,
     status: row.status,
     notes: row.notes || "",
+    hereAt: row.here_at || null,
+    reminder24hSentAt: row.reminder_24h_sent_at || null,
+    reminder2hSentAt: row.reminder_2h_sent_at || null,
+    noshowSentAt: row.noshow_sent_at || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -125,11 +130,35 @@ async function slotTaken(dealershipId, date, time) {
 
 async function create(data) {
   const id = data.id || `appt_${randomUUID().slice(0, 8)}`;
+  let startsAtSql = data.startsAtSql || null;
+  if (!startsAtSql && data.dealershipId && data.date && data.time) {
+    try {
+      const { computeAppointmentStartsAt } = require("../services/appointmentTimeService");
+      const { formatUtcSql } = require("../utils/dealerClock");
+      let timezone = data.timezone || "";
+      if (!timezone && data.dealershipId) {
+        const [tzRows] = await pool.query(
+          `SELECT timezone FROM dealerships WHERE id = ? LIMIT 1`,
+          [data.dealershipId]
+        );
+        timezone = tzRows[0]?.timezone || "America/New_York";
+      }
+      const starts = computeAppointmentStartsAt({
+        date: data.date,
+        time: data.time,
+        timezone: timezone || "America/New_York",
+      });
+      if (starts) startsAtSql = formatUtcSql(starts);
+    } catch (err) {
+      console.error("[APPT] starts_at compute failed:", err.message);
+    }
+  }
+
   await pool.query(
     `INSERT INTO appointments
       (id, lead_id, salesperson_id, dealership_id, customer_name, vehicle,
-       appointment_type, appointment_date, appointment_time, status, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       appointment_type, appointment_date, appointment_time, appointment_starts_at, status, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       data.leadId || null,
@@ -140,10 +169,49 @@ async function create(data) {
       data.appointmentType || "Test Drive",
       data.date,
       data.time,
+      startsAtSql,
       data.status || "SCHEDULED",
       data.notes || null,
     ]
   );
+
+  // STEP 8: appointment booking → pause AI 48h (showroom handoff).
+  if (data.leadId && data.dealershipId) {
+    try {
+      const [[leadRow]] = await pool.query(
+        `SELECT customer_phone, vehicle FROM leads WHERE id = ? LIMIT 1`,
+        [data.leadId]
+      );
+      if (leadRow?.customer_phone) {
+        const { activateHumanTakeover } = require("../services/collisionGuardService");
+        await activateHumanTakeover({
+          dealershipId: data.dealershipId,
+          buyerPhone: leadRow.customer_phone,
+          leadId: data.leadId,
+          reason: "here_or_appt_handoff",
+          vehicleName: data.vehicle || leadRow.vehicle || "",
+        });
+        // STEP 2: booked appointment → verified showroom visit
+        try {
+          const {
+            recordVerifiedShowroomVisit,
+            VISIT_TYPES,
+          } = require("../services/attributionTracker");
+          await recordVerifiedShowroomVisit({
+            dealershipId: data.dealershipId,
+            customerPhone: leadRow.customer_phone,
+            visitType: VISIT_TYPES.BOOKED_APPOINTMENT,
+            vehicleDiscussed: data.vehicle || leadRow.vehicle || null,
+          });
+        } catch (err) {
+          console.error("[APPT] Showroom visit log failed:", err.message);
+        }
+      }
+    } catch (err) {
+      console.error("[APPT] Collision takeover failed:", err.message);
+    }
+  }
+
   return findById(id);
 }
 

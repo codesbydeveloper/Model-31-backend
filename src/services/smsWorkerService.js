@@ -5,13 +5,8 @@ const { isQuietHours, nextOpenUtc, formatUtcSql } = require("../utils/dealerCloc
 const { sendSms } = require("./smsCarrierService");
 const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 const { withFirstSmsIntro, markFirstSmsSent } = require("./firstSmsService");
-const {
-  INVOICE_FLOOR_RULES,
-  SMS_SALES_PATH,
-  formatInventoryList,
-  finishSalesReply,
-} = require("../utils/aiSalesTalk");
-const { prepareSmsSalesTurn, rememberOfferedFromReply, salesPromptBlock } = require("./smsSalesFlow");
+const { finishSalesReply } = require("../utils/aiSalesTalk");
+const { prepareSmsSalesTurn, rememberOfferedFromReply } = require("./smsSalesFlow");
 const { handleHereArrival } = require("./smsHereService");
 const { handleManagerSold, parseSoldTarget } = require("./smsSoldCommandService");
 const {
@@ -22,6 +17,11 @@ const {
   handleBillboardSms,
 } = require("./socialBillboardService");
 const { guardAiReply } = require("./model31ComplianceGuard");
+const { processConversationalTurn } = require("./brain/model31BrainService");
+const {
+  handleSmsCollisionGuard,
+  shouldSkipAiReply,
+} = require("./collisionGuardService");
 
 let running = false;
 
@@ -148,94 +148,6 @@ async function optIn(dealershipId, phone, leadId) {
   await setLeadOptedOut(dealershipId, phone, leadId, false);
 }
 
-async function inventoryLines(dealershipId) {
-  try {
-    const [rows] = await pool.query(
-      `SELECT year, make, model, trim, mileage, color, vin, stock_number, vehicle, price, min_price, oem_map_price
-       FROM merchandising_vehicles
-       WHERE dealership_id = ?
-         AND status = 'LIVE'
-       ORDER BY updated_at DESC
-       LIMIT 30`,
-      [dealershipId]
-    );
-    return formatInventoryList(rows);
-  } catch (err) {
-    console.error("[SMS] Inventory read failed:", err.message);
-    return "No vehicles are in inventory.";
-  }
-}
-
-async function recentChat(leadId) {
-  if (!leadId) return "";
-  const [rows] = await pool.query(
-    `SELECT sender_type, message
-     FROM conversation_messages
-     WHERE lead_id = ?
-     ORDER BY created_at DESC
-     LIMIT 8`,
-    [leadId]
-  );
-  return rows
-    .reverse()
-    .map((row) => `${row.sender_type === "CUSTOMER" ? "Customer" : "Dealership"}: ${row.message}`)
-    .join("\n");
-}
-
-async function aiReply({ dealershipName, text, inventory, chat, sales }) {
-  const apiKey = process.env.OPENAI_API_KEY;
-  const fallback =
-    sales?.booked && sales?.offered
-      ? `You are booked for ${sales.offered.label}. See you then.`
-      : sales?.readyToOffer
-        ? "Want to come in for a visit during store hours?"
-        : `Thanks for texting ${dealershipName}. Which vehicle are you asking about?`;
-  if (!apiKey) return fallback;
-  try {
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-        temperature: 0.7,
-        messages: [
-          {
-            role: "system",
-            content:
-              `You reply to SMS messages for the car dealership ${dealershipName}. ` +
-              INVOICE_FLOOR_RULES +
-              SMS_SALES_PATH +
-              " Write 1 or 2 short sentences in plain text. Do not mention AI. " +
-              "If they only greet you and no vehicle is named, ask which vehicle they want.",
-          },
-          {
-            role: "user",
-            content:
-              `Inventory:\n${inventory}\n\n` +
-              `Customer file:\n${salesPromptBlock(sales) || "none"}\n\n` +
-              `Recent chat:\n${chat || "none"}\n\n` +
-              `Newest customer message: ${text}`,
-          },
-        ],
-      }),
-      signal: AbortSignal.timeout(20000),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      console.error("[SMS] AI reply failed:", data?.error?.message || response.status);
-      return fallback;
-    }
-    const reply = String(data.choices?.[0]?.message?.content || "").trim().slice(0, 260);
-    return reply || fallback;
-  } catch (err) {
-    console.error("[SMS] AI reply failed:", err.message);
-    return fallback;
-  }
-}
-
 async function sendAndRecord(
   message,
   account,
@@ -246,18 +158,19 @@ async function sendAndRecord(
     skipGuard = false,
     applyPriceCompliance = false,
     customerText = "",
+    isReengagement = false,
   } = {}
 ) {
   let outbound = String(text || "").trim();
   if (humanize) {
-    // Allow room for OEM disclaimer after humanize.
+    // Allow room for OEM disclaimer + stock tag after humanize.
     outbound = await finishSalesReply(outbound, {
       label: "SMS",
       maxLen: applyPriceCompliance ? 900 : 320,
     });
   }
 
-  // Step 14: never under MAP/floor + append OEM disclaimer when $ is quoted.
+  // STEP 4: MAP floor + price-quote disclaimer + stock/condition + STOP on re-engage.
   if (applyPriceCompliance && outbound) {
     try {
       const guarded = await guardAiReply({
@@ -265,11 +178,17 @@ async function sendAndRecord(
         text: outbound,
         leadId: message.lead_id || null,
         customerText: customerText || message.body || "",
+        isReengagement: Boolean(isReengagement),
       });
       outbound = guarded.text;
-      if (guarded.adjusted || guarded.disclaimerAppended) {
+      if (
+        guarded.adjusted ||
+        guarded.disclaimerAppended ||
+        guarded.stockAppended ||
+        guarded.stopAppended
+      ) {
         console.log(
-          `[SMS] Compliance: raised=${guarded.pricesRaised || 0} floor=${guarded.floor || "-"} disclaimer=${guarded.disclaimerAppended}`
+          `[SMS] Compliance: raised=${guarded.pricesRaised || 0} floor=${guarded.floor || "-"} disclaimer=${guarded.disclaimerAppended} stock=${guarded.stockAppended} stop=${guarded.stopAppended}`
         );
       }
     } catch (err) {
@@ -342,14 +261,43 @@ async function processOne() {
       return true;
     }
 
-    // Screen 3: old-leads CSV outreach — send the queued body (not an AI reply).
+    // STEP 8: staff CLAIM / RESUME only (buyer takeover skip runs after STOP/HERE/SOLD)
+    if (/^(claim|resume)\s+\d{4,10}$/i.test(String(message.body || "").trim())) {
+      try {
+        const collision = await handleSmsCollisionGuard({
+          account,
+          fromPhone: message.from_number,
+          body: message.body,
+        });
+        if (collision.intercepted) {
+          if (collision.reply) {
+            await sendAndRecord(message, account, collision.reply, { skipGuard: true });
+          } else {
+            await mark(message.id, "skipped", collision.reason || "Human Takeover ON");
+          }
+          console.log(
+            `[COLLISION] Staff command for ${message.id}: ${collision.reply || collision.reason}`
+          );
+          return true;
+        }
+      } catch (err) {
+        console.error("[COLLISION] SMS guard failed:", err.message);
+      }
+    }
+
+    // Screen 3 / STEP 2 pillar 3: old-leads CSV outreach through Brain (paced 2/sec + TCPA).
     const { isCsvOutreachMessage } = require("./csvLeadOutreachService");
     if (isCsvOutreachMessage(message)) {
       if (await isOptedOut(account.dealershipId, message.from_number)) {
         await mark(message.id, "skipped", "Customer texted STOP");
         return true;
       }
-      if (message.lead_id && (await Conversation.isHumanTakeover(message.lead_id))) {
+      const outreachGate = await shouldSkipAiReply({
+        dealershipId: account.dealershipId,
+        leadId: message.lead_id,
+        buyerPhone: message.from_number,
+      });
+      if (outreachGate.skip) {
         await mark(message.id, "skipped", "Human Takeover ON");
         return true;
       }
@@ -358,12 +306,47 @@ async function processOne() {
         await mark(message.id, "held", null, sendAfter);
         return true;
       }
-      const outreachSend = await sendAndRecord(message, account, message.body, {
-        path: "csv_old_leads_outreach",
+
+      let vehicleInterest = "";
+      if (message.lead_id) {
+        try {
+          const Lead = require("../models/Lead");
+          const lead = await Lead.findById(message.lead_id);
+          vehicleInterest = lead?.vehicle || "";
+        } catch {
+          /* ignore */
+        }
+      }
+
+      const reengageDecision = await processConversationalTurn({
+        dealershipId: account.dealershipId,
+        dealershipName: account.dealershipName,
+        leadId: message.lead_id,
+        lastUserMessage: vehicleInterest
+          ? `Previously inquired about ${vehicleInterest}`
+          : "Previously inquired about a vehicle",
+        sales: null,
+        persistBuyerPath: true,
+        isReengagement: true,
+        reengagementType: "old_lead",
+        vehicleInterest,
       });
+
+      const outreachSend = await sendAndRecord(
+        message,
+        account,
+        reengageDecision.generatedResponse,
+        {
+          humanize: true,
+          path: "csv_old_leads_outreach",
+          applyPriceCompliance: true,
+          customerText: reengageDecision.generatedResponse,
+          isReengagement: true,
+        }
+      );
       console.log(
         outreachSend.sent
-          ? `[CSV] Outreach sent for ${message.id}.`
+          ? `[CSV] Brain re-engage sent for ${message.id} path=${reengageDecision.buyerPath}.`
           : `[CSV] Outreach ${outreachSend.action} for ${message.id}: ${outreachSend.reason}.`
       );
       return true;
@@ -392,7 +375,32 @@ async function processOne() {
       return true;
     }
 
-    // Step 4: after STOP, run / confirm multi-rep lock/assign (idempotent with inbound).
+    // STEP 4 (showroom): after STOP — "yes / bought / drove home" → confirmed; pending → billed
+    try {
+      const {
+        handleCheckInPurchaseConfirmation,
+      } = require("./attributionTracker");
+      const purchase = await handleCheckInPurchaseConfirmation({
+        dealershipId: account.dealershipId,
+        customerPhone: message.from_number,
+        body: message.body,
+        leadId: message.lead_id,
+      });
+      if (purchase.handled && purchase.confirmed) {
+        await mark(message.id, "skipped", "Buyer purchase confirmed");
+        console.log(
+          `[VISIT-CHECKIN] Buyer confirmed for ${message.from_number}` +
+            (purchase.billedCount
+              ? `; pending→billed=${purchase.billedCount}`
+              : "")
+        );
+        return true;
+      }
+    } catch (err) {
+      console.error("[VISIT-CHECKIN] Purchase confirm failed:", err.message);
+    }
+
+    // Billboard: after STOP, run / confirm multi-rep lock/assign (idempotent with inbound).
     try {
       const { applyBillboardRepScan } = require("./billboardRepScanService");
       await applyBillboardRepScan({
@@ -476,40 +484,74 @@ async function processOne() {
       return true;
     }
 
-    // Screen 2: Human Takeover ON → AI must not auto-reply.
-    if (message.lead_id && (await Conversation.isHumanTakeover(message.lead_id))) {
-      await mark(message.id, "skipped", "Human Takeover ON");
-      console.log(`[SMS] Skipped AI reply for ${message.id}: Human Takeover ON.`);
-      return true;
+    // Screen 2 / STEP 8: Human Takeover toggle OR 48h Collision Guard → skip AI (inbound already saved).
+    {
+      const gate = await shouldSkipAiReply({
+        dealershipId: account.dealershipId,
+        leadId: message.lead_id,
+        buyerPhone: message.from_number,
+      });
+      if (gate.skip) {
+        await mark(message.id, "skipped", "Human Takeover ON");
+        console.log(`[SMS] Skipped AI reply for ${message.id}: ${gate.reason}.`);
+        return true;
+      }
     }
 
-    const [inventory, chat, sales] = await Promise.all([
-      inventoryLines(account.dealershipId),
-      recentChat(message.lead_id),
-      prepareSmsSalesTurn({
-        dealershipId: account.dealershipId,
-        timezone: account.timezone,
-        leadId: message.lead_id,
-        text: message.body,
-      }),
-    ]);
-    const reply = await aiReply({
-      dealershipName: name,
+    // STEP 7: Service → sales — buyer reply after trade-in offer → alert Sales Manager.
+    let isServiceToSales = false;
+    if (message.lead_id) {
+      try {
+        const {
+          isPendingServiceSalesReply,
+          alertManagerOnServiceReply,
+        } = require("./serviceToSalesService");
+        if (await isPendingServiceSalesReply(message.lead_id)) {
+          isServiceToSales = true;
+          const Lead = require("../models/Lead");
+          const lead = await Lead.findById(message.lead_id);
+          const alert = await alertManagerOnServiceReply({
+            account,
+            lead,
+            buyerText: message.body,
+          });
+          console.log(
+            alert.alerted
+              ? `[SERVICE→SALES] Manager alerted for ${message.lead_id}: ${alert.phones.join(",")}`
+              : `[SERVICE→SALES] Manager alert skipped (${alert.reason}) for ${message.lead_id}`
+          );
+        }
+      } catch (err) {
+        console.error("[SERVICE→SALES] reply hook failed:", err.message);
+      }
+    }
+
+    // STEP 1 Brain core: last 10 msgs → match cars → reply → save buyer_path (+ fallback).
+    const sales = await prepareSmsSalesTurn({
+      dealershipId: account.dealershipId,
+      timezone: account.timezone,
+      leadId: message.lead_id,
       text: message.body,
-      inventory,
-      chat,
-      sales,
     });
-    const aiSend = await sendAndRecord(message, account, reply, {
+    const decision = await processConversationalTurn({
+      dealershipId: account.dealershipId,
+      dealershipName: name,
+      leadId: message.lead_id,
+      lastUserMessage: message.body,
+      sales,
+      persistBuyerPath: true,
+      isServiceToSales,
+    });
+    const aiSend = await sendAndRecord(message, account, decision.generatedResponse, {
       humanize: true,
-      path: "sms_ai_reply",
+      path: isServiceToSales ? "service_to_sales_reply" : "sms_ai_reply",
       applyPriceCompliance: true,
       customerText: message.body,
     });
     console.log(
       aiSend.sent
-        ? `[SMS] Sent reply for message ${message.id}.`
-        : `[SMS] Reply ${aiSend.action} for message ${message.id}: ${aiSend.reason}.`
+        ? `[BRAIN] Sent reply for ${message.id} path=${decision.buyerPath} strategy=${decision.strategyUsed} fallback=${decision.usedFallback} matches=${decision.inventoryMatches?.length || 0}.`
+        : `[BRAIN] Reply ${aiSend.action} for ${message.id}: ${aiSend.reason}.`
     );
     return true;
   } catch (err) {

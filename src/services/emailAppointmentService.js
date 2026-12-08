@@ -142,6 +142,7 @@ async function bookEmailAppointment({
     appointmentType: "Test Drive",
     date: requested.date,
     time: requested.time,
+    timezone: dealer.timezone || "America/New_York",
     notes: `Booked by email: ${String(mail.subject || "").slice(0, 120)}`,
     status: "SCHEDULED",
   });

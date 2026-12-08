@@ -344,14 +344,34 @@ async function listCrmSoldCharges(req, res, next) {
   }
 }
 
-/** Step 4: Verified Sold Cars list (this dealership only). */
+/** Step 4 / STEP 6: Verified Sold + pending_review (badge, Approve/Dispute, auto-approve date). */
 async function listVerifiedSold(req, res, next) {
   try {
     const data = await bdcLeadManagerService.listVerifiedSold(
       req.dealershipId,
       req.query
     );
-    return success(res, { ...data, ...readOnlyFlags(req) });
+    const { listPendingReview } = require("../services/vanishedVinBillingEngine");
+    const pending = await listPendingReview(req.dealershipId, {
+      page: 1,
+      limit: 100,
+    });
+    const pendingItems = (pending.items || []).map((row) => ({
+      ...row,
+      status: "pending_review",
+      feeUsd: 31,
+      fee: 31,
+      soldDate: null,
+      soldAt: row.vanishedAt || null,
+    }));
+    return success(res, {
+      ...data,
+      ...readOnlyFlags(req),
+      pendingReview: pendingItems,
+      pendingCount: pendingItems.length,
+      items: [...pendingItems, ...(data.items || [])],
+      soldCars: [...pendingItems, ...(data.soldCars || data.items || [])],
+    });
   } catch (err) {
     next(err);
   }
@@ -362,6 +382,79 @@ async function exportVerifiedSold(req, res, next) {
   try {
     const file = await bdcLeadManagerService.exportVerifiedSoldCsv(req.dealershipId);
     return sendSampleCsv(res, file);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** STEP E / STEP 6: View proof (visit type, buyer confirmed, dates, fingerprint). */
+async function getVerifiedSoldProof(req, res, next) {
+  try {
+    const { getAttributionProof } = require("../services/vanishedVinBillingEngine");
+    // Support both:
+    //   GET /verified-sold/:vin/proof
+    //   GET /verified-sold/proof?vin=XXX   (FE currently calls this)
+    const vin = String(req.params.vin || req.query.vin || "").trim();
+    if (!vin || vin.toLowerCase() === "proof") {
+      return res.status(400).json({
+        success: false,
+        message: "VIN is required. Use /verified-sold/:vin/proof or /verified-sold/proof?vin=VIN",
+      });
+    }
+
+    const proof = await getAttributionProof(req.dealershipId, vin);
+    if (!proof) {
+      return res.status(404).json({ success: false, message: "Proof not found for this VIN" });
+    }
+    return success(res, {
+      ...proof,
+      paymentStatus: proof.paymentStatus || "invoiced",
+      fingerprint: proof.fingerprint || proof.sha256Fingerprint || null,
+      vanishedAt: proof.proof?.vanished_from_inventory_at || proof.vanishedAt || null,
+      firstAiTouchAt: proof.proof?.first_ai_touch_at || null,
+      lastAiTouchAt: proof.proof?.last_ai_touch_at || null,
+      transcriptSha256: proof.proof?.transcript_sha256 || null,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** STEP 6: dealer Approve pending_review → bill $31 */
+async function approveVerifiedSoldPending(req, res, next) {
+  try {
+    const { approvePendingVanished } = require("../services/vanishedVinBillingEngine");
+    const vin = String(req.params.vin || req.body.vin || "").trim();
+    const data = await approvePendingVanished({
+      dealershipId: req.dealershipId,
+      vin,
+    });
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** STEP 6: dealer Dispute pending_review → Super Admin sees "Disputed" */
+async function disputeVerifiedSoldPending(req, res, next) {
+  try {
+    const { disputePendingVanished } = require("../services/vanishedVinBillingEngine");
+    const vin = String(req.params.vin || req.body.vin || "").trim();
+    const reason = String(req.body.reason || "dealer_dispute").trim();
+    const data = await disputePendingVanished({
+      dealershipId: req.dealershipId,
+      vin,
+      actor: req.user?.email || req.user?.id || "dealer",
+      reason,
+    });
+    if (!data.disputed) {
+      return res.status(400).json({
+        success: false,
+        message: data.reason || "Could not dispute",
+        data,
+      });
+    }
+    return success(res, data);
   } catch (err) {
     next(err);
   }
@@ -506,6 +599,118 @@ async function deleteSmsAccount(req, res, next) {
   }
 }
 
+/**
+ * STEP 1 dry-run: Brain core reply (no SMS send).
+ * POST /api/dealership/brain/test-turn
+ * body: { message, leadId? }
+ */
+async function testBrainTurn(req, res, next) {
+  try {
+    const message = String(req.body?.message || req.body?.text || "").trim();
+    if (!message) {
+      return error(res, "message is required", 400);
+    }
+    const leadId = req.body?.leadId || req.body?.lead_id || null;
+    const persist =
+      req.body?.persistBuyerPath === true || req.body?.persist === true;
+    const isReengagement =
+      req.body?.isReengagement === true || req.body?.reengage === true;
+    const channel =
+      String(req.body?.channel || "sms").toLowerCase() === "email" ? "email" : "sms";
+
+    const pool = require("../config/database");
+    const { processConversationalTurn } = require("../services/brain/model31BrainService");
+    const { prepareSmsSalesTurn } = require("../services/smsSalesFlow");
+
+    const [dealerRows] = await pool.query(
+      `SELECT id, name, timezone FROM dealerships WHERE id = ? LIMIT 1`,
+      [req.dealershipId]
+    );
+    const dealer = dealerRows[0];
+    if (!dealer) {
+      return error(res, "Dealership not found", 404);
+    }
+
+    const sales = leadId
+      ? await prepareSmsSalesTurn({
+          dealershipId: req.dealershipId,
+          timezone: dealer.timezone || "America/New_York",
+          leadId,
+          text: message,
+        })
+      : null;
+
+    const decision = await processConversationalTurn({
+      dealershipId: req.dealershipId,
+      dealershipName: dealer.name,
+      leadId,
+      lastUserMessage: message,
+      sales,
+      persistBuyerPath: Boolean(persist && leadId),
+      isReengagement,
+      reengagementType: "old_lead",
+      vehicleInterest: req.body?.vehicle || req.body?.vehicleInterest || "",
+      channel,
+      maxReplyLen: channel === "email" ? 600 : 320,
+    });
+
+    // STEP 4 dry-run: apply compliance (disclaimer / stock / STOP) like the SMS worker.
+    const { guardAiReply } = require("../services/model31ComplianceGuard");
+    const topMatch = decision.inventoryMatches?.[0] || null;
+    const guarded = await guardAiReply({
+      dealershipId: req.dealershipId,
+      text: decision.generatedResponse,
+      leadId,
+      customerText: message,
+      isReengagement,
+      vehicleHint: topMatch
+        ? {
+            vehicle: topMatch.vehicle,
+            vin: topMatch.vin,
+            stockNumber: topMatch.stockNumber,
+            oemMapPrice: topMatch.oemMapPrice,
+            minPrice: topMatch.minPrice,
+            condition: "Pre-Owned",
+          }
+        : null,
+    });
+
+    return success(res, {
+      step: 4,
+      dryRun: true,
+      dealershipId: req.dealershipId,
+      leadId,
+      message,
+      reply: guarded.text,
+      rawReply: decision.generatedResponse,
+      buyerPath: decision.buyerPath,
+      classificationConfidence: decision.classificationConfidence,
+      matchedSignals: decision.matchedSignals,
+      advocateLocked: decision.advocateLocked,
+      strategyUsed: decision.strategyUsed,
+      stage: decision.stage,
+      activeTactics: decision.activeTactics,
+      buyerWordCount: decision.buyerWordCount,
+      outcomeLogId: decision.outcomeLogId,
+      usedFallback: decision.usedFallback,
+      matchedByToken: decision.matchedByToken,
+      inventoryMatches: decision.inventoryMatches,
+      historyCount: decision.historyCount,
+      tokens: decision.tokens,
+      compliance: {
+        disclaimerAppended: guarded.disclaimerAppended,
+        stockAppended: guarded.stockAppended,
+        stopAppended: guarded.stopAppended,
+        pricesRaised: guarded.pricesRaised || 0,
+        floor: guarded.floor,
+        hasPriceQuote: guarded.hasPriceQuote,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   dashboard,
   getLeadStatuses,
@@ -536,6 +741,9 @@ module.exports = {
   listCrmSoldCharges,
   listVerifiedSold,
   exportVerifiedSold,
+  getVerifiedSoldProof,
+  approveVerifiedSoldPending,
+  disputeVerifiedSoldPending,
   markLeadSold,
   syncCrm,
   listAiContent,
@@ -550,4 +758,5 @@ module.exports = {
   deleteSmsAccount,
   getEmailAi,
   onboardEmailOnly,
+  testBrainTurn,
 };
