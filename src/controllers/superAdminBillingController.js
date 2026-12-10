@@ -132,6 +132,16 @@ async function getSoldProof(req, res, next) {
     return success(res, {
       ...proof,
       fingerprint: proof.fingerprint || proof.sha256Fingerprint || null,
+      attributionTier:
+        proof.attributionTier ||
+        proof.proof?.attribution_tier ||
+        proof.tier ||
+        null,
+      attributionTierLabel:
+        proof.attributionTierLabel ||
+        proof.proof?.attribution_tier_label ||
+        proof.tierLabel ||
+        null,
       vanishedAt: proof.proof?.vanished_from_inventory_at || proof.vanishedAt || null,
       firstAiTouchAt: proof.proof?.first_ai_touch_at || null,
       lastAiTouchAt: proof.proof?.last_ai_touch_at || null,

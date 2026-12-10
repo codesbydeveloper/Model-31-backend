@@ -28,6 +28,7 @@ function mapQuarantineAlert(row) {
   const insider = isInsiderCode(codes);
   const type = insider ? "INSIDER_MANIPULATION" : "PQC_QUARANTINE";
   const reasons = codes.map(reasonLabel);
+  const detail = row.detail_text || reasons.join(", ") || "Held for review";
   return {
     id: row.id,
     type,
@@ -38,7 +39,9 @@ function mapQuarantineAlert(row) {
     title: insider
       ? "Possible insider price manipulation"
       : "Inventory row quarantined (PQC)",
-    detail: row.detail_text || reasons.join(", ") || "Held for review",
+    // Prefer human labels (e.g. "Unusual price" for $1 CSV hold) — never raw objects.
+    reason: detail,
+    detail,
     vin: row.vin || "",
     stockNumber: row.stock_number || "",
     vehicle: row.vehicle || "",

@@ -1,0 +1,344 @@
+﻿
+Yes, adding those three automated guardrails is safe and won't cost you real sales—it only blocks non-retail units (WHOLESALE, AUCTION, LOANER, DEMO, DEALER TRADE, IN TRANSIT) and freezes billing during broken CSV feed outages so you never accidentally invoice a dealer for a car that wasn't sold.
+Here are the exact additions to put into bdc_service/billing/model31_billing_engine.py and bdc_service/main.py:
+1. Updated bdc_service/billing/model31_billing_engine.py (with Non-Retail Keyword Blocker)
+python
+																import hashlib
+																import json
+																import re
+																from datetime import datetime, timezone, timedelta
+																
+																ATTRIBUTION_WINDOW_DAYS = 30
+																GENESIS_HASH = "GENESIS_00000000000000000000000000000000"
+																VALID_RETAIL_VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{12}[0-9]{5}$")
+																NON_RETAIL_KEYWORDS_RE = re.compile(
+																    r"\b(WHOLESALE|AUCTION|LOANER|COURTESY|DEMO|DEALER\s*TRADE|IN\s*TRANSIT|SALVAGE)\b",
+																    re.IGNORECASE,
+																)
+																
+																
+																def normalize_phone_e164(raw_phone: str | None) -> str:
+																    if not raw_phone:
+																        return ""
+																    digits = re.sub(r"\D", "", raw_phone.strip())
+																    if not digits:
+																        return ""
+																    if len(digits) == 10:
+																        return f"+1{digits}"
+																    if len(digits) == 11 and digits.startswith("1"):
+																        return f"+{digits}"
+																    return f"+{digits}"
+																
+																
+																def to_utc_datetime(value) -> datetime:
+																    if value is None:
+																        return datetime.now(timezone.utc)
+																    if isinstance(value, str):
+																        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+																    elif isinstance(value, datetime):
+																        dt = value
+																    else:
+																        raise TypeError(f"Unsupported datetime value: {type(value)}")
+																    if dt.tzinfo is None:
+																        return dt.replace(tzinfo=timezone.utc)
+																    return dt.astimezone(timezone.utc)
+																
+																
+																def is_valid_retail_vin(vin: str) -> bool:
+																    return bool(vin and VALID_RETAIL_VIN_RE.match(vin.strip().upper()))
+																
+																
+																def is_non_retail_unit(car: dict) -> bool:
+																    combined = " ".join(
+																        str(car.get(k) or "")
+																        for k in ("description", "trim", "stock_number", "last_check_note", "status_note")
+																    )
+																    return bool(NON_RETAIL_KEYWORDS_RE.search(combined))
+																
+																
+																def build_like_pattern(raw_value: str | None, min_len: int = 2) -> str | None:
+																    if not raw_value:
+																        return None
+																    cleaned = raw_value.strip()
+																    if len(cleaned) < min_len:
+																        return None
+																    return f"%{cleaned}%"
+																
+																
+																class Model31BillingEngine:
+																    def __init__(self, fee_usd: float = 31.00):
+																        self.fee_usd = float(fee_usd)
+																
+																    async def _get_last_chain_hash_locked(self, conn) -> str:
+																        cur = await conn.execute(
+																            """
+																            SELECT sha256_fingerprint
+																            FROM model31_billing_ledger
+																            ORDER BY id DESC
+																            LIMIT 1
+																            FOR UPDATE
+																            """
+																        )
+																        row = await cur.fetchone()
+																        if not row:
+																            return GENESIS_HASH
+																        return row["sha256_fingerprint"] if isinstance(row, dict) else row[0]
+																
+																    async def verify_and_bill_vanished_vin(
+																        self,
+																        conn,
+																        dealer_id: int,
+																        car: dict,
+																        dry_run: bool = False,
+																    ) -> dict:
+																        raw_vin = (car.get("vin") or "").strip().upper()
+																        if not is_valid_retail_vin(raw_vin):
+																            return {"billed": False, "reason": "INVALID_OR_TEMP_VIN"}
+																
+																        if is_non_retail_unit(car):
+																            return {"billed": False, "reason": "NON_RETAIL_WHOLESALE_OR_LOANER"}
+																
+																        vanished_at = to_utc_datetime(car.get("vanished_at"))
+																        window_start = vanished_at - timedelta(days=ATTRIBUTION_WINDOW_DAYS)
+																        vin_regex = f"(^|[^A-Z0-9]){re.escape(raw_vin[-6:])}([^A-Z0-9]|$)"
+																        model_pattern = build_like_pattern(car.get("model"), min_len=2)
+																
+																        model_select_sql = (
+																            "MAX(CASE WHEN l.vehicle_interest LIKE %s THEN 1 ELSE 0 END)"
+																            if model_pattern
+																            else "0"
+																        )
+																        model_select_params = [model_pattern] if model_pattern else []
+																
+																        sql = f"""
+																            SELECT
+																                l.lead_id,
+																                MAX(l.phone_e164) AS phone_e164,
+																                MAX(l.buyer_path) AS buyer_path,
+																                MAX(l.vehicle_interest) AS vehicle_interest,
+																                MIN(m.created_at) AS first_ai_touch,
+																                MAX(m.created_at) AS last_ai_touch,
+																                COUNT(m.id) AS total_messages,
+																                MAX(v.id) AS matched_visit_id,
+																                MAX(v.visit_type) AS verified_visit_type,
+																                MAX(v.visited_at) AS last_visit_at,
+																                MAX(CASE WHEN UPPER(m.message_body) REGEXP %s THEN 1 ELSE 0 END) AS exact_vin_match,
+																                {model_select_sql} AS model_match,
+																                MIN(ABS(TIMESTAMPDIFF(HOUR, v.visited_at, %s))) AS hours_from_visit
+																            FROM leads l
+																            JOIN conversation_messages m
+																              ON l.lead_id = m.lead_id
+																            LEFT JOIN verified_showroom_visits v
+																              ON v.dealer_id = l.dealer_id
+																             AND RIGHT(REGEXP_REPLACE(COALESCE(v.customer_phone, ''), '[^0-9]', ''), 10) =
+																                 RIGHT(REGEXP_REPLACE(COALESCE(l.phone_e164, ''), '[^0-9]', ''), 10)
+																             AND RIGHT(REGEXP_REPLACE(COALESCE(l.phone_e164, ''), '[^0-9]', ''), 10) <> ''
+																             AND v.visited_at BETWEEN %s AND %s
+																            WHERE l.dealer_id = %s
+																              AND m.created_at BETWEEN %s AND %s
+																              AND (v.id IS NOT NULL OR UPPER(m.message_body) REGEXP %s)
+																            GROUP BY l.lead_id
+																            HAVING COUNT(m.id) >= 2 OR MAX(v.id) IS NOT NULL
+																            ORDER BY
+																                exact_vin_match DESC,
+																                (MAX(v.id) IS NOT NULL) DESC,
+																                model_match DESC,
+																                COALESCE(MIN(ABS(TIMESTAMPDIFF(HOUR, v.visited_at, %s))), 999999) ASC,
+																                MAX(m.created_at) DESC
+																            LIMIT 1
+																        """
+																        params = (
+																            [vin_regex]
+																            + model_select_params
+																            + [
+																                vanished_at,
+																                window_start,
+																                vanished_at,
+																                dealer_id,
+																                window_start,
+																                vanished_at,
+																                vin_regex,
+																                vanished_at,
+																            ]
+																        )
+																
+																        cur = await conn.execute(sql, tuple(params))
+																        lead = await cur.fetchone()
+																        if not lead:
+																            return {"billed": False, "reason": "NO_QUALIFIED_30_DAY_AI_LEAD"}
+																
+																        lead_id = lead["lead_id"]
+																        normalized_phone = normalize_phone_e164(lead["phone_e164"])
+																
+																        if lead["exact_vin_match"]:
+																            tier = "TIER_1_EXACT_VIN"
+																        elif lead["matched_visit_id"] and not lead["model_match"]:
+																            tier = "TIER_2_SHOWROOM_VISIT_SWAP"
+																        elif lead["matched_visit_id"]:
+																            tier = "TIER_3_SHOWROOM_VISIT_MATCH"
+																        else:
+																            return {"billed": False, "reason": "NO_VISIT_OR_EXACT_VIN_MATCH"}
+																
+																        dup_cur = await conn.execute(
+																            """
+																            SELECT id
+																            FROM model31_billing_ledger
+																            WHERE dealer_id = %s AND vin = %s
+																            LIMIT 1
+																            """,
+																            (dealer_id, raw_vin),
+																        )
+																        if await dup_cur.fetchone():
+																            return {"billed": False, "reason": "ALREADY_BILLED"}
+																
+																        msg_cur = await conn.execute(
+																            """
+																            SELECT sender_role, message_body, created_at
+																            FROM conversation_messages
+																            WHERE lead_id = %s
+																            ORDER BY created_at ASC, id ASC
+																            """,
+																            (lead_id,),
+																        )
+																        transcript = [
+																            {
+																                "role": r["sender_role"],
+																                "body": r["message_body"],
+																                "at": to_utc_datetime(r["created_at"]).isoformat(),
+																            }
+																            for r in await msg_cur.fetchall()
+																        ]
+																        transcript_sha256 = hashlib.sha256(
+																            json.dumps(transcript, sort_keys=True).encode("utf-8")
+																        ).hexdigest()
+																
+																        vehicle_label = " ".join(
+																            part.strip()
+																            for part in (
+																                str(car.get("year") or ""),
+																                str(car.get("make") or ""),
+																                str(car.get("model") or ""),
+																            )
+																            if part and part.strip()
+																        )
+																
+																        if dry_run:
+																            return {
+																                "billed": False,
+																                "dry_run_would_bill": True,
+																                "tier": tier,
+																                "dealer_id": dealer_id,
+																                "lead_id": lead_id,
+																                "phone_e164": normalized_phone,
+																                "vin": raw_vin,
+																                "vehicle": vehicle_label,
+																            }
+																
+																        previous_hash = await self._get_last_chain_hash_locked(conn)
+																        billed_at = datetime.now(timezone.utc).isoformat()
+																        proof_payload = {
+																            "dealer_id": dealer_id,
+																            "lead_id": lead_id,
+																            "buyer_phone_e164": normalized_phone,
+																            "buyer_path": lead["buyer_path"],
+																            "vin": raw_vin,
+																            "vehicle": vehicle_label,
+																            "fee_usd": self.fee_usd,
+																            "attribution_tier": tier,
+																            "matched_visit_id": lead["matched_visit_id"],
+																            "verified_visit_type": lead["verified_visit_type"],
+																            "verification_method": "7D_PERMANENT_FEED_DROP_PLUS_AI_ATTRIBUTION",
+																            "vanished_from_inventory_at": vanished_at.isoformat(),
+																            "first_ai_touch_at": to_utc_datetime(lead["first_ai_touch"]).isoformat(),
+																            "last_ai_touch_at": to_utc_datetime(lead["last_ai_touch"]).isoformat(),
+																            "transcript_sha256": transcript_sha256,
+																            "billed_at": billed_at,
+																            "previous_hash": previous_hash,
+																        }
+																        fingerprint = hashlib.sha256(
+																            json.dumps(proof_payload, sort_keys=True).encode("utf-8")
+																        ).hexdigest()
+																        proof_payload["sha256_fingerprint"] = fingerprint
+																
+																        await conn.execute(
+																            """
+																            INSERT INTO model31_billing_ledger
+																                (dealer_id, lead_id, vin, fee_usd, attribution_source, attribution_tier, proof_json, previous_hash, sha256_fingerprint)
+																            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+																            """,
+																            (
+																                dealer_id,
+																                lead_id,
+																                raw_vin,
+																                self.fee_usd,
+																                "ZERO_API_FEED_DROP_PLUS_SHOWROOM_VISIT",
+																                tier,
+																                json.dumps(proof_payload),
+																                previous_hash,
+																                fingerprint,
+																            ),
+																        )
+																        await conn.execute(
+																            """
+																            UPDATE vanished_inventory_queue
+																            SET status = 'billed_sold',
+																                last_check_note = %s
+																            WHERE dealer_id = %s AND vin = %s
+																            """,
+																            (f"BILLED_{tier}", dealer_id, raw_vin),
+																        )
+																        await conn.execute(
+																            """
+																            UPDATE leads
+																            SET status = 'converted_billed'
+																            WHERE lead_id = %s
+																            """,
+																            (lead_id,),
+																        )
+																        return {
+																            "billed": True,
+																            "tier": tier,
+																            "sha256_fingerprint": fingerprint,
+																            "proof": proof_payload,
+																        }
+Use code with caution.
+2. Feed-Freshness & Mass-Drop Guard in bdc_service/main.py
+Add this helper check inside run_vanished_vin_billing_worker right before billing each car so broken CSV feeds or >25% mass-drop days never trigger false bills:
+python
+																async def _is_dealer_feed_healthy(conn, dealer_id: int) -> bool:
+																    # 1. Require a completed inventory CSV upload within the last 48 hours
+																    cur = await conn.execute(
+																        """
+																        SELECT COUNT(*) AS cnt
+																        FROM ingestion_batches
+																        WHERE dealer_id = %s
+																          AND source_type = 'csv_inventory'
+																          AND status = 'COMPLETED'
+																          AND completed_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+																        """,
+																        (dealer_id,),
+																    )
+																    row = await cur.fetchone()
+																    if (row["cnt"] if isinstance(row, dict) else row[0]) == 0:
+																        return False
+																
+																    # 2. Pause billing if >25% of the dealer's active lot vanished in the last 24h (broken DMS export)
+																    cur = await conn.execute(
+																        """
+																        SELECT
+																            (SELECT COUNT(*) FROM active_inventory WHERE dealer_id = %s) AS active_cnt,
+																            (SELECT COUNT(*) FROM vanished_inventory_queue
+																             WHERE dealer_id = %s AND vanished_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)) AS dropped_24h
+																        """,
+																        (dealer_id, dealer_id),
+																    )
+																    stats = await cur.fetchone()
+																    active_cnt = stats["active_cnt"] if isinstance(stats, dict) else stats[0]
+																    dropped_24h = stats["dropped_24h"] if isinstance(stats, dict) else stats[1]
+																    if active_cnt > 0 and (dropped_24h / (active_cnt + dropped_24h)) > 0.25:
+																        return False
+																
+																    return True
+Use code with caution.
+Would you like to review and fix another section of your codebase next (such as the Node.js ingestion pipeline or the Social Billboard router)?
+

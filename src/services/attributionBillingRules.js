@@ -38,6 +38,19 @@ const MATCH_TYPES = Object.freeze({
   NONE: "none",
 });
 
+/** Final $31 attribution tiers (client doc). */
+const ATTRIBUTION_TIERS = Object.freeze({
+  TIER_1_EXACT_VIN: "TIER_1_EXACT_VIN",
+  TIER_2_SHOWROOM_VISIT_SWAP: "TIER_2_SHOWROOM_VISIT_SWAP",
+  TIER_3_SHOWROOM_VISIT_MATCH: "TIER_3_SHOWROOM_VISIT_MATCH",
+});
+
+const TIER_LABELS = Object.freeze({
+  TIER_1_EXACT_VIN: "Tier 1 Exact VIN",
+  TIER_2_SHOWROOM_VISIT_SWAP: "Tier 2 Visit swap",
+  TIER_3_SHOWROOM_VISIT_MATCH: "Tier 3 Visit match",
+});
+
 const OUTCOMES = Object.freeze({
   BILL: "bill",
   PENDING_REVIEW: "pending_review",
@@ -54,71 +67,97 @@ const SOURCE_BADGES = Object.freeze({
 });
 
 /**
- * Billing rule table (STEP 0):
- *
- * Chat about this exact VIN / stock     → Bill $31 automatically
- * Visit + buyer confirmed               → Bill $31 automatically
- * Same model chat only                  → Pending review
- * Visit, no confirmation (swap)         → Pending review
- * Nothing                               → No charge
- *
- * Pending review → auto-billed after 7 days if dealer does not dispute.
+ * Final attribution outcomes (STEP 3 tiers):
+ * Tier 1 exact VIN                         → Bill $31
+ * Tier 2/3 visit + buyer confirmed         → Bill $31
+ * Tier 2/3 visit, no confirmation          → Pending review
+ * Model chat only (no visit / no exact VIN)→ No charge
  */
 function resolveAttributionOutcome({
   matchType = MATCH_TYPES.NONE,
   buyerConfirmedPurchase = false,
+  attributionTier = null,
 } = {}) {
+  const tier = String(attributionTier || "")
+    .trim()
+    .toUpperCase();
   const t = String(matchType || MATCH_TYPES.NONE)
     .trim()
     .toLowerCase();
 
-  // Exact VIN / stock chat
-  if (t === MATCH_TYPES.VIN || t === MATCH_TYPES.STOCK) {
+  // Tier 1 / exact VIN (or stock)
+  if (
+    tier === ATTRIBUTION_TIERS.TIER_1_EXACT_VIN ||
+    t === MATCH_TYPES.VIN ||
+    t === MATCH_TYPES.STOCK
+  ) {
     return {
       outcome: OUTCOMES.BILL,
       autoBill: true,
       paymentStatus: "invoiced",
       sourceBadge: SOURCE_BADGES.AUTO_VIN_DROP,
       attributionSource: "AUTO_VIN_DROP",
-      reason: "VIN_OR_STOCK_MATCH",
+      attributionTier: ATTRIBUTION_TIERS.TIER_1_EXACT_VIN,
+      tierLabel: TIER_LABELS.TIER_1_EXACT_VIN,
+      reason: "TIER_1_EXACT_VIN",
     };
   }
 
-  // Visit + buyer confirmed (swap OK)
-  if (t === MATCH_TYPES.VISIT_CONFIRMED || (t === "visit" && buyerConfirmedPurchase)) {
-    return {
-      outcome: OUTCOMES.BILL,
-      autoBill: true,
-      paymentStatus: "invoiced",
-      sourceBadge: SOURCE_BADGES.SWAP_ATTRIBUTED,
-      attributionSource: "SWAP_ATTRIBUTED",
-      reason: "VISIT_BUYER_CONFIRMED",
-    };
-  }
+  // Tier 2 swap / Tier 3 same-model visit
+  if (
+    tier === ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP ||
+    tier === ATTRIBUTION_TIERS.TIER_3_SHOWROOM_VISIT_MATCH ||
+    t === MATCH_TYPES.VISIT_CONFIRMED ||
+    t === MATCH_TYPES.VISIT_UNCONFIRMED ||
+    t === "visit" ||
+    t === "swap"
+  ) {
+    const resolvedTier =
+      tier === ATTRIBUTION_TIERS.TIER_3_SHOWROOM_VISIT_MATCH
+        ? ATTRIBUTION_TIERS.TIER_3_SHOWROOM_VISIT_MATCH
+        : tier === ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP
+          ? ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP
+          : buyerConfirmedPurchase
+            ? ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP
+            : ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP;
 
-  // Same model chat only
-  if (t === MATCH_TYPES.MODEL) {
+    if (buyerConfirmedPurchase || t === MATCH_TYPES.VISIT_CONFIRMED) {
+      return {
+        outcome: OUTCOMES.BILL,
+        autoBill: true,
+        paymentStatus: "invoiced",
+        sourceBadge: SOURCE_BADGES.SWAP_ATTRIBUTED,
+        attributionSource: "SWAP_ATTRIBUTED",
+        attributionTier: resolvedTier,
+        tierLabel: TIER_LABELS[resolvedTier] || TIER_LABELS.TIER_2_SHOWROOM_VISIT_SWAP,
+        reason: "VISIT_BUYER_CONFIRMED",
+      };
+    }
+
     return {
       outcome: OUTCOMES.PENDING_REVIEW,
       autoBill: false,
       paymentStatus: "pending_review",
-      sourceBadge: SOURCE_BADGES.AUTO_VIN_DROP,
-      attributionSource: "AUTO_VIN_DROP",
-      reason: "MODEL_ONLY_PENDING_REVIEW",
-      autoApproveAfterDays: PENDING_AUTO_APPROVE_DAYS,
-    };
-  }
-
-  // Visit without confirmation (swap suspected)
-  if (t === MATCH_TYPES.VISIT_UNCONFIRMED || t === "swap" || t === "visit") {
-    return {
-      outcome: OUTCOMES.PENDING_REVIEW,
-      autoBill: false,
-      paymentStatus: "pending_review",
       sourceBadge: SOURCE_BADGES.SWAP_ATTRIBUTED,
       attributionSource: "SWAP_ATTRIBUTED",
+      attributionTier: resolvedTier,
+      tierLabel: TIER_LABELS[resolvedTier] || TIER_LABELS.TIER_2_SHOWROOM_VISIT_SWAP,
       reason: "VISIT_UNCONFIRMED_PENDING_REVIEW",
       autoApproveAfterDays: PENDING_AUTO_APPROVE_DAYS,
+    };
+  }
+
+  // Model chat only without visit → no charge (locked STEP 3)
+  if (t === MATCH_TYPES.MODEL) {
+    return {
+      outcome: OUTCOMES.NO_CHARGE,
+      autoBill: false,
+      paymentStatus: null,
+      sourceBadge: null,
+      attributionSource: null,
+      attributionTier: null,
+      tierLabel: null,
+      reason: "NO_VISIT_OR_EXACT_VIN_MATCH",
     };
   }
 
@@ -128,6 +167,8 @@ function resolveAttributionOutcome({
     paymentStatus: null,
     sourceBadge: null,
     attributionSource: null,
+    attributionTier: null,
+    tierLabel: null,
     reason: "NO_QUALIFIED_MATCH",
   };
 }
@@ -154,6 +195,8 @@ module.exports = {
   UNBILLED_CLOSE_DAYS,
   PENDING_AUTO_APPROVE_DAYS,
   MATCH_TYPES,
+  ATTRIBUTION_TIERS,
+  TIER_LABELS,
   OUTCOMES,
   SOURCE_BADGES,
   resolveAttributionOutcome,

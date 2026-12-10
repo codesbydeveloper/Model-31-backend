@@ -245,6 +245,26 @@ function mapAttributionRow(row) {
     }
   }
   const attributionSource = row.attribution_source || "";
+  const { TIER_LABELS, ATTRIBUTION_TIERS } = require("./attributionBillingRules");
+  let attributionTier =
+    row.attribution_tier ||
+    proof?.attribution_tier ||
+    proof?.attributionTier ||
+    null;
+  // Older Auto VIN drop / Swap rows predate the column — infer for display.
+  if (!attributionTier) {
+    const source = String(row.attribution_source || "").toUpperCase();
+    if (source.includes("AUTO_VIN") || source.includes("VIN_DROP")) {
+      attributionTier = ATTRIBUTION_TIERS.TIER_1_EXACT_VIN;
+    } else if (source.includes("SWAP")) {
+      attributionTier = ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP;
+    }
+  }
+  const attributionTierLabel =
+    proof?.attribution_tier_label ||
+    proof?.attributionTierLabel ||
+    TIER_LABELS[attributionTier] ||
+    null;
   return {
     id: row.id,
     dealershipId: row.dealership_id,
@@ -258,6 +278,10 @@ function mapAttributionRow(row) {
     attributionSource,
     source: attributionSource,
     sourceBadge: sourceBadge(attributionSource),
+    attributionTier,
+    attributionTierLabel,
+    tier: attributionTier,
+    tierLabel: attributionTierLabel,
     feeUsd: Number(row.fee_usd) || FEE_USD,
     fee: Number(row.fee_usd) || FEE_USD,
     sha256Fingerprint: fingerprint,
@@ -302,7 +326,7 @@ async function listVerifiedSold(dealershipId, query = {}) {
   const [rows] = await pool.query(
     `SELECT s.id, s.dealership_id, s.vin, s.vehicle_title, s.buyer_name, s.buyer_phone,
             s.attribution_source, s.fee_usd, s.sha256_fingerprint, s.sold_at, s.lead_id, s.created_at,
-            l.id AS ledger_id, l.payment_status, l.match_type, l.proof_json,
+            l.id AS ledger_id, l.payment_status, l.match_type, l.attribution_tier, l.proof_json,
             l.sha256_fingerprint AS ledger_fingerprint
      FROM sold_attribution_log s
      LEFT JOIN model31_billing_ledger l
@@ -436,7 +460,7 @@ async function listSoldCarsForSuperAdmin(dealershipId = null, query = {}) {
     `SELECT s.id, s.dealership_id, s.vin, s.vehicle_title, s.buyer_name, s.buyer_phone,
             s.attribution_source, s.fee_usd, s.sha256_fingerprint, s.sold_at, s.lead_id, s.created_at,
             d.name AS dealership_name,
-            l.id AS ledger_id, l.payment_status, l.match_type, l.proof_json,
+            l.id AS ledger_id, l.payment_status, l.match_type, l.attribution_tier, l.proof_json,
             l.sha256_fingerprint AS ledger_fingerprint
      FROM sold_attribution_log s
      LEFT JOIN dealerships d ON d.id = s.dealership_id
