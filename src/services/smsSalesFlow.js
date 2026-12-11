@@ -372,7 +372,10 @@ function salesPromptBlock(sales) {
     );
   }
   if (sales.booked && sales.offered) {
+    const { HERE_ARRIVAL_BRAIN_RULE, HERE_ARRIVAL_LOCK_TEXT } = require("./hereArrivalLock");
     lines.push(`BOOKED: ${sales.offered.label}. Confirm this time. Do not offer another time.`);
+    lines.push(HERE_ARRIVAL_BRAIN_RULE);
+    lines.push(`Include this exact sentence in your confirmation: ${HERE_ARRIVAL_LOCK_TEXT}`);
   } else if (sales.offered) {
     lines.push(`If they already agreed to a time, keep ${sales.offered.label}.`);
   }

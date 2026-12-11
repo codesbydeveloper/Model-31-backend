@@ -22,6 +22,12 @@ const {
 const {
   runPostVisitCheckInCron,
 } = require("../services/attributionTracker");
+const {
+  runCuriosityCheckInCron,
+} = require("../services/curiosityCheckInService");
+const {
+  runEyesRescueTick,
+} = require("../services/dailyInventoryRescueService");
 
 const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -114,6 +120,13 @@ async function startModel31Jobs() {
     });
   }, HOUR_MS);
 
+  // STEP 4: 36h curiosity check-in (vehicle interest, no visit, silent → once)
+  setInterval(() => {
+    runCuriosityCheckInCron().catch((err) => {
+      console.error("[CURIOSITY-36H] failed:", err.message);
+    });
+  }, HOUR_MS);
+
   // STEP 7: pending_review 7+ days, not disputed → auto-bill $31
   setInterval(() => {
     runPendingAutoApproveCron().catch((err) => {
@@ -123,6 +136,13 @@ async function startModel31Jobs() {
   runPendingAutoApproveCron().catch((err) => {
     console.error("[PENDING-AUTO] startup tick failed:", err.message);
   });
+
+  // STEP 2 / Eyes: Daily Inventory Rescue — once at 10:00 AM ET
+  setInterval(() => {
+    runEyesRescueTick().catch((err) => {
+      console.error("[EYES] rescue cron failed:", err.message);
+    });
+  }, HOUR_MS);
 }
 
 module.exports = { startModel31Jobs };

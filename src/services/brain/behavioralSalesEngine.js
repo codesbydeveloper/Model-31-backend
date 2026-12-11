@@ -1,6 +1,8 @@
 /**
  * STEP 3: inject ONLY stage-specific behavioral tactics (not all 6).
  */
+const { HERE_ARRIVAL_BRAIN_RULE, HERE_ARRIVAL_LOCK_TEXT } = require("../hereArrivalLock");
+
 const BEHAVIORAL_TACTICS = {
   TONY_ROBBINS_MIRRORING: {
     name: "Tony Robbins Rapport Mirroring & Value Framing",
@@ -30,7 +32,13 @@ const BEHAVIORAL_TACTICS = {
   KAHNEMAN_PEAK_END: {
     name: "Kahneman Peak-End Handoff",
     instruction:
-      "End every confirmed appointment or handoff on a high, frictionless note so the buyer remembers an effortless VIP experience (e.g., 'Everything is set—I'll have the keys pulled up front so you skip the desk wait').",
+      "End every confirmed appointment or handoff on a high, frictionless note. " +
+      HERE_ARRIVAL_BRAIN_RULE +
+      ` Exact HERE line to include: "${HERE_ARRIVAL_LOCK_TEXT}"`,
+  },
+  HERE_ARRIVAL_LOCK: {
+    name: "HERE No-Renegotiation Lock",
+    instruction: HERE_ARRIVAL_BRAIN_RULE,
   },
 };
 
@@ -52,6 +60,7 @@ function buildBehavioralSalesDirective({
     activeTactics.push(BEHAVIORAL_TACTICS.SANDLER_NEGATIVE_REVERSE);
   } else if (stage === "closing_handoff") {
     activeTactics.push(BEHAVIORAL_TACTICS.KAHNEMAN_PEAK_END);
+    activeTactics.push(BEHAVIORAL_TACTICS.HERE_ARRIVAL_LOCK);
   } else {
     activeTactics.push(BEHAVIORAL_TACTICS.SANDLER_NEGATIVE_REVERSE);
   }

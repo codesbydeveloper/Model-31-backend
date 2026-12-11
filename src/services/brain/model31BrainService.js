@@ -206,7 +206,10 @@ function buildFallbackReply({
   }
 
   if (sales?.booked && sales?.offered) {
-    return `You are booked for ${sales.offered.label}. See you then.`;
+    const { appendHereArrivalLock } = require("../hereArrivalLock");
+    return appendHereArrivalLock(
+      `You are booked for ${sales.offered.label}. See you then.`
+    );
   }
   if (sales?.readyToOffer) {
     return "Want to come in for a visit during store hours?";

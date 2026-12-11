@@ -22,6 +22,11 @@ const {
   handleSmsCollisionGuard,
   shouldSkipAiReply,
 } = require("./collisionGuardService");
+const { isHereArrivalText } = require("./hereArrivalLock");
+const {
+  handleAiBuyerRedirect,
+  isCallKeyword,
+} = require("./aiBuyerRedirectService");
 
 let running = false;
 
@@ -35,14 +40,10 @@ function keywordOf(text) {
   if (["HELP", "INFO"].includes(word)) return "HELP";
   if (["START", "UNSTOP"].includes(word)) return "START";
   if (parseSoldTarget(raw)) return "SOLD";
-  if (/^(i'?m\s+)?here\b[!.]*$/i.test(raw) || ["HERE", "IMHERE", "IAMHERE", "HERENOW"].includes(word)) {
-    return "HERE";
-  }
-  const first = raw
-    .split(/\s+/)[0]
-    .toUpperCase()
-    .replace(/[^A-Z]/g, "");
-  if (first === "HERE") return "HERE";
+  // STEP 3: here / I'm here / im here / on the lot / at the lot / arrived
+  if (isHereArrivalText(raw)) return "HERE";
+  // STEP 7: CALL → Senior Closer alert + human takeover
+  if (isCallKeyword(raw) || word === "CALL") return "CALL";
   return "";
 }
 
@@ -78,8 +79,8 @@ async function mark(id, status, lastError = null, sendAfter = null) {
 async function loadAccount(dealershipId) {
   const [rows] = await pool.query(
     `SELECT id, name, timezone, sms_provider, sms_account_sid, sms_auth_token,
-            sms_phone_number, sms_manager_mobile, sales_alert_phones, sms_manager_email,
-            crm_adf_email, inbound_email, sms_profile_id, sms_status
+            sms_phone_number, sms_manager_mobile, senior_closer_mobile, sales_alert_phones,
+            sms_manager_email, crm_adf_email, inbound_email, sms_profile_id, sms_status
      FROM dealerships
      WHERE id = ?
      LIMIT 1`,
@@ -97,6 +98,7 @@ async function loadAccount(dealershipId) {
     authToken: decryptToken(row.sms_auth_token),
     phoneNumber: row.sms_phone_number,
     managerMobile: row.sms_manager_mobile || "",
+    seniorCloserMobile: row.senior_closer_mobile || "",
     salesAlertPhones: row.sales_alert_phones || "",
     managerEmail: row.sms_manager_email || "",
     crmAdfEmail: row.crm_adf_email || "",
@@ -375,7 +377,7 @@ async function processOne() {
       return true;
     }
 
-    // STEP 4 (showroom): after STOP — "yes / bought / drove home" → confirmed; pending → billed
+    // STEP 4/5: "yes / bought / I took the Mazda" → confirm visit or create POST_VISIT_SMS_CONFIRMED
     try {
       const {
         handleCheckInPurchaseConfirmation,
@@ -387,9 +389,17 @@ async function processOne() {
         leadId: message.lead_id,
       });
       if (purchase.handled && purchase.confirmed) {
-        await mark(message.id, "skipped", "Buyer purchase confirmed");
+        await mark(
+          message.id,
+          "skipped",
+          purchase.visitType === "post_visit_sms_confirmed" ||
+          purchase.visitType === "POST_VISIT_SMS_CONFIRMED"
+            ? "Purchase SMS visit saved"
+            : "Buyer purchase confirmed"
+        );
         console.log(
-          `[VISIT-CHECKIN] Buyer confirmed for ${message.from_number}` +
+          `[VISIT-CHECKIN] Buyer purchase for ${message.from_number}` +
+            (purchase.visitType ? ` type=${purchase.visitType}` : "") +
             (purchase.billedCount
               ? `; pending→billed=${purchase.billedCount}`
               : "")
@@ -474,6 +484,44 @@ async function processOne() {
             : `[BILLBOARD] Reply ${billboardSend.action} for message ${message.id}: ${billboardSend.reason}.`
         );
         return true;
+      }
+    }
+
+    // STEP 7: AI-buyer redirect (CALL anytime, even after hours / during takeover).
+    {
+      let leadVehicle = "";
+      if (message.lead_id) {
+        try {
+          const Lead = require("../models/Lead");
+          const lead = await Lead.findById(message.lead_id);
+          leadVehicle = lead?.vehicle || "";
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        const redirect = await handleAiBuyerRedirect({
+          account,
+          leadId: message.lead_id,
+          buyerPhone: message.from_number,
+          buyerText: message.body,
+          leadVehicle,
+        });
+        if (redirect?.handled && redirect.reply) {
+          const redirectSend = await sendAndRecord(message, account, redirect.reply, {
+            path: "sms_ai_redirect",
+            applyPriceCompliance: Number(redirect.turn) === 2 || Number(redirect.turn) === 3,
+            customerText: message.body,
+          });
+          console.log(
+            redirectSend.sent
+              ? `[AI-REDIRECT] Turn ${redirect.turn} for ${message.id} script=${redirect.turn1Script || "-"} stage=${redirect.stage}`
+              : `[AI-REDIRECT] Reply ${redirectSend.action} for ${message.id}: ${redirectSend.reason}.`
+          );
+          return true;
+        }
+      } catch (err) {
+        console.error("[AI-REDIRECT] handler failed:", err.message);
       }
     }
 

@@ -7,6 +7,8 @@
  * - Redis not used for this attribution module (MySQL tallies / visits / ledger)
  * - One billing list: sold_attribution_log + model31_billing_ledger (never twice)
  * - Ledger is append-only: never UPDATE/DELETE charge rows; void = new VOID row
+ * - Zero-API sold check: 7-day permanent feed drop (no external title lookups)
+ * - Vanished billing does not depend on Mark Sold / SMS SOLD staff actions
  */
 
 const STACK_RULES = Object.freeze({
@@ -67,11 +69,12 @@ const SOURCE_BADGES = Object.freeze({
 });
 
 /**
- * Final attribution outcomes (STEP 3 tiers):
+ * Final attribution outcomes (zero-API / zero-staff):
  * Tier 1 exact VIN                         → Bill $31
- * Tier 2/3 visit + buyer confirmed         → Bill $31
- * Tier 2/3 visit, no confirmation          → Pending review
+ * Tier 2 visit swap (HERE / SMS confirmed) → Bill $31 automatically
+ * Tier 3 visit + model match               → Bill $31 automatically
  * Model chat only (no visit / no exact VIN)→ No charge
+ * Pending review is not used for Tier 2/3 — no staff Mark Sold / SMS SOLD required.
  */
 function resolveAttributionOutcome({
   matchType = MATCH_TYPES.NONE,
@@ -103,7 +106,7 @@ function resolveAttributionOutcome({
     };
   }
 
-  // Tier 2 swap / Tier 3 same-model visit
+  // Tier 2 swap / Tier 3 same-model visit → always auto-bill
   if (
     tier === ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP ||
     tier === ATTRIBUTION_TIERS.TIER_3_SHOWROOM_VISIT_MATCH ||
@@ -115,35 +118,19 @@ function resolveAttributionOutcome({
     const resolvedTier =
       tier === ATTRIBUTION_TIERS.TIER_3_SHOWROOM_VISIT_MATCH
         ? ATTRIBUTION_TIERS.TIER_3_SHOWROOM_VISIT_MATCH
-        : tier === ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP
-          ? ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP
-          : buyerConfirmedPurchase
-            ? ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP
-            : ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP;
-
-    if (buyerConfirmedPurchase || t === MATCH_TYPES.VISIT_CONFIRMED) {
-      return {
-        outcome: OUTCOMES.BILL,
-        autoBill: true,
-        paymentStatus: "invoiced",
-        sourceBadge: SOURCE_BADGES.SWAP_ATTRIBUTED,
-        attributionSource: "SWAP_ATTRIBUTED",
-        attributionTier: resolvedTier,
-        tierLabel: TIER_LABELS[resolvedTier] || TIER_LABELS.TIER_2_SHOWROOM_VISIT_SWAP,
-        reason: "VISIT_BUYER_CONFIRMED",
-      };
-    }
+        : ATTRIBUTION_TIERS.TIER_2_SHOWROOM_VISIT_SWAP;
 
     return {
-      outcome: OUTCOMES.PENDING_REVIEW,
-      autoBill: false,
-      paymentStatus: "pending_review",
+      outcome: OUTCOMES.BILL,
+      autoBill: true,
+      paymentStatus: "invoiced",
       sourceBadge: SOURCE_BADGES.SWAP_ATTRIBUTED,
       attributionSource: "SWAP_ATTRIBUTED",
       attributionTier: resolvedTier,
       tierLabel: TIER_LABELS[resolvedTier] || TIER_LABELS.TIER_2_SHOWROOM_VISIT_SWAP,
-      reason: "VISIT_UNCONFIRMED_PENDING_REVIEW",
-      autoApproveAfterDays: PENDING_AUTO_APPROVE_DAYS,
+      reason: buyerConfirmedPurchase
+        ? "VISIT_BUYER_CONFIRMED"
+        : "TIER_2_VISIT_SWAP_AUTO_BILL",
     };
   }
 

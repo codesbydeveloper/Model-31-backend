@@ -13,12 +13,12 @@ const {
   formatAppointmentLabel,
 } = require("./appointmentTimeService");
 const { recordOutcome } = require("./brain/outcomeFeedbackService");
+const { HERE_ARRIVAL_LOCK_TEXT } = require("./hereArrivalLock");
 
 const MS_HOUR = 60 * 60 * 1000;
 const WINDOW_MS = 15 * 60 * 1000; // ±15 min around target so 5-min cron doesn't miss
 
-const REMINDER_HERE_LINE =
-  "Reply HERE when you arrive for VIP keys & fast-track.";
+const REMINDER_HERE_LINE = HERE_ARRIVAL_LOCK_TEXT;
 
 function firstName(fullName) {
   const name = String(fullName || "").trim();

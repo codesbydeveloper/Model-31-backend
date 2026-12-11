@@ -353,6 +353,7 @@ async function listConversations(dealershipId, query = {}) {
   );
   const timezone = dealerTz?.timezone || "America/New_York";
 
+  const { getRedirectSummaryForLead } = require("./aiBuyerRedirectService");
   const withAppt = await Promise.all(
     (conversations || []).map(async (row) => {
       const appointment = apptMap.get(row.leadId || row.id) || null;
@@ -365,12 +366,18 @@ async function listConversations(dealershipId, query = {}) {
         },
         timezone
       );
+      const redirect = await getRedirectSummaryForLead({
+        id: row.leadId || row.id,
+        dealershipId,
+        customerPhone: row.customerPhone,
+      });
       return {
         ...row,
         appointment,
         appointmentTime: appointment?.label || null,
         appointmentLabel: appointment?.label || null,
         ...takeover,
+        ...redirect,
       };
     })
   );
@@ -455,6 +462,9 @@ async function getConversation(dealershipId, leadId, query = {}) {
     lead,
     dealerTz?.timezone || "America/New_York"
   );
+  // STEP 7 FE: optional Inbox badge "AI redirect: Turn 1 / 2 / 3"
+  const { getRedirectSummaryForLead } = require("./aiBuyerRedirectService");
+  const redirect = await getRedirectSummaryForLead(lead);
   return {
     lead: {
       ...lead,
@@ -463,11 +473,13 @@ async function getConversation(dealershipId, leadId, query = {}) {
       appointmentTime: appointment?.label || null,
       appointmentLabel: appointment?.label || null,
       ...takeover,
+      ...redirect,
     },
     appointment,
     appointmentTime: appointment?.label || null,
     appointmentLabel: appointment?.label || null,
     ...takeover,
+    ...redirect,
     messages,
     search,
     ...extras,
@@ -789,6 +801,7 @@ function smsAccountCard(sms) {
     providerType: sms.providerType,
     phoneNumber: sms.phoneNumber,
     managerMobile: sms.managerMobile || "",
+    seniorCloserMobile: sms.seniorCloserMobile || "",
     managerEmail: sms.managerEmail || "",
     lastUpdated: sms.lastUpdated || null,
     canConnect: !connected,

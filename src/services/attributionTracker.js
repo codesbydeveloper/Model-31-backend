@@ -16,22 +16,66 @@ const {
 const { isQuietHours } = require("../utils/dealerClock");
 const Conversation = require("../models/Conversation");
 
+/** Client STEP 1 names: sms_here_checkin + post_visit_sms_confirmed (stored as-is). */
 const VISIT_TYPES = {
-  HERE_ARRIVAL: "HERE_ARRIVAL",
+  HERE_ARRIVAL: "sms_here_checkin",
+  SMS_HERE_CHECKIN: "sms_here_checkin",
   BOOKED_APPOINTMENT: "BOOKED_APPOINTMENT",
   STAFF_CLAIM: "STAFF_CLAIM",
+  /** STEP 5: curiosity / “I bought…” SMS → unlocks Tier 2 later */
+  POST_VISIT_SMS_CONFIRMED: "post_visit_sms_confirmed",
 };
 
 const CHECKIN_BODY =
   "just checking in from the dealership—did our team get you taken care of on your new ride, or are you still looking?";
 
 const BOUGHT_PATTERN =
-  /\b(yes|yeah|yep|bought|purchased|picked\s+(it|her|him)\s+up|drove\s+home|got\s+it|closed|signed|took\s+delivery)\b/i;
+  /\b(yes|yeah|yep|bought|purchased|picked\s+(it|her|him\s+)?up|drove\s+home|got\s+it|closed|signed|took\s+delivery|took\s+the|ended\s+up\s+(taking|with|getting|buying)|grabbed|got\s+the)\b/i;
 const NEGATIVE_PATTERN =
   /\b(no|not\s+yet|still\s+looking|passed|didn'?t|haven'?t)\b/i;
 
+/** Pull a short vehicle hint from purchase replies ("…taking the Mazda"). */
+function extractVehicleFromPurchaseReply(body) {
+  const text = String(body || "").trim();
+  if (!text) return null;
+  const m = text.match(
+    /\b(?:taking|took|bought|grabbed|got|picked\s+up|with)\s+(?:the\s+|a\s+|an\s+)?([A-Za-z0-9][A-Za-z0-9\s-]{1,40}?)(?:[.!?,]|$)/i
+  );
+  if (!m) return null;
+  const vehicle = String(m[1] || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, 191);
+  return vehicle || null;
+}
+
 function newVisitId() {
   return `vsv_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+/** Map legacy + client visit type strings to the stored canonical value. */
+function canonicalizeVisitType(visitType) {
+  const raw = String(visitType || "").trim();
+  if (!raw) return null;
+  const upper = raw.toUpperCase();
+  if (
+    upper === "SMS_HERE_CHECKIN" ||
+    upper === "HERE_ARRIVAL" ||
+    upper === "HERE" ||
+    raw === VISIT_TYPES.SMS_HERE_CHECKIN
+  ) {
+    return VISIT_TYPES.SMS_HERE_CHECKIN;
+  }
+  if (
+    upper === "POST_VISIT_SMS_CONFIRMED" ||
+    raw === VISIT_TYPES.POST_VISIT_SMS_CONFIRMED
+  ) {
+    return VISIT_TYPES.POST_VISIT_SMS_CONFIRMED;
+  }
+  if (upper === "BOOKED_APPOINTMENT") return VISIT_TYPES.BOOKED_APPOINTMENT;
+  if (upper === "STAFF_CLAIM") return VISIT_TYPES.STAFF_CLAIM;
+  const allowed = new Set(Object.values(VISIT_TYPES));
+  return allowed.has(raw) ? raw : null;
 }
 
 function classifyCheckInReply(body) {
@@ -39,8 +83,10 @@ function classifyCheckInReply(body) {
   if (!text) return "other";
   const bought = BOUGHT_PATTERN.test(text);
   const negative = NEGATIVE_PATTERN.test(text);
-  if (bought && !negative) return "yes";
-  if (negative && !bought) return "no";
+  // "No, I ended up buying the Mazda" = purchase confirm (not a soft no).
+  if (bought && negative) return "yes";
+  if (bought) return "yes";
+  if (negative) return "no";
   return "other";
 }
 
@@ -66,10 +112,9 @@ async function recordVerifiedShowroomVisit({
   if (!phone) {
     return { recorded: false, reason: "missing_phone" };
   }
-  const type = String(visitType || "")
-    .trim()
-    .toUpperCase();
-  if (!Object.values(VISIT_TYPES).includes(type)) {
+  const rawType = String(visitType || "").trim();
+  const type = canonicalizeVisitType(rawType);
+  if (!type) {
     return { recorded: false, reason: "invalid_visit_type" };
   }
 
@@ -425,6 +470,9 @@ async function promotePendingChargesForBuyer({
  * STEP 4: after STOP check — read check-in reply.
  * "yes / bought / drove home" → buyer_confirmed_purchase = 1 + pending → billed
  * "no / not yet / still looking" → nothing
+ *
+ * STEP 5: if no prior check-in visit, "I took the Mazda" / bought / picked up
+ * → insert POST_VISIT_SMS_CONFIRMED (Tier 2 can bill later).
  */
 async function handleCheckInPurchaseConfirmation({
   dealershipId,
@@ -446,6 +494,8 @@ async function handleCheckInPurchaseConfirmation({
     return { handled: false, confirmed: false, reason: "not_confirmation" };
   }
 
+  const vehicleHint = extractVehicleFromPurchaseReply(body);
+
   const [recent] = await pool.query(
     `SELECT id FROM verified_showroom_visits
      WHERE dealership_id = ?
@@ -457,20 +507,64 @@ async function handleCheckInPurchaseConfirmation({
      LIMIT 1`,
     [dealershipId, phone, now]
   );
-  if (!recent[0]) {
-    return { handled: false, confirmed: false, reason: "no_pending_checkin" };
+
+  if (recent[0]) {
+    await pool.query(
+      `UPDATE verified_showroom_visits
+       SET buyer_confirmed_purchase = 1,
+           vehicle_discussed = COALESCE(NULLIF(TRIM(vehicle_discussed), ''), ?)
+       WHERE dealership_id = ?
+         AND customer_phone = ?
+         AND checkin_sent = 1
+         AND buyer_confirmed_purchase = 0
+         AND visited_at >= DATE_SUB(?, INTERVAL 30 DAY)`,
+      [vehicleHint, dealershipId, phone, now]
+    );
+
+    const billed = await promotePendingChargesForBuyer({
+      dealershipId,
+      customerPhone: phone,
+      leadId,
+    });
+
+    return {
+      handled: true,
+      confirmed: true,
+      reason: "buyer_confirmed",
+      visitId: recent[0].id,
+      visitType: null,
+      billed,
+      billedCount: billed.filter((r) => r.billed).length,
+    };
   }
 
-  await pool.query(
-    `UPDATE verified_showroom_visits
-     SET buyer_confirmed_purchase = 1
-     WHERE dealership_id = ?
-       AND customer_phone = ?
-       AND checkin_sent = 1
-       AND buyer_confirmed_purchase = 0
-       AND visited_at >= DATE_SUB(?, INTERVAL 30 DAY)`,
-    [dealershipId, phone, now]
-  );
+  // STEP 5: no prior visit / check-in — create SMS-confirmed visit for Tier 2
+  let vehicleDiscussed = vehicleHint;
+  if (!vehicleDiscussed && leadId) {
+    const [leadRows] = await pool.query(
+      `SELECT vehicle FROM leads WHERE id = ? LIMIT 1`,
+      [leadId]
+    );
+    vehicleDiscussed = String(leadRows[0]?.vehicle || "").trim() || null;
+  }
+
+  const visit = await recordVerifiedShowroomVisit({
+    dealershipId,
+    customerPhone: phone,
+    visitType: VISIT_TYPES.POST_VISIT_SMS_CONFIRMED,
+    vehicleDiscussed,
+    visitedAt: now,
+  });
+
+  if (visit.id) {
+    await pool.query(
+      `UPDATE verified_showroom_visits
+       SET buyer_confirmed_purchase = 1,
+           checkin_sent = 1
+       WHERE id = ?`,
+      [visit.id]
+    );
+  }
 
   const billed = await promotePendingChargesForBuyer({
     dealershipId,
@@ -481,8 +575,12 @@ async function handleCheckInPurchaseConfirmation({
   return {
     handled: true,
     confirmed: true,
-    reason: "buyer_confirmed",
-    visitId: recent[0].id,
+    reason: "post_visit_sms_confirmed",
+    visitId: visit.id || null,
+    visitType: VISIT_TYPES.POST_VISIT_SMS_CONFIRMED,
+    recorded: Boolean(visit.recorded),
+    duplicate: Boolean(visit.duplicate),
+    vehicleDiscussed: vehicleDiscussed || null,
     billed,
     billedCount: billed.filter((r) => r.billed).length,
   };
@@ -490,11 +588,13 @@ async function handleCheckInPurchaseConfirmation({
 
 module.exports = {
   VISIT_TYPES,
+  canonicalizeVisitType,
   normalizeVisitPhone,
   recordVerifiedShowroomVisit,
   runPostVisitCheckInCron,
   buildCheckInMessage,
   classifyCheckInReply,
+  extractVehicleFromPurchaseReply,
   handleCheckInPurchaseConfirmation,
   promotePendingChargesForBuyer,
 };

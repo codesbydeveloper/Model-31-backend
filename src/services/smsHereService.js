@@ -4,6 +4,7 @@ const { sendSms } = require("./smsCarrierService");
 const { sendDealSheetEmail } = require("./postmarkService");
 const { pushCrmAdfHandoff } = require("./crmAdfService");
 const { formatDisplayPhone } = require("../utils/smsPhone");
+const { resolveSeniorCloserRecipients } = require("./seniorCloserAlertService");
 
 const JOHN_REPLY = "Got it! Our manager has your details and is bringing the keys out now.";
 
@@ -196,16 +197,24 @@ async function handleHereArrival({ message, account }) {
     }
   }
 
+  // STEP 6: prefer Senior Closer cell; else manager / sales alert phones.
   const managerBody = `VIP ON LOT (${displayPhone}):\n${sheet}`;
-  if (account.managerMobile) {
-    try {
-      await sendSms(account, { to: account.managerMobile, body: managerBody });
-      console.log(`[HERE] Manager SMS sent to ${account.managerMobile}.`);
-    } catch (err) {
-      console.error("[HERE] Manager SMS failed:", err.message);
+  const alertTargets = resolveSeniorCloserRecipients({
+    seniorCloserMobile: account.seniorCloserMobile,
+    salesAlertPhones: account.salesAlertPhones,
+    managerMobile: account.managerMobile,
+  });
+  if (alertTargets.phones.length) {
+    for (const to of alertTargets.phones) {
+      try {
+        await sendSms(account, { to, body: managerBody });
+        console.log(`[HERE] Alert SMS sent to ${to} (${alertTargets.source}).`);
+      } catch (err) {
+        console.error(`[HERE] Alert SMS failed (${to}):`, err.message);
+      }
     }
   } else {
-    console.log("[HERE] Manager mobile is missing; skip manager SMS.");
+    console.log("[HERE] No Senior Closer / manager phones; skip VIP alert SMS.");
   }
 
   await sendDealSheetEmail({

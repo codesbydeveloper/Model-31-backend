@@ -17,6 +17,8 @@ const {
 } = require("./emailAiService");
 
 const ALERT_CELL_LABEL = "Cell phone for buyer arrival alerts";
+const SENIOR_CLOSER_CELL_LABEL =
+  "Senior Closer cell (optional — AI redirect / CALL alerts)";
 const ALERT_EMAIL_LABEL = "Manager email for deal sheets";
 const CONNECT_TEST_TEXT = "Model 31 is connected. You'll get lot-arrival alerts here.";
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -84,6 +86,8 @@ function publicAccount(row, extra = {}) {
     phoneNumber: row.sms_phone_number || "",
     managerMobile: row.sms_manager_mobile || "",
     managerMobileLabel: ALERT_CELL_LABEL,
+    seniorCloserMobile: row.senior_closer_mobile || "",
+    seniorCloserMobileLabel: SENIOR_CLOSER_CELL_LABEL,
     managerEmail: row.sms_manager_email || "",
     managerEmailLabel: ALERT_EMAIL_LABEL,
     timezone: row.timezone || "America/New_York",
@@ -113,6 +117,8 @@ function disconnectedAccount(row, extra = {}) {
     ...profileAppIdFields(row),
     managerMobile: row.sms_manager_mobile || "",
     managerMobileLabel: ALERT_CELL_LABEL,
+    seniorCloserMobile: row.senior_closer_mobile || "",
+    seniorCloserMobileLabel: SENIOR_CLOSER_CELL_LABEL,
     managerEmail: row.sms_manager_email || "",
     managerEmailLabel: ALERT_EMAIL_LABEL,
     ...tcpaFields(row),
@@ -125,8 +131,8 @@ async function loadRow(dealershipId) {
     `SELECT id, name, legal_name, timezone, plan_type, email_ai_enabled,
             inbound_email, service_inbound_email, crm_adf_email,
             sms_provider, sms_account_sid, sms_auth_token,
-            sms_phone_number, sms_a2p_status, sms_manager_mobile, sms_manager_email,
-            sms_profile_id, sms_status, updated_at
+            sms_phone_number, sms_a2p_status, sms_manager_mobile, senior_closer_mobile,
+            sms_manager_email, sms_profile_id, sms_status, updated_at
      FROM dealerships
      WHERE id = ?
      LIMIT 1`,
@@ -231,6 +237,9 @@ function wantsSettingsOnlyFields(body) {
     body.managerPhone !== undefined ||
     body.alertPhone !== undefined ||
     body.cellPhone !== undefined ||
+    body.seniorCloserMobile !== undefined ||
+    body.senior_closer_mobile !== undefined ||
+    body.seniorCloserPhone !== undefined ||
     body.managerEmail !== undefined ||
     body.email !== undefined ||
     body.crmAdfEmail !== undefined ||
@@ -286,6 +295,18 @@ async function saveSettingsFields(dealershipId, body, current) {
     );
   }
 
+  let seniorCloserMobile = withEmails.senior_closer_mobile || "";
+  if (
+    body.seniorCloserMobile !== undefined ||
+    body.senior_closer_mobile !== undefined ||
+    body.seniorCloserPhone !== undefined
+  ) {
+    seniorCloserMobile = optionalSeniorCloserMobile(
+      readSeniorCloserMobile(body, withEmails),
+      withEmails.sms_phone_number || ""
+    );
+  }
+
   let managerEmail = String(withEmails.sms_manager_email || "").trim();
   if (body.managerEmail !== undefined || body.email !== undefined) {
     managerEmail = optionalManagerEmail(readManagerEmail(body, withEmails));
@@ -304,6 +325,7 @@ async function saveSettingsFields(dealershipId, body, current) {
      SET legal_name = ?,
          sms_a2p_status = ?,
          sms_manager_mobile = ?,
+         senior_closer_mobile = ?,
          sms_manager_email = ?,
          crm_adf_email = ?,
          sms_profile_id = ?
@@ -312,6 +334,7 @@ async function saveSettingsFields(dealershipId, body, current) {
       legalName || null,
       smsA2pStatus,
       managerMobile || null,
+      seniorCloserMobile || null,
       managerEmail || null,
       crmAdfEmail || null,
       carrierProfileId,
@@ -324,6 +347,37 @@ async function saveSettingsFields(dealershipId, body, current) {
     return publicAccount(saved, { message: "Settings saved." });
   }
   return disconnectedAccount(saved, { message: "Settings saved." });
+}
+
+function readSeniorCloserMobile(body, current) {
+  const raw =
+    body.seniorCloserMobile !== undefined
+      ? body.seniorCloserMobile
+      : body.senior_closer_mobile !== undefined
+        ? body.senior_closer_mobile
+        : body.seniorCloserPhone;
+  if (raw === undefined) return current?.senior_closer_mobile || "";
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  return normalizePhone(text) || "";
+}
+
+function optionalSeniorCloserMobile(phone, dealershipPhone) {
+  const value = String(phone || "").trim();
+  if (!value) return "";
+  if (!/^\+[1-9]\d{7,14}$/.test(value)) {
+    throw new AppError(
+      "Senior Closer cell must start with + and the country code, like +13059998888",
+      400
+    );
+  }
+  if (dealershipPhone && value === dealershipPhone) {
+    throw new AppError(
+      "Senior Closer cell must be a personal cell — not the dealership SMS number",
+      400
+    );
+  }
+  return value;
 }
 
 function readManagerMobile(body, current) {
@@ -446,6 +500,11 @@ async function saveSmsAccount(dealershipId, body) {
   }
 
   const managerMobile = requireManagerMobile(readManagerMobile(body, current), phoneNumber);
+  // STEP 6: Senior Closer cell is optional; empty → alerts fall back to manager phones.
+  const seniorCloserMobile = optionalSeniorCloserMobile(
+    readSeniorCloserMobile(body, current),
+    phoneNumber
+  );
   // Screen 1: Manager Email is optional.
   const managerEmail = optionalManagerEmail(readManagerEmail(body, current));
   const crmAdfEmail = optionalCrmAdfEmail(readCrmAdfEmail(body, current));
@@ -496,6 +555,7 @@ async function saveSmsAccount(dealershipId, body) {
          sms_auth_token = COALESCE(?, sms_auth_token),
          sms_phone_number = ?,
          sms_manager_mobile = ?,
+         senior_closer_mobile = ?,
          sms_manager_email = ?,
          crm_adf_email = ?,
          inbound_email = COALESCE(NULLIF(TRIM(inbound_email), ''), ?),
@@ -513,6 +573,7 @@ async function saveSmsAccount(dealershipId, body) {
       encryptedToken,
       phoneNumber,
       managerMobile,
+      seniorCloserMobile || null,
       managerEmail || null,
       crmAdfEmail || null,
       intakeEmail,
@@ -600,6 +661,7 @@ async function deleteSmsAccount(dealershipId) {
          sms_auth_token = NULL,
          sms_phone_number = NULL,
          sms_manager_mobile = NULL,
+         senior_closer_mobile = NULL,
          sms_manager_email = NULL,
          sms_profile_id = NULL,
          sms_status = NULL

@@ -210,47 +210,20 @@ async function isAlreadyBilled(dealershipId, vin, leadId = null) {
 }
 
 /**
- * Rule 3: VIN title sold check.
+ * ZERO_API sold check: car gone from feed for TITLE_FALLBACK_DAYS (7).
+ * No paid external title lookups — permanent feed-drop only.
  */
-async function checkVinTitleSold(vin, vanishedAt) {
+async function checkVinTitleSold(_vin, vanishedAt) {
   const when =
     vanishedAt instanceof Date ? vanishedAt : new Date(vanishedAt || Date.now());
-  const apiKey = String(process.env.VIN_TITLE_API_KEY || "").trim();
-
-  if (!apiKey) {
-    const ageMs = Date.now() - when.getTime();
-    const days = ageMs / (24 * 60 * 60 * 1000);
-    return {
-      sold: days >= TITLE_FALLBACK_DAYS,
-      method: "FALLBACK_7_DAY_OFF_MARKET",
-      daysOffMarket: Number(days.toFixed(2)),
-    };
-  }
-
-  try {
-    const url = `https://api.vinaudit.com/v2/query?vin=${encodeURIComponent(
-      vin
-    )}&key=${encodeURIComponent(apiKey)}&format=json`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-    if (!res.ok) {
-      return { sold: false, method: "VIN_TITLE_API_HTTP_ERROR", status: res.status };
-    }
-    const data = await res.json();
-    const vanishedDay = when.toISOString().slice(0, 10);
-    const titles = Array.isArray(data?.titles) ? data.titles : [];
-    for (const t of titles) {
-      const titleDate = String(t?.date || t?.title_date || "").slice(0, 10);
-      if (titleDate && titleDate >= vanishedDay) {
-        return { sold: true, method: "VIN_TITLE_API", titleDate };
-      }
-    }
-    return { sold: false, method: "VIN_TITLE_API_NO_MATCH" };
-  } catch (err) {
-    return { sold: false, method: "VIN_TITLE_API_ERROR", error: err.message };
-  }
+  const ageMs = Date.now() - when.getTime();
+  const days = ageMs / (24 * 60 * 60 * 1000);
+  return {
+    sold: days >= TITLE_FALLBACK_DAYS,
+    method: "ZERO_API_7_DAY_FEED_DROP",
+    daysOffMarket: Number(days.toFixed(2)),
+    attributionSourceHint: "ZERO_API_FEED_DROP_PLUS_SHOWROOM_VISIT",
+  };
 }
 
 /** Phones matched by last 10 digits (client doc). */
@@ -1295,9 +1268,10 @@ function autoApprovesOnDate(pendingSince) {
 
 function visitTypeLabel(visitType) {
   const t = String(visitType || "").toUpperCase();
-  if (t === "HERE_ARRIVAL") return "HERE";
+  if (t === "HERE_ARRIVAL" || t === "SMS_HERE_CHECKIN") return "HERE";
   if (t === "BOOKED_APPOINTMENT") return "Appt";
   if (t === "STAFF_CLAIM") return "CLAIM";
+  if (t === "POST_VISIT_SMS_CONFIRMED") return "SMS";
   return visitType || null;
 }
 

@@ -410,7 +410,8 @@ async function handleEmailCollisionGuard({
 async function loadSmsAccount(dealershipId) {
   const [rows] = await pool.query(
     `SELECT id, name, timezone, sms_provider, sms_account_sid, sms_auth_token,
-            sms_phone_number, sms_profile_id, sms_status, sms_manager_mobile, sales_alert_phones
+            sms_phone_number, sms_profile_id, sms_status, sms_manager_mobile,
+            senior_closer_mobile, sales_alert_phones
      FROM dealerships WHERE id = ? LIMIT 1`,
     [dealershipId]
   );
@@ -433,6 +434,7 @@ async function loadSmsAccount(dealershipId) {
     phoneNumber: row.sms_phone_number,
     carrierProfileId: row.sms_profile_id || null,
     managerMobile: row.sms_manager_mobile || "",
+    seniorCloserMobile: row.senior_closer_mobile || "",
     salesAlertPhones: row.sales_alert_phones || "",
   };
 }

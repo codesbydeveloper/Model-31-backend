@@ -197,7 +197,14 @@ async function bookEmailAppointment({
     time: appointment.time,
     label: `${appointment.date} at ${appointment.time}`,
     alternatives: openSlots,
-    prompt: `BOOKED: confirm the appointment for ${appointment.date} at ${appointment.time}. Keep it short and clear. Do not invent another time.`,
+    prompt: (() => {
+      const { HERE_ARRIVAL_BRAIN_RULE, HERE_ARRIVAL_LOCK_TEXT } = require("./hereArrivalLock");
+      return (
+        `BOOKED: confirm the appointment for ${appointment.date} at ${appointment.time}. ` +
+        `Keep it short and clear. Do not invent another time. ${HERE_ARRIVAL_BRAIN_RULE} ` +
+        `Include this exact sentence: ${HERE_ARRIVAL_LOCK_TEXT}`
+      );
+    })(),
   };
 }
 
