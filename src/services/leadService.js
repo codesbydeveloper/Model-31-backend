@@ -11,6 +11,7 @@ const {
   LEAD_PIPELINES,
   LEAD_FINANCING,
 } = require("../utils/constants");
+const { gateUiNote, auditSuccessfulTurn } = require("./m31IntegrityService");
 
 function validatePayload(body, { partial = false } = {}) {
   if (!partial && (!body.customerName || String(body.customerName).trim() === "")) {
@@ -135,16 +136,37 @@ async function assignSalesperson(id, salespersonId) {
 }
 
 async function addNote(leadId, noteText, userId) {
-  await getLead(leadId);
+  const lead = await getLead(leadId);
   const text = String(noteText || "").trim();
   if (!text) throw new AppError("note is required", 400);
   if (!userId) throw new AppError("Authentication required", 401);
+
+  const gate = await gateUiNote({
+    dealershipId: lead.dealershipId,
+    leadId,
+    authorId: userId,
+    noteText: text,
+  });
 
   const id = `note_${randomUUID().slice(0, 8)}`;
   await pool.query(
     `INSERT INTO lead_notes (id, lead_id, user_id, note) VALUES (?, ?, ?, ?)`,
     [id, leadId, userId, text]
   );
+
+  try {
+    await auditSuccessfulTurn({
+      dealershipId: lead.dealershipId,
+      channel: "ui_note",
+      text,
+      authorId: userId,
+      leadId,
+      screen4Flagged: gate.flagForScreen4,
+      modelOutput: { status: "note_saved", noteId: id },
+    });
+  } catch (err) {
+    console.error("[INTEGRITY] lead note audit failed:", err.message);
+  }
 
   const [rows] = await pool.query(
     `SELECT n.*, u.name AS author_name

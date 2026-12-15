@@ -26,6 +26,7 @@ const {
   sourceBadgeFor,
   STACK_RULES,
 } = require("./attributionBillingRules");
+const { signHashPostQuantum } = require("../pqcSigner");
 
 const GENESIS_HASH = "GENESIS_00000000000000000000000000000000";
 
@@ -571,13 +572,17 @@ async function appendLedgerCharge({
       proofPayload?.attributionTier ||
       null;
 
+    // B5: post-quantum signature on the SHA-256 fingerprint (append-only insert)
+    const { pqcSignature, pqcKeyVersion } = signHashPostQuantum(fingerprint);
+
     const id = ledgerId();
     await conn.query(
       `INSERT INTO model31_billing_ledger
         (id, dealership_id, lead_id, vin, fee_usd, attribution_source, match_type,
-         attribution_tier, proof_json, previous_hash, sha256_fingerprint, payment_status,
+         attribution_tier, proof_json, previous_hash, sha256_fingerprint,
+         pqc_signature, pqc_key_version, payment_status,
          entry_type, billed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CHARGE', NOW())`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CHARGE', NOW())`,
       [
         id,
         dealershipId,
@@ -590,6 +595,8 @@ async function appendLedgerCharge({
         JSON.stringify(payload),
         previousHash,
         fingerprint,
+        pqcSignature,
+        pqcKeyVersion,
         paymentStatus,
       ]
     );
@@ -600,6 +607,8 @@ async function appendLedgerCharge({
       previousHash,
       proof: payload,
       attributionTier,
+      pqcSignature,
+      pqcKeyVersion,
     };
   });
 }
@@ -644,13 +653,16 @@ async function voidLedgerCharge({
     const fingerprint = sha256Json(proof);
     proof.sha256_fingerprint = fingerprint;
 
+    const { pqcSignature, pqcKeyVersion } = signHashPostQuantum(fingerprint);
+
     const id = ledgerId();
     await conn.query(
       `INSERT INTO model31_billing_ledger
         (id, dealership_id, lead_id, vin, fee_usd, attribution_source, match_type,
-         proof_json, previous_hash, sha256_fingerprint, payment_status, entry_type,
+         proof_json, previous_hash, sha256_fingerprint, pqc_signature, pqc_key_version,
+         payment_status, entry_type,
          voids_ledger_id, billed_at)
-       VALUES (?, ?, ?, ?, 0, ?, 'void', ?, ?, ?, 'disputed_void', 'VOID', ?, NOW())`,
+       VALUES (?, ?, ?, ?, 0, ?, 'void', ?, ?, ?, ?, ?, 'disputed_void', 'VOID', ?, NOW())`,
       [
         id,
         dealershipId,
@@ -660,11 +672,20 @@ async function voidLedgerCharge({
         JSON.stringify(proof),
         previousHash,
         fingerprint,
+        pqcSignature,
+        pqcKeyVersion,
         charge.id,
       ]
     );
 
-    return { voided: true, id, voidsLedgerId: charge.id, fingerprint };
+    return {
+      voided: true,
+      id,
+      voidsLedgerId: charge.id,
+      fingerprint,
+      pqcSignature,
+      pqcKeyVersion,
+    };
   });
 }
 

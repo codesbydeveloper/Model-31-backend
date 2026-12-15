@@ -1,0 +1,33 @@
+-- B2: Append-only lock on billing ledger + AI audit log
+-- Real live app user: 'raomtucs_model31user'@'%'
+-- Database: raomtucs_model31
+--
+-- Try Part A (REVOKE) first. On many Namecheap shared hosts it fails
+-- with Access denied — then run Part B (triggers) instead.
+-- Code also blocks UPDATE/DELETE in src/config/database.js.
+
+-- ========== Part A: MySQL privilege lock (run as privileged / cPanel user) ==========
+-- REVOKE UPDATE, DELETE, DROP, ALTER
+--   ON raomtucs_model31.model31_billing_ledger
+--   FROM 'raomtucs_model31user'@'%';
+-- REVOKE UPDATE, DELETE, DROP, ALTER
+--   ON raomtucs_model31.ai_action_audit_log
+--   FROM 'raomtucs_model31user'@'%';
+-- FLUSH PRIVILEGES;
+
+-- ========== Part B: Trigger lock (works when REVOKE is not allowed) ==========
+-- NOTE: Do not use DELIMITER here — migrate.js / mysql2 cannot run DELIMITER.
+-- Run these one statement at a time in phpMyAdmin, or use:
+--   node scripts/_apply_083_triggers.js
+--
+-- DROP TRIGGER IF EXISTS trg_m31_ledger_no_update;
+-- CREATE TRIGGER trg_m31_ledger_no_update
+-- BEFORE UPDATE ON model31_billing_ledger
+-- FOR EACH ROW
+-- SIGNAL SQLSTATE '45000'
+--   SET MESSAGE_TEXT = 'model31_billing_ledger is append-only (SOC B2)';
+--
+-- (same pattern for no_delete on ledger + audit — see scripts/_apply_083_triggers.js)
+--
+-- App code also blocks UPDATE/DELETE in src/config/database.js (B2 fallback).
+SELECT '083: use node scripts/_apply_083_triggers.js for triggers (or rely on code guard)' AS note;

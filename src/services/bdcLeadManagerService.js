@@ -374,7 +374,7 @@ async function uploadLeads(dealershipId, file) {
         customerEmail: email || match.customerEmail,
         vehicle,
         tradeIn: tradeIn || match.tradeIn,
-        source: match.source || "CSV",
+        source: match.source || "Aged_CSV",
         ...consent.data,
       });
       updated += 1;
@@ -387,7 +387,7 @@ async function uploadLeads(dealershipId, file) {
         vehicle,
         tradeIn: tradeIn || null,
         dealershipId,
-        source: "CSV",
+        source: "Aged_CSV",
         pipeline: "DEALERSHIP",
         status: "NEW",
         score: 50,

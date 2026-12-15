@@ -12,6 +12,7 @@ const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 const { LEAD_STATUSES } = require("../utils/constants");
 const { getRepLinkKit } = require("./socialBillboardService");
 const { ensureSalespersonRepCode } = require("./billboardRepCodeService");
+const { gateUiNote, auditSuccessfulTurn } = require("./m31IntegrityService");
 
 async function assertOwnLead(leadId, salespersonId) {
   const lead = await Lead.findById(leadId);
@@ -230,15 +231,35 @@ async function setLeadStatus(salespersonId, leadId, status) {
 }
 
 async function addNote(salespersonId, leadId, noteText) {
-  await assertOwnLead(leadId, salespersonId);
+  const lead = await assertOwnLead(leadId, salespersonId);
   if (!noteText || String(noteText).trim() === "") {
     throw new AppError("note is required", 400);
   }
+  const text = String(noteText).trim();
+  const gate = await gateUiNote({
+    dealershipId: lead.dealershipId,
+    leadId,
+    authorId: salespersonId,
+    noteText: text,
+  });
   const id = `note_${randomUUID().slice(0, 8)}`;
   await pool.query(
     `INSERT INTO lead_notes (id, lead_id, user_id, note) VALUES (?, ?, ?, ?)`,
-    [id, leadId, salespersonId, String(noteText).trim()]
+    [id, leadId, salespersonId, text]
   );
+  try {
+    await auditSuccessfulTurn({
+      dealershipId: lead.dealershipId,
+      channel: "ui_note",
+      text,
+      authorId: salespersonId,
+      leadId,
+      screen4Flagged: gate.flagForScreen4,
+      modelOutput: { status: "note_saved", noteId: id },
+    });
+  } catch (err) {
+    console.error("[INTEGRITY] UI note audit failed:", err.message);
+  }
   const [rows] = await pool.query(`SELECT * FROM lead_notes WHERE id = ?`, [id]);
   return {
     id: rows[0].id,

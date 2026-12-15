@@ -27,6 +27,10 @@ const {
   handleAiBuyerRedirect,
   isCallKeyword,
 } = require("./aiBuyerRedirectService");
+const {
+  gateInboundEvent,
+  auditSuccessfulTurn,
+} = require("./m31IntegrityService");
 
 let running = false;
 
@@ -487,6 +491,33 @@ async function processOne() {
       }
     }
 
+    // B5: SOC integrity firewall before AI redirect / Brain (STOP/HERE/SOLD already handled).
+    let integrityGate = {
+      blocked: false,
+      flagForScreen4: false,
+      reason: "PASSED",
+      scores: { manipulation: 0, toxicity: 0 },
+    };
+    try {
+      integrityGate = await gateInboundEvent({
+        dealershipId: account.dealershipId,
+        channel: "sms",
+        text: message.body,
+        authorId: message.from_number || "buyer",
+        leadId: message.lead_id,
+        correlationId: message.id,
+      });
+      if (integrityGate.blocked) {
+        await mark(message.id, "skipped", integrityGate.reason || "PROMPT_INJECTION_BLOCKED");
+        console.log(
+          `[INTEGRITY] Blocked SMS ${message.id}: ${integrityGate.reason}`
+        );
+        return true;
+      }
+    } catch (err) {
+      console.error("[INTEGRITY] SMS gate failed:", err.message);
+    }
+
     // STEP 7: AI-buyer redirect (CALL anytime, even after hours / during takeover).
     {
       let leadVehicle = "";
@@ -513,6 +544,25 @@ async function processOne() {
             applyPriceCompliance: Number(redirect.turn) === 2 || Number(redirect.turn) === 3,
             customerText: message.body,
           });
+          try {
+            await auditSuccessfulTurn({
+              dealershipId: account.dealershipId,
+              channel: "sms",
+              text: message.body,
+              authorId: message.from_number || "buyer",
+              leadId: message.lead_id,
+              correlationId: message.id,
+              screen4Flagged: integrityGate.flagForScreen4,
+              modelOutput: {
+                path: "sms_ai_redirect",
+                turn: redirect.turn,
+                stage: redirect.stage,
+                reply: redirect.reply,
+              },
+            });
+          } catch (err) {
+            console.error("[INTEGRITY] redirect audit failed:", err.message);
+          }
           console.log(
             redirectSend.sent
               ? `[AI-REDIRECT] Turn ${redirect.turn} for ${message.id} script=${redirect.turn1Script || "-"} stage=${redirect.stage}`
@@ -596,6 +646,28 @@ async function processOne() {
       applyPriceCompliance: true,
       customerText: message.body,
     });
+    try {
+      await auditSuccessfulTurn({
+        dealershipId: account.dealershipId,
+        channel: "sms",
+        text: message.body,
+        authorId: message.from_number || "buyer",
+        leadId: message.lead_id,
+        correlationId: message.id,
+        screen4Flagged: integrityGate.flagForScreen4,
+        reasonCode: decision.usedFallback ? "FALLBACK" : "PASSED",
+        modelOutput: {
+          path: isServiceToSales ? "service_to_sales_reply" : "sms_ai_reply",
+          buyerPath: decision.buyerPath,
+          stage: decision.stage,
+          strategyUsed: decision.strategyUsed,
+          usedFallback: Boolean(decision.usedFallback),
+          reply: decision.generatedResponse,
+        },
+      });
+    } catch (err) {
+      console.error("[INTEGRITY] SMS turn audit failed:", err.message);
+    }
     console.log(
       aiSend.sent
         ? `[BRAIN] Sent reply for ${message.id} path=${decision.buyerPath} strategy=${decision.strategyUsed} fallback=${decision.usedFallback} matches=${decision.inventoryMatches?.length || 0}.`

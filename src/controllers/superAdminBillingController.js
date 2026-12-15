@@ -1,5 +1,7 @@
 const billing = require("../services/superAdminBillingService");
 const securityAlerts = require("../services/superAdminSecurityAlertsService");
+const screen4 = require("../services/superAdminScreen4IntegrityService");
+const pilotReport = require("../services/superAdminPilotReportService");
 const { success } = require("../utils/response");
 
 async function listRooftops(req, res, next) {
@@ -151,6 +153,74 @@ async function getSoldProof(req, res, next) {
   }
 }
 
+/** B6: Screen 4 integrity APIs */
+async function listScreen4ReviewFlags(req, res, next) {
+  try {
+    const data = await screen4.listReviewFlags(req.query);
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function resolveScreen4ReviewFlag(req, res, next) {
+  try {
+    const data = await screen4.resolveReviewFlag(req.params.flagId, {
+      status: req.body?.status || "reviewed",
+      actor: req.user?.email || req.user?.id || "super_admin",
+    });
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function verifyScreen4Chain(req, res, next) {
+  try {
+    const dealershipId =
+      req.body?.dealershipId ||
+      req.query.dealershipId ||
+      req.params.dealershipId;
+    const data = await screen4.verifyRooftopChain(dealershipId);
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listScreen4DriftInsider(req, res, next) {
+  try {
+    const data = await screen4.listDriftAndInsider(req.query);
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getScreen4SecurityStatus(req, res, next) {
+  try {
+    const data = await screen4.getSecurityStatus(req.query);
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** B7: 30/37-day pilot report (8 GM numbers + scorecard) */
+async function getScreen4PilotReport(req, res, next) {
+  try {
+    const dealershipId =
+      req.query.dealershipId ||
+      req.body?.dealershipId ||
+      req.params.dealershipId;
+    const days = req.query.days || req.body?.days || 30;
+    const data = await pilotReport.generatePilotReport({ dealershipId, days });
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   listRooftops,
   getRooftop,
@@ -162,4 +232,10 @@ module.exports = {
   approvePendingReview,
   voidPendingOrCharge,
   getSoldProof,
+  listScreen4ReviewFlags,
+  resolveScreen4ReviewFlag,
+  verifyScreen4Chain,
+  listScreen4DriftInsider,
+  getScreen4SecurityStatus,
+  getScreen4PilotReport,
 };

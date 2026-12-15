@@ -22,6 +22,10 @@ const { processConversationalTurn } = require("./brain/model31BrainService");
 const { prepareSmsSalesTurn } = require("./smsSalesFlow");
 const { inboundAddress } = require("./emailAiService");
 const {
+  gateInboundEvent,
+  auditSuccessfulTurn,
+} = require("./m31IntegrityService");
+const {
   extractEmails,
   normalizeInbound,
   isAutoReplyMail,
@@ -306,7 +310,7 @@ async function saveCsvLead(dealer, row) {
       customerPhone: phone,
       customerEmail: email || match.customerEmail,
       vehicle: vehicle || match.vehicle,
-      source: match.source || "CSV",
+      source: match.source || "Aged_CSV",
     });
     return "updated";
   }
@@ -316,7 +320,7 @@ async function saveCsvLead(dealer, row) {
     customerEmail: email || null,
     vehicle: vehicle || null,
     dealershipId: dealer.id,
-    source: "CSV",
+    source: "Aged_CSV",
     pipeline: "DEALERSHIP",
     status: "NEW",
     score: 50,
@@ -698,6 +702,33 @@ async function answerQuestion(dealer, mail, fields, options = {}) {
 
   // STEP 5: email body → same Model 31 Brain (cars, ADVOCATE, price rules, stages).
   const buyerMessage = String(mail.text || mail.subject || "").trim();
+
+  // B5: SOC integrity firewall (prompt-injection block; toxic → Screen 4 + still reply)
+  let integrityGate = {
+    blocked: false,
+    flagForScreen4: false,
+    reason: "PASSED",
+  };
+  try {
+    integrityGate = await gateInboundEvent({
+      dealershipId: dealer.id,
+      channel: "email",
+      text: buyerMessage,
+      authorId: buyerEmail(mail) || "buyer",
+      leadId,
+    });
+    if (integrityGate.blocked) {
+      console.log(`[INTEGRITY] Blocked email for lead ${leadId}: ${integrityGate.reason}`);
+      return result("integrity_blocked", {
+        leadId,
+        replySent: false,
+        reason: integrityGate.reason,
+      });
+    }
+  } catch (err) {
+    console.error("[INTEGRITY] Email gate failed:", err.message);
+  }
+
   let sales = null;
   try {
     sales = await prepareSmsSalesTurn({
@@ -736,6 +767,26 @@ async function answerQuestion(dealer, mail, fields, options = {}) {
 
   let text = String(decision.generatedResponse || "").trim();
   if (!text) return result("question_saved", { leadId, replySent: false });
+
+  try {
+    await auditSuccessfulTurn({
+      dealershipId: dealer.id,
+      channel: "email",
+      text: buyerMessage,
+      authorId: buyerEmail(mail) || "buyer",
+      leadId,
+      screen4Flagged: integrityGate.flagForScreen4,
+      reasonCode: decision.usedFallback ? "FALLBACK" : "PASSED",
+      modelOutput: {
+        path: "email_ai_reply",
+        buyerPath: decision.buyerPath,
+        stage: decision.stage,
+        reply: text,
+      },
+    });
+  } catch (err) {
+    console.error("[INTEGRITY] Email turn audit failed:", err.message);
+  }
 
   try {
     const top = decision.inventoryMatches?.[0] || null;

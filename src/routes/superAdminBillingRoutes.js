@@ -29,4 +29,15 @@ router.post("/pending-review/void", ctrl.voidPendingOrCharge);
 router.get("/security-alerts", ctrl.listSecurityAlerts);
 router.get("/alerts", ctrl.listSecurityAlerts);
 
+// B6: Screen 4 SOC integrity (review flags, chain verify, drift/insider, status)
+router.get("/screen4/review-flags", ctrl.listScreen4ReviewFlags);
+router.patch("/screen4/review-flags/:flagId", ctrl.resolveScreen4ReviewFlag);
+router.post("/screen4/verify-chain", ctrl.verifyScreen4Chain);
+router.get("/screen4/verify-chain", ctrl.verifyScreen4Chain);
+router.get("/screen4/drift-insider", ctrl.listScreen4DriftInsider);
+router.get("/screen4/security-status", ctrl.getScreen4SecurityStatus);
+// B7: Generate 30-Day Pilot Report (days=30|37)
+router.get("/screen4/pilot-report", ctrl.getScreen4PilotReport);
+router.post("/screen4/pilot-report", ctrl.getScreen4PilotReport);
+
 module.exports = router;
