@@ -105,6 +105,74 @@ async function getUser(id) {
   return formatUser(user);
 }
 
+function dealershipNameFromBody(body = {}) {
+  return String(
+    body.dealership || body.dealershipName || body.dealership_name || ""
+  ).trim();
+}
+
+async function resolveRegisterDealership({ role, dealershipId, dealershipName }) {
+  if (role === "Super Admin") return null;
+
+  if (dealershipId) {
+    const store = await Dealership.findById(String(dealershipId).trim());
+    if (!store) throw new AppError("Dealership not found", 404);
+    return store.id;
+  }
+
+  if (!dealershipName) {
+    if (role === "Salesperson") {
+      throw new AppError("Select a dealership", 400);
+    }
+    return null;
+  }
+
+  const existing = await Dealership.findByName(dealershipName);
+  if (existing) return existing.id;
+
+  // Salesperson joins an existing rooftop. Other roles may register a new store name.
+  if (role === "Salesperson") {
+    throw new AppError("Dealership not found", 404);
+  }
+
+  const created = await Dealership.create({
+    name: dealershipName,
+    status: "Active",
+  });
+  return created.id;
+}
+
+/**
+ * Public self-register (no login token).
+ */
+async function registerUser(body = {}) {
+  const role = String(body.role || "").trim();
+  if (!role || !ROLES.includes(role) || role === "Super Admin") {
+    throw new AppError("This role cannot register", 400);
+  }
+
+  const dealershipId = await resolveRegisterDealership({
+    role,
+    dealershipId: body.dealershipId || null,
+    dealershipName: dealershipNameFromBody(body),
+  });
+
+  const user = await createUser({
+    name: body.name,
+    email: body.email,
+    password: body.password,
+    role,
+    dealershipId,
+    phone: body.phone || null,
+    status: "Active",
+  });
+
+  return {
+    user,
+    message: "Account created. Sign in with your email and password.",
+  };
+}
+
 async function createUser(body) {
   validateUserPayload(body, { requirePassword: true });
 
@@ -234,6 +302,7 @@ module.exports = {
   listUsers,
   getUser,
   createUser,
+  registerUser,
   updateUser,
   deleteUser,
   formatUser,

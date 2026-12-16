@@ -4,10 +4,13 @@ const { authMiddleware, requireSuperAdmin } = require("../middleware/authMiddlew
 
 const router = express.Router();
 
+// Register is public (no login). Dropdown needs id + name only via this list.
+// All other dealership admin routes stay Super Admin + token.
+router.get("/options", dealershipController.options);
+
 router.use(authMiddleware, requireSuperAdmin);
 
 router.get("/", dealershipController.list);
-router.get("/options", dealershipController.options);
 router.post("/", dealershipController.create);
 router.get("/:id", dealershipController.getOne);
 router.put("/:id", dealershipController.update);

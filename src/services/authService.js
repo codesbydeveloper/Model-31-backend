@@ -48,8 +48,16 @@ async function login({ email, password }) {
     throw new AppError("Invalid email or password", 401);
   }
 
-  if (user.status !== "Active") {
-    throw new AppError("Account is not active", 401);
+  const accountStatus = String(user.status || "").trim();
+  if (accountStatus !== "Active") {
+    const normalized = accountStatus.toLowerCase();
+    const message =
+      normalized === "suspended"
+        ? "Account is suspended"
+        : normalized === "inactive"
+          ? "Account is inactive"
+          : "Account is not active";
+    throw new AppError(message, 401, { status: accountStatus || "Unknown" });
   }
 
   await User.touchLastActive(user.id);
