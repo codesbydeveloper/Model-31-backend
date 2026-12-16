@@ -591,6 +591,15 @@ async function getEmailAi(req, res, next) {
   }
 }
 
+async function setEmailAiEnabled(req, res, next) {
+  try {
+    const data = await emailAiService.setEmailAiEnabled(req.dealershipId, req.body || {});
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function onboardEmailOnly(req, res, next) {
   try {
     const data = await emailAiService.onboardEmailOnly(req.dealershipId, req.body || {});
@@ -767,6 +776,7 @@ module.exports = {
   disconnectSmsAccount,
   deleteSmsAccount,
   getEmailAi,
+  setEmailAiEnabled,
   onboardEmailOnly,
   testBrainTurn,
 };

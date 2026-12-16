@@ -108,6 +108,7 @@ router.get("/reports/summary", ctrl.getReports);
 router.put("/settings", ctrl.saveSettings);
 
 router.get("/email-ai", ctrl.getEmailAi);
+router.put("/email-ai", ctrl.setEmailAiEnabled);
 router.post("/onboard-email-only", ctrl.onboardEmailOnly);
 
 router.put("/sms-account", ctrl.saveSmsAccount);

@@ -155,6 +155,52 @@ async function getEmailAi(dealershipId) {
   };
 }
 
+function readEmailAiEnabled(body = {}) {
+  const raw =
+    body.emailAiEnabled !== undefined
+      ? body.emailAiEnabled
+      : body.email_ai_enabled !== undefined
+        ? body.email_ai_enabled
+        : body.enabled;
+  if (raw === true || raw === 1 || raw === "1" || String(raw).toLowerCase() === "true") {
+    return true;
+  }
+  if (raw === false || raw === 0 || raw === "0" || String(raw).toLowerCase() === "false") {
+    return false;
+  }
+  return null;
+}
+
+async function setEmailAiEnabled(dealershipId, body = {}) {
+  const current = await loadDealer(dealershipId);
+  if (!current) throw new AppError("Dealership not found", 404);
+
+  const enabled = readEmailAiEnabled(body);
+  if (enabled == null) {
+    throw new AppError("emailAiEnabled must be true or false", 400);
+  }
+
+  const inboundEmail = cleanInboundEmail(current.inbound_email) || inboundAddress(current.id);
+  const serviceInboundEmail =
+    cleanInboundEmail(current.service_inbound_email) || serviceInboundAddress(current.id);
+
+  await pool.query(
+    `UPDATE dealerships
+     SET email_ai_enabled = ?,
+         inbound_email = COALESCE(NULLIF(inbound_email, ''), ?),
+         service_inbound_email = COALESCE(NULLIF(service_inbound_email, ''), ?),
+         signup_at = COALESCE(signup_at, UTC_TIMESTAMP())
+     WHERE id = ?`,
+    [enabled ? 1 : 0, inboundEmail, serviceInboundEmail, current.id]
+  );
+
+  const saved = await getEmailAi(dealershipId);
+  return {
+    ...saved,
+    message: enabled ? "Email AI is on." : "Email AI is off.",
+  };
+}
+
 async function onboardEmailOnly(dealershipId, body = {}) {
   const current = await loadDealer(dealershipId);
   if (!current) throw new AppError("Dealership not found", 404);
@@ -238,6 +284,7 @@ async function onboardEmailOnly(dealershipId, body = {}) {
 
 module.exports = {
   getEmailAi,
+  setEmailAiEnabled,
   onboardEmailOnly,
   inboundAddress,
   serviceInboundAddress,
