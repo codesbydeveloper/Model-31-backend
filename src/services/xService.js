@@ -7,6 +7,7 @@ const {
   formatInventoryList,
   finishSalesReply,
 } = require("../utils/aiSalesTalk");
+const { isAiPaused } = require("./aiAuthorizationService");
 
 const LOW_INTENT = new Set([
   "nice",
@@ -372,6 +373,7 @@ async function checkDMs(firstRun) {
 }
 
 async function checkX() {
+  if (await isAiPaused()) return;
   if (!process.env.X_API_KEY || !process.env.X_ACCESS_TOKEN) return;
   try {
     const firstRun = await isFirstRun();

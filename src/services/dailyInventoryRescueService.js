@@ -19,6 +19,7 @@ const { guardAiReply } = require("./model31ComplianceGuard");
 const { processConversationalTurn } = require("./brain/model31BrainService");
 const collisionGuardService = require("./collisionGuardService");
 const { isDealerFeedHealthy } = require("./vanishedVinBillingEngine");
+const { isAiPaused } = require("./aiAuthorizationService");
 
 const AGED_DAYS_THRESHOLD = 30;
 const BUYER_COOLDOWN_DAYS = 14;
@@ -496,6 +497,10 @@ async function runDailyInventoryRescueCron({
   skipFeedCheck = false,
   skipQuietHours = false,
 } = {}) {
+  if (await isAiPaused()) {
+    return { ran: false, reason: "AI_AUTOMATION_PAUSED", sent: 0 };
+  }
+
   if (!force) {
     if (!isEyesCronHour(now)) {
       return { ran: false, reason: "NOT_10AM_ET", sent: 0 };

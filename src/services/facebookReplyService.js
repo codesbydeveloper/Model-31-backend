@@ -6,6 +6,7 @@ const {
   formatInventoryList,
   finishSalesReply,
 } = require("../utils/aiSalesTalk");
+const { isAiPaused } = require("./aiAuthorizationService");
 
 const LOW_INTENT = new Set([
   "nice",
@@ -399,6 +400,8 @@ async function handleDirectMessage({ senderId, senderName, text }) {
     });
   }
 
+  if (await isAiPaused()) return;
+
   const [inventory, chat] = await Promise.all([
     loadInventoryLines(await dealershipIdForPage()),
     recentChatLines(senderId),
@@ -426,6 +429,8 @@ async function handleComment({ commentId, message, fromId, fromName }) {
     lastMessage: message || "",
   });
   if (!thread) return;
+
+  if (await isAiPaused()) return;
 
   try {
     await replyToCommentPublicly(commentId, publicReply(message, lowIntent));
@@ -534,6 +539,7 @@ async function handleInstagramDirectMessage({ senderId, senderName, text }) {
       });
     }
 
+    if (await isAiPaused()) return;
     const reply = await instagramReplyText(text, phone, vehicle);
     await sendInstagramMessage(senderId, reply);
   } catch (err) {
@@ -544,6 +550,7 @@ async function handleInstagramDirectMessage({ senderId, senderName, text }) {
 async function handleInstagramComment({ commentId, text, username }) {
   console.log("Instagram comment:", username || "", text);
   try {
+    if (await isAiPaused()) return;
     const reply = await instagramReplyText(text);
     await replyInstagramComment(commentId, reply);
   } catch (err) {
@@ -681,6 +688,7 @@ async function handleWhatsAppMessage({ messageId, from, text, name }) {
       });
     }
 
+    if (await isAiPaused()) return;
     const inventory = await loadInventoryLines(await dealershipIdForPage());
     const reply = await finishSalesReply(
       (await aiFacebookReply({

@@ -14,6 +14,7 @@ const {
 } = require("./appointmentTimeService");
 const { recordOutcome } = require("./brain/outcomeFeedbackService");
 const { HERE_ARRIVAL_LOCK_TEXT } = require("./hereArrivalLock");
+const { isAiPaused } = require("./aiAuthorizationService");
 
 const MS_HOUR = 60 * 60 * 1000;
 const WINDOW_MS = 15 * 60 * 1000; // ±15 min around target so 5-min cron doesn't miss
@@ -92,6 +93,7 @@ async function isOptedOut(dealershipId, phone) {
 
 async function sendBuyerSms({ account, leadId, phone, body, path }) {
   if (!account || !phone || !body) return { sent: false, reason: "missing" };
+  if (await isAiPaused()) return { sent: false, reason: "AI_AUTOMATION_PAUSED" };
   if (await isOptedOut(account.dealershipId, phone)) {
     return { sent: false, reason: "opted_out" };
   }
@@ -258,7 +260,11 @@ async function runAppointmentReminderTick(now = new Date()) {
           if (result.sent) {
             await markColumn(row.id, "reminder_24h_sent_at");
             sent24 += 1;
-          } else if (result.reason === "quiet_hours" || result.reason === "tcpa_blocked") {
+          } else if (
+            result.reason === "quiet_hours" ||
+            result.reason === "tcpa_blocked" ||
+            result.reason === "AI_AUTOMATION_PAUSED"
+          ) {
             // leave unset to retry next tick
           } else {
             await markColumn(row.id, "reminder_24h_sent_at"); // avoid infinite retry on opt-out/missing phone
@@ -284,7 +290,11 @@ async function runAppointmentReminderTick(now = new Date()) {
           if (result.sent) {
             await markColumn(row.id, "reminder_2h_sent_at");
             sent2 += 1;
-          } else if (result.reason === "quiet_hours" || result.reason === "tcpa_blocked") {
+          } else if (
+            result.reason === "quiet_hours" ||
+            result.reason === "tcpa_blocked" ||
+            result.reason === "AI_AUTOMATION_PAUSED"
+          ) {
             // retry
           } else {
             await markColumn(row.id, "reminder_2h_sent_at");
@@ -308,7 +318,7 @@ async function runAppointmentReminderTick(now = new Date()) {
           body,
           path: "appt_noshow_recovery",
         });
-        if (result.sent || !["quiet_hours", "tcpa_blocked"].includes(result.reason)) {
+        if (result.sent || !["quiet_hours", "tcpa_blocked", "AI_AUTOMATION_PAUSED"].includes(result.reason)) {
           await pool.query(
             `UPDATE appointments
              SET noshow_sent_at = UTC_TIMESTAMP(),

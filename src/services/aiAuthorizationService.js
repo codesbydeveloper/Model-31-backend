@@ -46,6 +46,16 @@ async function isAiPaused() {
   return Boolean(Number(rows[0].enabled));
 }
 
+function readPausedFlag(value) {
+  if (value === true || value === 1 || value === "1" || String(value).toLowerCase() === "true") {
+    return true;
+  }
+  if (value === false || value === 0 || value === "0" || String(value).toLowerCase() === "false") {
+    return false;
+  }
+  return null;
+}
+
 async function getAiControl() {
   const paused = await isAiPaused();
   return {
@@ -53,6 +63,8 @@ async function getAiControl() {
     paused,
     active: !paused,
     statusLabel: paused ? "AI paused" : "AI active",
+    scope: "platform",
+    roles: ["Super Admin", "Dealership Admin"],
   };
 }
 
@@ -322,6 +334,7 @@ module.exports = {
   isAiPaused,
   getAiControl,
   setAiPaused,
+  readPausedFlag,
   authorizeAiAction,
   LOCK_TTL_MINUTES,
 };

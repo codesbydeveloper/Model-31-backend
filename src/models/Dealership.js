@@ -1,5 +1,6 @@
 const { randomUUID } = require("crypto");
 const pool = require("../config/database");
+const { inboundAddress, serviceInboundAddress } = require("../services/emailAiService");
 
 function mapRow(row) {
   if (!row) return null;
@@ -123,8 +124,8 @@ async function create(data) {
   const id = data.id || `dlr_${randomUUID().slice(0, 8)}`;
   await pool.query(
     `INSERT INTO dealerships
-      (id, name, address, city, state, zip_code, phone, website, brands, timezone, status, crm_status, social_status, active_leads)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, name, address, city, state, zip_code, phone, website, brands, timezone, status, crm_status, social_status, active_leads, email_ai_enabled, inbound_email, service_inbound_email)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
     [
       id,
       data.name,
@@ -140,6 +141,8 @@ async function create(data) {
       data.crmStatus || "Disconnected",
       data.socialStatus || "Disconnected",
       data.activeLeads || 0,
+      inboundAddress(id),
+      serviceInboundAddress(id),
     ]
   );
   return findById(id);

@@ -1,4 +1,6 @@
 const securityPortalService = require("../services/securityPortalService");
+const { readPausedFlag } = require("../services/aiAuthorizationService");
+const AppError = require("../utils/AppError");
 const { success } = require("../utils/response");
 
 async function listQuarantine(req, res, next) {
@@ -75,12 +77,16 @@ async function getAiControl(req, res, next) {
 
 async function setAiControl(req, res, next) {
   try {
-    const paused =
-      req.body?.paused !== undefined
-        ? Boolean(req.body.paused)
-        : req.body?.active !== undefined
-          ? !Boolean(req.body.active)
-          : true;
+    let paused = true;
+    if (req.body?.paused !== undefined) {
+      paused = readPausedFlag(req.body.paused);
+    } else if (req.body?.active !== undefined) {
+      const active = readPausedFlag(req.body.active);
+      paused = active == null ? null : !active;
+    }
+    if (paused == null) {
+      throw new AppError("paused must be true or false", 400);
+    }
     const data = await securityPortalService.setAiPaused(
       paused,
       req.user?.name || req.user?.email || "admin"

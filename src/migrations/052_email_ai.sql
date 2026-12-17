@@ -23,7 +23,7 @@ SET @sql := (
       WHERE TABLE_SCHEMA = @db AND TABLE_NAME = 'dealerships' AND COLUMN_NAME = 'email_ai_enabled'
     ),
     'SELECT 1',
-    'ALTER TABLE dealerships ADD COLUMN email_ai_enabled TINYINT(1) NOT NULL DEFAULT 0 AFTER plan_type'
+    'ALTER TABLE dealerships ADD COLUMN email_ai_enabled TINYINT(1) NOT NULL DEFAULT 1 AFTER plan_type'
   )
 );
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;

@@ -267,7 +267,8 @@ async function ensureIntakeEmails(dealershipId, current) {
   await pool.query(
     `UPDATE dealerships
      SET inbound_email = COALESCE(NULLIF(TRIM(inbound_email), ''), ?),
-         service_inbound_email = COALESCE(NULLIF(TRIM(service_inbound_email), ''), ?)
+         service_inbound_email = COALESCE(NULLIF(TRIM(service_inbound_email), ''), ?),
+         email_ai_enabled = 1
      WHERE id = ?`,
     [intake, service, dealershipId]
   );
@@ -544,9 +545,11 @@ async function saveSmsAccount(dealershipId, body) {
     throw new AppError("Legal dealership name must be 191 characters or less", 400);
   }
   const smsA2pStatus = readA2pStatus(body, current);
+  const hadInboundEmail = Boolean(cleanInboundEmail(current.inbound_email));
   const intakeEmail = cleanInboundEmail(current.inbound_email) || inboundAddress(dealershipId);
   const serviceEmail =
     cleanInboundEmail(current.service_inbound_email) || serviceInboundAddress(dealershipId);
+  const emailAiEnabled = hadInboundEmail ? (Number(current.email_ai_enabled) ? 1 : 0) : 1;
 
   await pool.query(
     `UPDATE dealerships
@@ -560,6 +563,7 @@ async function saveSmsAccount(dealershipId, body) {
          crm_adf_email = ?,
          inbound_email = COALESCE(NULLIF(TRIM(inbound_email), ''), ?),
          service_inbound_email = COALESCE(NULLIF(TRIM(service_inbound_email), ''), ?),
+         email_ai_enabled = ?,
          sms_profile_id = ?,
          sms_status = 'CONNECTED',
          plan_type = 'full',
@@ -578,6 +582,7 @@ async function saveSmsAccount(dealershipId, body) {
       crmAdfEmail || null,
       intakeEmail,
       serviceEmail,
+      emailAiEnabled,
       carrierProfileId,
       timezone,
       legalName || null,

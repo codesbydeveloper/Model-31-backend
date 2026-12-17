@@ -5,6 +5,7 @@ const { sendSms } = require("./smsCarrierService");
 const { sendTextEmail } = require("./postmarkService");
 const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 const { withFirstSmsIntro, markFirstSmsSent } = require("./firstSmsService");
+const { isAiPaused } = require("./aiAuthorizationService");
 
 function messageFor(row) {
   const who = row.customer_name ? `Hi ${row.customer_name}, ` : "";
@@ -64,6 +65,7 @@ async function sendOne(row) {
 }
 
 async function processServiceOutreach() {
+  if (await isAiPaused()) return;
   const [rows] = await pool.query(
     `SELECT s.id, s.dealership_id, s.customer_name, s.phone, s.email, s.vehicle,
             d.id AS dealer_id, d.name AS dealer_name, d.plan_type, d.timezone, d.sms_status, d.sms_provider,

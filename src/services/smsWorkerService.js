@@ -31,6 +31,7 @@ const {
   gateInboundEvent,
   auditSuccessfulTurn,
 } = require("./m31IntegrityService");
+const { isAiPaused } = require("./aiAuthorizationService");
 
 let running = false;
 
@@ -69,6 +70,11 @@ async function claimNext() {
   if (!result.affectedRows) return null;
   const [full] = await pool.query(`SELECT * FROM sms_messages WHERE id = ? LIMIT 1`, [rows[0].id]);
   return full[0] || null;
+}
+
+async function holdForAiPause(message) {
+  const sendAfter = formatUtcSql(new Date(Date.now() + 2 * 60 * 1000));
+  await mark(message.id, "held", "AI automation is paused", sendAfter);
 }
 
 async function mark(id, status, lastError = null, sendAfter = null) {
@@ -294,6 +300,10 @@ async function processOne() {
     // Screen 3 / STEP 2 pillar 3: old-leads CSV outreach through Brain (paced 2/sec + TCPA).
     const { isCsvOutreachMessage } = require("./csvLeadOutreachService");
     if (isCsvOutreachMessage(message)) {
+      if (await isAiPaused()) {
+        await holdForAiPause(message);
+        return true;
+      }
       if (await isOptedOut(account.dealershipId, message.from_number)) {
         await mark(message.id, "skipped", "Customer texted STOP");
         return true;
@@ -460,6 +470,11 @@ async function processOne() {
 
     if (keyword === "HERE") {
       const arrival = await handleHereArrival({ message, account });
+      if (await isAiPaused()) {
+        await mark(message.id, "skipped", "AI automation is paused");
+        console.log(`[HERE] Arrival saved for ${message.id}; AI buyer reply paused.`);
+        return true;
+      }
       const hereSend = await sendAndRecord(message, account, arrival.johnReply, {
         path: "sms_here_reply",
       });
@@ -477,6 +492,10 @@ async function processOne() {
     }
 
     if (keyword === "INFO" || keyword === "VIP") {
+      if (await isAiPaused()) {
+        await holdForAiPause(message);
+        return true;
+      }
       const billboard = await handleBillboardSms({ message, account });
       if (billboard?.handled) {
         const billboardSend = await sendAndRecord(message, account, billboard.reply, {
@@ -539,6 +558,11 @@ async function processOne() {
           leadVehicle,
         });
         if (redirect?.handled && redirect.reply) {
+          if (await isAiPaused()) {
+            await mark(message.id, "skipped", "AI automation is paused");
+            console.log(`[AI-REDIRECT] Handoff saved for ${message.id}; AI buyer reply paused.`);
+            return true;
+          }
           const redirectSend = await sendAndRecord(message, account, redirect.reply, {
             path: "sms_ai_redirect",
             applyPriceCompliance: Number(redirect.turn) === 2 || Number(redirect.turn) === 3,
@@ -594,6 +618,12 @@ async function processOne() {
         console.log(`[SMS] Skipped AI reply for ${message.id}: ${gate.reason}.`);
         return true;
       }
+    }
+
+    if (await isAiPaused()) {
+      await holdForAiPause(message);
+      console.log(`[SMS] Held AI reply for ${message.id}: AI automation is paused.`);
+      return true;
     }
 
     // STEP 7: Service → sales — buyer reply after trade-in offer → alert Sales Manager.

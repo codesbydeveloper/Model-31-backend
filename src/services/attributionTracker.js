@@ -15,6 +15,7 @@ const {
 } = require("./tcpaConsentGuard");
 const { isQuietHours } = require("../utils/dealerClock");
 const Conversation = require("../models/Conversation");
+const { isAiPaused } = require("./aiAuthorizationService");
 
 /** Client STEP 1 names: sms_here_checkin + post_visit_sms_confirmed (stored as-is). */
 const VISIT_TYPES = {
@@ -251,6 +252,10 @@ async function runPostVisitCheckInCron({
   now = new Date(),
   dryRun = false,
 } = {}) {
+  if (await isAiPaused()) {
+    return { sent: 0, skipped: 0, paused: true, reason: "AI_AUTOMATION_PAUSED" };
+  }
+
   const [candidates] = await pool.query(
     `SELECT v.id, v.dealership_id, v.customer_phone, v.visited_at, v.visit_type
      FROM verified_showroom_visits v

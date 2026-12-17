@@ -12,6 +12,7 @@ const {
   resolveCustomerTimezone,
 } = require("./tcpaConsentGuard");
 const { isQuietHours } = require("../utils/dealerClock");
+const { isAiPaused } = require("./aiAuthorizationService");
 
 const CURIOSITY_SILENCE_HOURS = 36;
 
@@ -140,6 +141,9 @@ async function runCuriosityCheckInCron({
   dryRun = false,
   dealershipId = null,
 } = {}) {
+  if (await isAiPaused()) {
+    return { sent: 0, skipped: 0, paused: true, reason: "AI_AUTOMATION_PAUSED" };
+  }
   const candidates = await listCuriosityCandidates({ now, dealershipId });
   let sent = 0;
   let skipped = 0;

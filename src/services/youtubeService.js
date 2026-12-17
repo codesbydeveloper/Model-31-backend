@@ -7,6 +7,7 @@ const {
 } = require("../utils/aiSalesTalk");
 
 const CHANNEL_ID = process.env.YOUTUBE_CHANNEL_ID;
+const { isAiPaused } = require("./aiAuthorizationService");
 
 function youtubeClient() {
   const oauth2 = new google.auth.OAuth2(
@@ -90,6 +91,7 @@ async function markReplied(commentId) {
 }
 
 async function checkYouTubeComments() {
+  if (await isAiPaused()) return;
   if (!process.env.YOUTUBE_REFRESH_TOKEN || !CHANNEL_ID) return;
   try {
     const youtube = youtubeClient();

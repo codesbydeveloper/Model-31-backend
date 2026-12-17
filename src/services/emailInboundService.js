@@ -685,6 +685,14 @@ async function answerQuestion(dealer, mail, fields, options = {}) {
     }
   }
 
+  if (await isAiPaused()) {
+    return result("ai_paused", {
+      leadId,
+      replySent: false,
+      message: "AI automation is paused",
+    });
+  }
+
   let booking = null;
   if (wantsAppointment(mail, fields)) {
     try {
@@ -921,9 +929,6 @@ async function handleEmailWebhook(req) {
         actor: "email_webhook",
         metadata: { subject: mail.subject || "" },
       });
-    }
-    if ((await isAiPaused()) && String(mail.text || "").includes("?")) {
-      return result("ai_paused", { message: "AI automation is paused" });
     }
     return await processPlain(dealer, { ...mail, text: inspected.text || mail.text });
   } catch (err) {

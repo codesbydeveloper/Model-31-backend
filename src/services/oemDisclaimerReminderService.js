@@ -55,6 +55,8 @@ function toAccount(row) {
  * Hourly tick: on the 1st at 9am dealer-local, send once per calendar month.
  */
 async function runOemDisclaimerReminderTick(now = new Date()) {
+  const { isAiPaused } = require("./aiAuthorizationService");
+  if (await isAiPaused()) return { sent: 0, skipped: 0, paused: true };
   const dealers = await loadConnectedDealers();
   let sent = 0;
   let skipped = 0;

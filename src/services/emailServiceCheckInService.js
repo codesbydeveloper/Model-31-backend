@@ -17,6 +17,7 @@ const {
   recordServiceOfferThread,
 } = require("./serviceToSalesService");
 const { processConversationalTurn } = require("./brain/model31BrainService");
+const { isAiPaused } = require("./aiAuthorizationService");
 
 async function extractCheckIn(mail, askModel) {
   if (mail?.text && /<adf|<prospect|<customer/i.test(mail.text)) {
@@ -132,6 +133,10 @@ async function processServiceCheckIn(dealer, mail, askModel) {
     });
   } catch (err) {
     console.error("[SERVICE→SALES] Thread log failed:", err.message);
+  }
+
+  if (await isAiPaused()) {
+    return { action: "ai_paused", leadId: lead.id, sent: false, message: "AI automation is paused" };
   }
 
   const text = await buildTradeInOffer({ dealer, lead, fields });
