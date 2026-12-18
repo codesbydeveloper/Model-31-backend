@@ -2,6 +2,7 @@ const dealershipPortalService = require("../services/dealershipPortalService");
 const smsAccountService = require("../services/smsAccountService");
 const bdcLeadManagerService = require("../services/bdcLeadManagerService");
 const emailAiService = require("../services/emailAiService");
+const voiceSettingsService = require("../services/voiceSettingsService");
 const AppError = require("../utils/AppError");
 const { success, error } = require("../utils/response");
 
@@ -582,6 +583,27 @@ async function disconnectSmsAccount(req, res, next) {
   }
 }
 
+async function getVoiceSettings(req, res, next) {
+  try {
+    const data = await voiceSettingsService.getVoiceSettings(req.dealershipId);
+    return success(res, { ...data, ...readOnlyFlags(req) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function saveVoiceSettings(req, res, next) {
+  try {
+    const data = await voiceSettingsService.saveVoiceSettings(
+      req.dealershipId,
+      req.body || {}
+    );
+    return success(res, { message: "Voice settings saved", ...data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function getEmailAi(req, res, next) {
   try {
     const data = await emailAiService.getEmailAi(req.dealershipId);
@@ -775,6 +797,8 @@ module.exports = {
   connectSmsAccount,
   disconnectSmsAccount,
   deleteSmsAccount,
+  getVoiceSettings,
+  saveVoiceSettings,
   getEmailAi,
   setEmailAiEnabled,
   onboardEmailOnly,

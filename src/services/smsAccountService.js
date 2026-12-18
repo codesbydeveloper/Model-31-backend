@@ -7,6 +7,7 @@ const {
   canonicalProvider,
   publicWebhookUrl,
   registerInboundWebhook,
+  registerTwilioVoice,
   sendSms,
 } = require("./smsCarrierService");
 const { syncDealershipA2pStatus } = require("./smsA2pSyncService");
@@ -611,6 +612,33 @@ async function saveSmsAccount(dealershipId, body) {
     );
   }
 
+  if (providerType === "Twilio") {
+    let voiceToken = plainToken;
+    if (!voiceToken && saved.sms_auth_token) {
+      try {
+        voiceToken = decryptToken(saved.sms_auth_token);
+      } catch (err) {
+        voiceToken = null;
+      }
+    }
+    if (voiceToken) {
+      const voice = await registerTwilioVoice({
+        accountSid,
+        authToken: voiceToken,
+        phoneNumber,
+      });
+      webhook = {
+        ...webhook,
+        voiceWebhookRegistered: Boolean(voice.webhookRegistered),
+        voiceWebhookUrl: voice.webhookUrl,
+        webhookMessage: `${webhook.webhookMessage} ${voice.webhookMessage}`.trim(),
+      };
+      console.log(
+        `[VOICE] ${saved.name}: Voice URL ${voice.webhookRegistered ? "registered" : "not registered"}. ${voice.webhookMessage}`
+      );
+    }
+  }
+
   const alert = await sendConnectTest(saved, plainToken);
 
   return publicAccount(saved, { ...webhook, ...alert });
@@ -651,9 +679,30 @@ async function connectSmsAccount(dealershipId) {
   );
   const saved = await loadRow(dealershipId);
   const alert = await sendConnectTest(saved);
+  let voice = {};
+  if (String(saved.sms_provider || "") === "Twilio" && saved.sms_auth_token) {
+    try {
+      const registered = await registerTwilioVoice({
+        accountSid: saved.sms_account_sid,
+        authToken: decryptToken(saved.sms_auth_token),
+        phoneNumber: saved.sms_phone_number,
+      });
+      voice = {
+        voiceWebhookRegistered: Boolean(registered.webhookRegistered),
+        voiceWebhookUrl: registered.webhookUrl,
+        webhookMessage: registered.webhookMessage,
+      };
+    } catch (err) {
+      voice = {
+        voiceWebhookRegistered: false,
+        webhookMessage: "Twilio voice webhook could not be set.",
+      };
+    }
+  }
   return publicAccount(saved, {
     message: "Text account connected.",
     ...alert,
+    ...voice,
   });
 }
 

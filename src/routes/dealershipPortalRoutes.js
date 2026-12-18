@@ -16,6 +16,7 @@ router.use(authMiddleware);
 // ---------------------------------------------------------------------------
 router.get("/settings", requireDealershipRead, ctrl.getSettings);
 router.get("/sms-account", requireDealershipRead, ctrl.getSmsAccount);
+router.get("/voice-settings", requireDealershipRead, ctrl.getVoiceSettings);
 router.get("/crm/hub", requireDealershipRead, ctrl.getCrmHub);
 router.get("/crm/csv-hub", requireDealershipRead, ctrl.getCrmHub);
 router.get("/crm/leads/sample", requireDealershipRead, ctrl.downloadSampleLeadsCsv);
@@ -106,6 +107,7 @@ router.get("/ai-content/:id", ctrl.getAiContent);
 router.get("/reports/summary", ctrl.getReports);
 
 router.put("/settings", ctrl.saveSettings);
+router.put("/voice-settings", ctrl.saveVoiceSettings);
 
 router.get("/email-ai", ctrl.getEmailAi);
 router.put("/email-ai", ctrl.setEmailAiEnabled);

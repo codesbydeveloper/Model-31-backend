@@ -251,6 +251,7 @@ async function callLlm({
   buyerPath,
   vehicleInterest,
   behavioralPromptBlock = "",
+  channel = "sms",
 }) {
   const apiKey = String(process.env.OPENAI_API_KEY || "").trim();
   if (!apiKey) {
@@ -284,7 +285,10 @@ async function callLlm({
               priceRules +
               SMS_SALES_PATH +
               " Prefer the MATCHED INVENTORY list when answering availability. " +
-              "Write a natural SMS reply in plain text. Do not mention AI.\n\n" +
+              (String(channel).toLowerCase() === "voice"
+                ? "Write a short spoken reply in one or two sentences. Use only the matched inventory facts. Never invent a car, trim, or price. No lists, links, or emoji. Do not mention AI. "
+                : "Write a natural SMS reply in plain text. Do not mention AI. ") +
+              "\n\n" +
               (behavioralPromptBlock || ""),
           },
           {
@@ -434,6 +438,7 @@ async function processConversationalTurn({
     buyerPath,
     vehicleInterest: interest,
     behavioralPromptBlock: behavioral.promptBlock,
+    channel,
   });
 
   const replyCap = Math.max(120, Number(maxReplyLen) || 320);

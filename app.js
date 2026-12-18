@@ -50,6 +50,14 @@ const { startModel31Jobs } = require("./src/jobs/model31Jobs");
 const { startSmsJob } = require("./src/jobs/smsJob");
 const { handleSmsWebhook } = require("./src/services/smsInboundService");
 const { handleEmailWebhook } = require("./src/services/emailInboundService");
+const {
+  handleIncoming: handleVoiceIncoming,
+  handleTurnWebhook: handleVoiceTurn,
+  handleStatus: handleVoiceStatus,
+  handleDialResultWebhook: handleVoiceDialResult,
+  handleWhisper: handleVoiceWhisper,
+  handleRecording: handleVoiceRecording,
+} = require("./src/services/voiceInboundService");
 const { startEmailInboundJob } = require("./src/jobs/emailInboundJob");
 const { startYouTubeJob } = require("./src/jobs/youtubeJob");
 const { startXJob } = require("./src/jobs/xJob");
@@ -140,6 +148,30 @@ app.post("/webhook/sms", (req, res) => {
       res.status(500).type("text/plain").send("SMS webhook failed");
     });
 });
+function sendVoiceWebhook(handler, failLabel) {
+  return (req, res) => {
+    handler(req)
+      .then((result) => {
+        res.status(result.status).type(result.type).send(result.body);
+      })
+      .catch((err) => {
+        console.error(`[VOICE] ${failLabel} webhook failed:`, err.message);
+        res.status(500).type("text/plain").send("Voice webhook failed");
+      });
+  };
+}
+app.post("/webhook/voice/:carrier/incoming", sendVoiceWebhook(handleVoiceIncoming, "Incoming"));
+app.get("/webhook/voice/:carrier/incoming", sendVoiceWebhook(handleVoiceIncoming, "Incoming"));
+app.post("/webhook/voice/:carrier/turn", sendVoiceWebhook(handleVoiceTurn, "Turn"));
+app.get("/webhook/voice/:carrier/turn", sendVoiceWebhook(handleVoiceTurn, "Turn"));
+app.post("/webhook/voice/:carrier/status", sendVoiceWebhook(handleVoiceStatus, "Status"));
+app.get("/webhook/voice/:carrier/status", sendVoiceWebhook(handleVoiceStatus, "Status"));
+app.post("/webhook/voice/:carrier/dial-result", sendVoiceWebhook(handleVoiceDialResult, "Dial result"));
+app.get("/webhook/voice/:carrier/dial-result", sendVoiceWebhook(handleVoiceDialResult, "Dial result"));
+app.post("/webhook/voice/:carrier/whisper", sendVoiceWebhook(handleVoiceWhisper, "Whisper"));
+app.get("/webhook/voice/:carrier/whisper", sendVoiceWebhook(handleVoiceWhisper, "Whisper"));
+app.post("/webhook/voice/:carrier/recording", sendVoiceWebhook(handleVoiceRecording, "Recording"));
+app.get("/webhook/voice/:carrier/recording", sendVoiceWebhook(handleVoiceRecording, "Recording"));
 app.post("/api/marketing/meta/webhook", (req, res) => {
   res.sendStatus(200);
   handleWebhookPayload(req.body).catch((err) => {

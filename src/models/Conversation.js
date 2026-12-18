@@ -46,6 +46,12 @@ function buildCopyNote(row, extras = {}) {
     `Channel: ${ch.channelBadge}`,
     `Last message: ${row.last_message || extras.lastMessage || "-"}`,
   ];
+  const duration = extras.voiceDuration ?? row.last_call_duration;
+  const summary = String(extras.voiceSummary || row.last_call_summary || "").trim();
+  if (duration != null && duration !== "") {
+    lines.push(`Call duration: ${Number(duration) || 0}s`);
+  }
+  if (summary) lines.push(`Call summary: ${summary}`);
   return lines.join("\n");
 }
 
@@ -110,7 +116,16 @@ function mapThread(row) {
     copyNote: buildCopyNote(row, {
       channel: channelInfo.channel,
       buyerTier: buyer.buyerTier,
+      voiceDuration: row.last_call_duration,
+      voiceSummary: row.last_call_summary,
     }),
+    voiceDuration: row.last_call_duration != null ? Number(row.last_call_duration) : null,
+    voiceSummary: row.last_call_summary || "",
+    voiceCallId: row.last_call_id || null,
+    voiceRecordingUrl: row.last_call_recording || "",
+    voiceTranscript: row.last_call_transcript || "",
+    voiceTransferredTo: row.last_call_transferred || "",
+    voiceMissed: Boolean(Number(row.last_call_missed)),
     updatedAt: row.updated_at,
   };
 }
@@ -183,7 +198,28 @@ async function listConversationLeads(dealershipId, search = "") {
       (SELECT COUNT(*) FROM conversation_messages cm
        WHERE cm.lead_id = l.id AND LOWER(COALESCE(cm.channel, '')) IN ('email', 'mail')) AS email_count,
       (SELECT COUNT(*) FROM conversation_messages cm
-       WHERE cm.lead_id = l.id AND LOWER(COALESCE(cm.channel, '')) IN ('call', 'voice', 'phone')) AS voice_count
+       WHERE cm.lead_id = l.id AND LOWER(COALESCE(cm.channel, '')) IN ('call', 'voice', 'phone')) AS voice_count,
+      (SELECT vc.duration_seconds FROM voice_calls vc
+       WHERE vc.lead_id = l.id
+       ORDER BY COALESCE(vc.ended_at, vc.started_at, vc.created_at) DESC LIMIT 1) AS last_call_duration,
+      (SELECT vc.summary FROM voice_calls vc
+       WHERE vc.lead_id = l.id
+       ORDER BY COALESCE(vc.ended_at, vc.started_at, vc.created_at) DESC LIMIT 1) AS last_call_summary,
+      (SELECT vc.id FROM voice_calls vc
+       WHERE vc.lead_id = l.id
+       ORDER BY COALESCE(vc.ended_at, vc.started_at, vc.created_at) DESC LIMIT 1) AS last_call_id,
+      (SELECT vc.recording_url FROM voice_calls vc
+       WHERE vc.lead_id = l.id
+       ORDER BY COALESCE(vc.ended_at, vc.started_at, vc.created_at) DESC LIMIT 1) AS last_call_recording,
+      (SELECT vc.transcript FROM voice_calls vc
+       WHERE vc.lead_id = l.id
+       ORDER BY COALESCE(vc.ended_at, vc.started_at, vc.created_at) DESC LIMIT 1) AS last_call_transcript,
+      (SELECT vc.transferred_to FROM voice_calls vc
+       WHERE vc.lead_id = l.id
+       ORDER BY COALESCE(vc.ended_at, vc.started_at, vc.created_at) DESC LIMIT 1) AS last_call_transferred,
+      (SELECT vc.missed FROM voice_calls vc
+       WHERE vc.lead_id = l.id
+       ORDER BY COALESCE(vc.ended_at, vc.started_at, vc.created_at) DESC LIMIT 1) AS last_call_missed
      FROM leads l
      LEFT JOIN users u ON u.id = l.salesperson_id
      WHERE ${where.join(" AND ")}
@@ -196,9 +232,9 @@ async function listConversationLeads(dealershipId, search = "") {
 async function createMessage({ leadId, senderType, message, channel = null }) {
   const id = `msg_${randomUUID().slice(0, 8)}`;
   const normalized = normalizeChannel(channel);
-  // Store call/voice as "call" for older rows; normalizeChannel maps both → voice on read.
+  // Voice turns are stored as channel = 'voice'. Older rows may still say 'call'.
   const stored =
-    normalized === "voice" ? "call" : normalized === "sms" || normalized === "email" ? normalized : null;
+    normalized === "voice" ? "voice" : normalized === "sms" || normalized === "email" ? normalized : null;
   await pool.query(
     `INSERT INTO conversation_messages (id, lead_id, sender_type, channel, message)
      VALUES (?, ?, ?, ?, ?)`,

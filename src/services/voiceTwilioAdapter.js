@@ -1,0 +1,145 @@
+/**
+ * STEP 4 Twilio Voice adapter.
+ * Turns engine actions into TwiML. No Brain rules live here.
+ * STEP 6: every spoken line uses Twilio's neural voice.
+ */
+const { twilioSayOpen, neuralVoice } = require("./voiceNeural");
+
+function publicVoiceBase() {
+  const fromEnv = String(process.env.VOICE_PUBLIC_WEBHOOK_URL || "").trim();
+  if (fromEnv) return fromEnv.replace(/\/$/, "");
+  const sms = process.env.SMS_PUBLIC_WEBHOOK_URL || "https://model31.raomtech.com/webhook/sms";
+  return String(sms).replace(/\/webhook\/sms\/?$/i, "") + "/webhook/voice";
+}
+
+function twilioIncomingUrl() {
+  return `${publicVoiceBase()}/twilio/incoming`;
+}
+
+function twilioTurnUrl(callId) {
+  const id = encodeURIComponent(String(callId || "").trim());
+  return `${publicVoiceBase()}/twilio/turn?callId=${id}`;
+}
+
+function twilioStatusUrl() {
+  return `${publicVoiceBase()}/twilio/status`;
+}
+
+function twilioDialResultUrl(callId) {
+  const id = encodeURIComponent(String(callId || "").trim());
+  return `${publicVoiceBase()}/twilio/dial-result?callId=${id}`;
+}
+
+function twilioWhisperUrl(callId) {
+  const id = encodeURIComponent(String(callId || "").trim());
+  return `${publicVoiceBase()}/twilio/whisper?callId=${id}`;
+}
+
+function twilioRecordingUrl(callId) {
+  const id = encodeURIComponent(String(callId || "").trim());
+  return `${publicVoiceBase()}/twilio/recording?callId=${id}`;
+}
+
+function startRecordingXml(callId) {
+  const callback = xmlEscape(twilioRecordingUrl(callId));
+  return `<Start><Recording recordingStatusCallback="${callback}" recordingStatusCallbackMethod="POST" recordingStatusCallbackEvent="completed" /></Start>`;
+}
+
+function withRecording(twiml, callId) {
+  const xml = String(twiml || "");
+  if (!callId || xml.includes("<Recording ")) return xml;
+  return xml.replace("<Response>", `<Response>${startRecordingXml(callId)}`);
+}
+
+function xmlEscape(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function sayXml(text) {
+  const spoken = String(text || "").trim();
+  if (!spoken) return "";
+  return `${twilioSayOpen()}${xmlEscape(spoken)}</Say>`;
+}
+
+function twimlDocument(inner) {
+  return `<?xml version="1.0" encoding="UTF-8"?><Response>${inner || ""}</Response>`;
+}
+
+function actionToTwiml(action, callId) {
+  const say = String(action?.say || "").trim();
+  if (action?.action === "hangup") {
+    return twimlDocument(`${sayXml(say)}<Hangup/>`);
+  }
+  if (action?.action === "staff_ring") {
+    const phones = Array.isArray(action.dialPhones) ? action.dialPhones.filter(Boolean) : [];
+    if (!phones.length) {
+      return twimlDocument(`${sayXml(say || "Thanks for calling. Goodbye.")}<Hangup/>`);
+    }
+    const timeout = Number(action.timeoutSeconds) > 0 ? Number(action.timeoutSeconds) : 25;
+    const resultUrl = xmlEscape(twilioDialResultUrl(callId));
+    const numbers = phones.map((phone) => `<Number>${xmlEscape(phone)}</Number>`).join("");
+    return twimlDocument(
+      `<Dial timeout="${timeout}" action="${resultUrl}" method="POST">${numbers}</Dial>`
+    );
+  }
+  if (action?.action === "transfer") {
+    const phones = Array.isArray(action.dialPhones) ? action.dialPhones.filter(Boolean) : [];
+    if (!phones.length) {
+      return twimlDocument(`${sayXml(say || "Thanks for calling. Goodbye.")}<Hangup/>`);
+    }
+    const timeout = Number(action.timeoutSeconds) > 0 ? Number(action.timeoutSeconds) : 15;
+    const resultUrl = xmlEscape(twilioDialResultUrl(callId));
+    const whisperUrl = xmlEscape(twilioWhisperUrl(callId));
+    const numbers = phones
+      .map((phone) => `<Number url="${whisperUrl}" method="POST">${xmlEscape(phone)}</Number>`)
+      .join("");
+    return twimlDocument(
+      `${sayXml(say)}<Dial timeout="${timeout}" action="${resultUrl}" method="POST">${numbers}</Dial>`
+    );
+  }
+  const turnUrl = xmlEscape(twilioTurnUrl(callId));
+  return twimlDocument(
+    `<Gather input="speech" action="${turnUrl}" method="POST" timeout="6" speechTimeout="auto" language="en-US" actionOnEmptyResult="true">` +
+      `${sayXml(say || "Thanks for calling. How can I help you?")}` +
+      `</Gather>` +
+      `<Redirect method="POST">${turnUrl}</Redirect>`
+  );
+}
+
+function readTwilioCall(body = {}, query = {}) {
+  return {
+    callId: String(query.callId || body.callId || body.CallSid || "").trim(),
+    from: String(body.From || body.from || "").trim(),
+    to: String(body.To || body.to || "").trim(),
+    speech: String(body.SpeechResult || body.speechResult || body.Digits || "").trim(),
+    direction: String(body.Direction || body.direction || "").trim().toLowerCase(),
+    callStatus: String(body.CallStatus || body.callStatus || "").trim().toLowerCase(),
+    dialStatus: String(body.DialCallStatus || body.dialCallStatus || "").trim().toLowerCase(),
+    durationSeconds: Number(body.CallDuration || body.Duration || body.DialCallDuration || body.RecordingDuration || 0) || 0,
+    recordingUrl: String(body.RecordingUrl || body.recordingUrl || "").trim(),
+    recordingStatus: String(body.RecordingStatus || body.recordingStatus || "").trim().toLowerCase(),
+  };
+}
+
+module.exports = {
+  publicVoiceBase,
+  twilioIncomingUrl,
+  twilioTurnUrl,
+  twilioStatusUrl,
+  twilioDialResultUrl,
+  twilioWhisperUrl,
+  twilioRecordingUrl,
+  startRecordingXml,
+  withRecording,
+  xmlEscape,
+  sayXml,
+  actionToTwiml,
+  neuralVoice,
+  readTwilioCall,
+  twimlDocument,
+};

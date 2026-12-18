@@ -384,7 +384,7 @@ async function listConversations(dealershipId, query = {}) {
   return { conversations: withAppt, threads: withAppt, search };
 }
 
-function threadExtrasFromLead(lead, messages = []) {
+function threadExtrasFromLead(lead, messages = [], voiceCall = null) {
   const last = [...messages].reverse().find((item) => item.message) || null;
   const lastChannel =
     Conversation.normalizeChannel(last?.channel) ||
@@ -405,7 +405,12 @@ function threadExtrasFromLead(lead, messages = []) {
       buyer_tier: buyerTier,
       last_message: last?.message || "",
     },
-    { channel: channelInfo.channel, buyerTier }
+    {
+      channel: channelInfo.channel,
+      buyerTier,
+      voiceDuration: voiceCall?.duration_seconds,
+      voiceSummary: voiceCall?.summary || "",
+    }
   );
   return {
     // Step 12 inbox badges
@@ -417,6 +422,14 @@ function threadExtrasFromLead(lead, messages = []) {
     channelBadge: channelInfo.channelBadge,
     channelLabel: channelInfo.channelLabel,
     copyNote,
+    voiceDuration: voiceCall?.duration_seconds != null ? Number(voiceCall.duration_seconds) : null,
+    voiceSummary: voiceCall?.summary || "",
+    voiceCallId: voiceCall?.id || null,
+    voiceRecordingUrl: voiceCall?.recording_url || "",
+    voiceTranscript: voiceCall?.transcript || "",
+    voiceTransferredTo: voiceCall?.transferred_to || "",
+    voiceMissed: Boolean(Number(voiceCall?.missed)),
+    voiceLeadId: voiceCall?.lead_id || lead.id || null,
     humanTakeover: Boolean(lead.humanTakeover),
     sourceCode: lead.sourceCode || "DEALER",
     locked: Boolean(lead.locked),
@@ -448,7 +461,9 @@ async function getConversation(dealershipId, leadId, query = {}) {
       String(item.message || "").toLowerCase().includes(needle)
     );
   }
-  const extras = threadExtrasFromLead(lead, messages);
+  const { latestVoiceCallForLead } = require("./voiceCallClose");
+  const voiceCall = await latestVoiceCallForLead(lead.id);
+  const extras = threadExtrasFromLead(lead, messages, voiceCall);
   // STEP 6 FE: show appointment time in Inbox thread (small)
   const { getLeadAppointmentSummary } = require("./appointmentReminderService");
   const appointment = await getLeadAppointmentSummary(lead.id);

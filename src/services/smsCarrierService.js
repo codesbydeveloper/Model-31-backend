@@ -1,5 +1,7 @@
 const PROVIDERS = ["Twilio", "Telnyx", "Plivo", "Sinch", "Bandwidth"];
 
+const { twilioIncomingUrl, twilioStatusUrl } = require("./voiceTwilioAdapter");
+
 function publicWebhookUrl() {
   return process.env.SMS_PUBLIC_WEBHOOK_URL || "https://model31.raomtech.com/webhook/sms";
 }
@@ -75,14 +77,57 @@ async function registerTwilio(account, url) {
     {
       method: "POST",
       headers: { Authorization: auth },
-      form: { SmsUrl: url, SmsMethod: "POST" },
+      form: {
+        SmsUrl: url,
+        SmsMethod: "POST",
+        VoiceUrl: twilioIncomingUrl(),
+        VoiceMethod: "POST",
+        StatusCallback: twilioStatusUrl(),
+        StatusCallbackMethod: "POST",
+      },
     }
   );
   if (!updated.ok) return failure("Twilio", updated);
   return {
     webhookRegistered: true,
     webhookUrl: url,
-    webhookMessage: "Twilio will send new texts to Model 31.",
+    webhookMessage: "Twilio will send new texts and calls to Model 31.",
+  };
+}
+
+async function registerTwilioVoice(account) {
+  const auth = basicAuth(account.accountSid, account.authToken);
+  const listed = await requestJson(
+    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(account.accountSid)}/IncomingPhoneNumbers.json?PhoneNumber=${encodeURIComponent(account.phoneNumber)}`,
+    { headers: { Authorization: auth } }
+  );
+  if (!listed.ok) return failure("Twilio", listed);
+  const match = listed.data.incoming_phone_numbers?.[0];
+  if (!match?.sid) {
+    return {
+      webhookRegistered: false,
+      webhookUrl: twilioIncomingUrl(),
+      webhookMessage: "That phone number was not found on this Twilio account.",
+    };
+  }
+  const updated = await requestJson(
+    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(account.accountSid)}/IncomingPhoneNumbers/${encodeURIComponent(match.sid)}.json`,
+    {
+      method: "POST",
+      headers: { Authorization: auth },
+      form: {
+        VoiceUrl: twilioIncomingUrl(),
+        VoiceMethod: "POST",
+        StatusCallback: twilioStatusUrl(),
+        StatusCallbackMethod: "POST",
+      },
+    }
+  );
+  if (!updated.ok) return failure("Twilio", updated);
+  return {
+    webhookRegistered: true,
+    webhookUrl: twilioIncomingUrl(),
+    webhookMessage: "Twilio will send new calls to Model 31.",
   };
 }
 
@@ -329,5 +374,6 @@ module.exports = {
   canonicalProvider,
   publicWebhookUrl,
   registerInboundWebhook,
+  registerTwilioVoice,
   sendSms,
 };
