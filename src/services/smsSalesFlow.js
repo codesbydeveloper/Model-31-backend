@@ -156,16 +156,14 @@ function parseSlotFromReply(text, timeZone) {
   return extractRequestedSlot(text, timeZone);
 }
 
+const { buyerAgrees } = require("./bookingGuard");
+
 function isAffirmative(text) {
-  const word = String(text || "")
-    .trim()
-    .toLowerCase()
-    .replace(/[.!?]/g, "");
-  return (
-    /^(ok|okay|k|yes|yep|yeah|sure|sounds good|book it|that works|let'?s do it|confirmed)$/i.test(
-      word
-    ) || /^(ok|okay|yes|sure)\b/.test(word)
-  );
+  const src = String(text || "").trim();
+  if (!src) return false;
+  if (buyerAgrees(src)) return true;
+  const word = src.toLowerCase().replace(/[.!?]/g, "");
+  return /^(k|confirmed)$/i.test(word);
 }
 
 function extractBudget(text) {

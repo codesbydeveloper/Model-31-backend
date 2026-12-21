@@ -81,6 +81,24 @@ async function sendBuyerMissedSms({ dealershipId, leadId, phone, body, now } = {
   return { sent: true, phone: guard.phone || buyerPhone };
 }
 
+async function sendCloserCallbackSms({ dealershipId, closerPhone, body } = {}) {
+  const to = normalizePhone(closerPhone) || String(closerPhone || "").trim();
+  const text = String(body || "").trim();
+  if (!dealershipId || !to || !text) {
+    return { sent: false, reason: "MISSING_CLOSER_OR_BODY" };
+  }
+  const account = await loadDealerSmsAccount(dealershipId);
+  if (!account) return { sent: false, reason: "SMS_NOT_READY" };
+  try {
+    await smsCarrierService.sendSms(account, { to, body: text });
+    return { sent: true, phone: to };
+  } catch (err) {
+    console.error("[VOICE] Closer callback SMS failed:", err.message);
+    return { sent: false, reason: "SEND_FAILED", error: err.message };
+  }
+}
+
 module.exports = {
   sendBuyerMissedSms,
+  sendCloserCallbackSms,
 };

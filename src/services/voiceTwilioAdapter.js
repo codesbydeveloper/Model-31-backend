@@ -70,6 +70,13 @@ function twimlDocument(inner) {
   return `<?xml version="1.0" encoding="UTF-8"?><Response>${inner || ""}</Response>`;
 }
 
+const CONFIRM_HINTS = [
+  "yes", "yeah", "yep", "yup", "you bet", "you betcha", "sure", "sure is",
+  "sure thing", "for sure", "correct", "that's right", "uh-huh", "mm-hmm",
+  "you got it", "sounds good", "works for me", "go ahead", "no problem",
+  "no", "nope", "nah", "wrong", "different number", "actually",
+];
+
 const BASE_CAR_HINTS = [
   "Honda", "Toyota", "Ford", "Chevrolet", "Chevy", "Nissan", "BMW", "Mercedes",
   "Hyundai", "Kia", "Jeep", "Ram", "Subaru", "Mazda", "Volkswagen", "GMC",
@@ -87,6 +94,7 @@ function buildSpeechHints(dealerVehicles = []) {
     seen.add(key);
     list.push(clean);
   };
+  CONFIRM_HINTS.forEach(add);
   BASE_CAR_HINTS.forEach(add);
   for (const row of dealerVehicles) {
     add(row?.make);

@@ -42,6 +42,10 @@ function publicSettings(row) {
     bdcPhones: phoneList(row?.voice_bdc_phones),
     transferSeconds: Number(row?.voice_transfer_seconds) > 0 ? Number(row.voice_transfer_seconds) : 15,
     transferTarget: String(row?.voice_transfer_target || "senior_closer"),
+    testMode: Boolean(row?.voice_test_mode),
+    voiceTestMode: Boolean(row?.voice_test_mode),
+    testTransferPhone: row?.voice_test_transfer_phone || "",
+    voiceTestTransferPhone: row?.voice_test_transfer_phone || "",
   };
 }
 
@@ -49,7 +53,8 @@ async function loadRow(dealershipId) {
   const [rows] = await pool.query(
     `SELECT id, phone, timezone, voice_answer_mode, voice_hours_json,
             voice_staff_ring_phones, voice_bdc_phones, voice_ring_seconds,
-            voice_transfer_seconds, voice_transfer_target
+            voice_transfer_seconds, voice_transfer_target,
+            voice_test_mode, voice_test_transfer_phone
      FROM dealerships
      WHERE id = ?
      LIMIT 1`,
@@ -153,13 +158,44 @@ async function saveVoiceSettings(dealershipId, body = {}) {
     );
   }
 
+  const testModeRaw =
+    body.testMode !== undefined
+      ? body.testMode
+      : body.voiceTestMode !== undefined
+        ? body.voiceTestMode
+        : body.voice_test_mode;
+  const testMode =
+    testModeRaw === undefined ? Boolean(current.voice_test_mode) : Boolean(testModeRaw);
+
+  const testPhoneRaw =
+    body.testTransferPhone !== undefined
+      ? body.testTransferPhone
+      : body.voiceTestTransferPhone !== undefined
+        ? body.voiceTestTransferPhone
+        : body.voice_test_transfer_phone;
+  let testTransferPhone = current.voice_test_transfer_phone || null;
+  if (testPhoneRaw !== undefined) {
+    const trimmed = String(testPhoneRaw || "").trim();
+    if (!trimmed) {
+      testTransferPhone = null;
+    } else {
+      const normalized = normalizePhone(trimmed);
+      if (!normalized) {
+        throw new AppError("testTransferPhone must be a valid phone number", 400);
+      }
+      testTransferPhone = normalized;
+    }
+  }
+
   await pool.query(
     `UPDATE dealerships
      SET voice_answer_mode = ?,
          voice_ring_seconds = ?,
          voice_hours_json = ?,
          voice_staff_ring_phones = ?,
-         voice_bdc_phones = ?
+         voice_bdc_phones = ?,
+         voice_test_mode = ?,
+         voice_test_transfer_phone = ?
      WHERE id = ?`,
     [
       answerMode,
@@ -167,6 +203,8 @@ async function saveVoiceSettings(dealershipId, body = {}) {
       JSON.stringify(hours),
       staff.length ? JSON.stringify(staff) : null,
       bdc.length ? JSON.stringify(bdc) : null,
+      testMode ? 1 : 0,
+      testTransferPhone,
       dealershipId,
     ]
   );

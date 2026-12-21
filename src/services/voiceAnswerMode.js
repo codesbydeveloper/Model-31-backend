@@ -90,6 +90,11 @@ function parseVoiceHours(raw) {
       ? parseDayHours(source[day])
       : DEFAULT_HOURS[day];
   });
+  if (Array.isArray(source.holidays)) {
+    hours.holidays = source.holidays
+      .map((d) => String(d || "").trim())
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+  }
   return hours;
 }
 
@@ -101,9 +106,116 @@ function dayKey(date, timeZone) {
   return WEEKDAY[label] || "mon";
 }
 
+const DAY_NAMES = {
+  sun: "Sunday",
+  mon: "Monday",
+  tue: "Tuesday",
+  wed: "Wednesday",
+  thu: "Thursday",
+  fri: "Friday",
+  sat: "Saturday",
+};
+
+function formatClock12(hhmm) {
+  const mins = clockMinutes(hhmm);
+  if (mins == null) return "9 AM";
+  const h24 = Math.floor(mins / 60);
+  const m = mins % 60;
+  const suffix = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 || 12;
+  return m === 0 ? `${h12} ${suffix}` : `${h12}:${String(m).padStart(2, "0")} ${suffix}`;
+}
+
+function parseHolidays(raw) {
+  let source = raw;
+  if (typeof raw === "string") {
+    try {
+      source = JSON.parse(raw);
+    } catch {
+      source = null;
+    }
+  }
+  const list = Array.isArray(source?.holidays) ? source.holidays : [];
+  return new Set(list.map((d) => String(d || "").trim()).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)));
+}
+
+function dateIsoInZone(date, timeZone) {
+  const p = partsInZone(date, timeZone);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${p.year}-${pad(p.month)}-${pad(p.day)}`;
+}
+
+/**
+ * Compute the dealer's next opening time from their real per-day hours + timezone
+ * (skipping closed days and optional holidays in voice_hours_json.holidays).
+ * Returns { phrase, shortLabel, dayKey, openTime }.
+ */
+function nextOpeningInfo(dealer, date = new Date()) {
+  const zone = validZone(dealer?.timezone);
+  const hours = parseVoiceHours(dealer?.voice_hours_json);
+  const holidays = parseHolidays(dealer?.voice_hours_json);
+  const todayKey = dayKey(date, zone);
+  const todayIso = dateIsoInZone(date, zone);
+  const todayHours = holidays.has(todayIso) ? null : hours[todayKey];
+  const parts = partsInZone(date, zone);
+  const nowMins = parts.hour * 60 + parts.minute;
+
+  // Before opening today
+  if (todayHours) {
+    const openMins = clockMinutes(todayHours.open);
+    if (openMins != null && nowMins < openMins) {
+      const timeStr = formatClock12(todayHours.open);
+      return {
+        phrase: `today at ${timeStr}`,
+        shortLabel: `today ${timeStr}`,
+        dayKey: todayKey,
+        openTime: timeStr,
+      };
+    }
+  }
+
+  // Search forward up to 14 days for the next open non-holiday day
+  for (let offset = 1; offset <= 14; offset += 1) {
+    const probe = new Date(date.getTime() + offset * 86400000);
+    const k = dayKey(probe, zone);
+    const iso = dateIsoInZone(probe, zone);
+    if (holidays.has(iso)) continue;
+    const h = hours[k];
+    if (!h || clockMinutes(h.open) == null) continue;
+    const timeStr = formatClock12(h.open);
+    const dayName = DAY_NAMES[k] || "Monday";
+    if (offset === 1) {
+      const phrase = todayHours
+        ? `first thing tomorrow at ${timeStr}`
+        : `first thing tomorrow (${dayName}) at ${timeStr}`;
+      return {
+        phrase,
+        shortLabel: `${dayName} ${timeStr}`,
+        dayKey: k,
+        openTime: timeStr,
+      };
+    }
+    return {
+      phrase: `first thing ${dayName} at ${timeStr}`,
+      shortLabel: `${dayName} ${timeStr}`,
+      dayKey: k,
+      openTime: timeStr,
+    };
+  }
+
+  return {
+    phrase: "first thing tomorrow at 9 AM",
+    shortLabel: "tomorrow 9 AM",
+    dayKey: "mon",
+    openTime: "9 AM",
+  };
+}
+
 function isWithinBusinessHours(dealer, date = new Date()) {
   const zone = validZone(dealer?.timezone);
   const hours = parseVoiceHours(dealer?.voice_hours_json);
+  const holidays = parseHolidays(dealer?.voice_hours_json);
+  if (holidays.has(dateIsoInZone(date, zone))) return false;
   const day = hours[dayKey(date, zone)];
   if (!day) return false;
   const open = clockMinutes(day.open);
@@ -136,6 +248,7 @@ module.exports = {
   clampRingSeconds,
   parseVoiceHours,
   isWithinBusinessHours,
+  nextOpeningInfo,
   shouldStaffRingFirst,
   salesLinePhones,
 };

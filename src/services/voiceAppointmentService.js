@@ -9,7 +9,11 @@
 const Appointment = require("../models/Appointment");
 const Lead = require("../models/Lead");
 const { normalizePhone } = require("../utils/smsPhone");
-const { claimsBooked, buyerAgrees } = require("./bookingGuard");
+const {
+  claimsBooked,
+  classifyConfirmation,
+  buyerAgrees,
+} = require("./bookingGuard");
 const {
   extractRequestedSlot,
   findHost,
@@ -18,10 +22,6 @@ const {
 
 const CANCEL_RE = /\b(cancel|never ?mind|forget it|change my mind|stop booking|don'?t book)\b/i;
 const DAY_WORD_RE = /\b(today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i;
-const CONFIRM_YES_RE =
-  /\b(yes|yeah|yep|yup|sure|ok|okay|correct|right|sounds good|perfect)\b/i;
-const CONFIRM_NO_RE =
-  /\b(no|nope|nah|wrong|different|not right|not correct)\b/i;
 
 const NAME_STOP_WORDS = new Set([
   "today", "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday",
@@ -53,6 +53,9 @@ function emptyBookingMemory(fromNumber = "") {
     phone: normalizePhone(fromNumber) || "",
     phoneConfirmed: false,
     phoneConfirmAsks: 0,
+    bookingConfirmed: false,
+    transferRequested: false,
+    outcome: null,
     slot: null,
     dayWord: "",
     awaiting: null,
@@ -72,6 +75,11 @@ function parseBookingMemory(raw, fromNumber = "") {
     }
     memory.phoneConfirmed = Boolean(parsed.phoneConfirmed);
     memory.phoneConfirmAsks = Number(parsed.phoneConfirmAsks) > 0 ? Number(parsed.phoneConfirmAsks) : 0;
+    memory.bookingConfirmed = Boolean(parsed.bookingConfirmed);
+    memory.transferRequested = Boolean(parsed.transferRequested);
+    if (typeof parsed.outcome === "string" && parsed.outcome.trim()) {
+      memory.outcome = parsed.outcome.trim();
+    }
     if (parsed.slot && parsed.slot.date && parsed.slot.time) {
       memory.slot = {
         date: String(parsed.slot.date),
@@ -218,7 +226,7 @@ function collectBookingInfo(memory, text, timezone) {
     changed.phone = true;
   }
   if (memory.awaiting === "phoneConfirm" && spokenPhone) {
-    if (spokenPhone === phoneBefore && CONFIRM_YES_RE.test(text) && !CONFIRM_NO_RE.test(text)) {
+    if (spokenPhone === phoneBefore && classifyConfirmation(text) === "yes") {
       memory.phoneConfirmed = true;
       memory.awaiting = null;
       changed.confirm = true;
@@ -251,10 +259,11 @@ function collectBookingInfo(memory, text, timezone) {
   }
 
   if (memory.awaiting === "phoneConfirm" && !changed.confirm) {
-    if (CONFIRM_NO_RE.test(text)) {
+    const decision = classifyConfirmation(text);
+    if (decision === "no") {
       memory.awaiting = null;
       changed.confirmNo = true;
-    } else if (CONFIRM_YES_RE.test(text)) {
+    } else if (decision === "yes") {
       memory.phoneConfirmed = true;
       memory.awaiting = null;
       changed.confirm = true;
@@ -500,9 +509,13 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
     console.error("[VOICE] appointment outcome log failed:", err.message);
   }
 
+  memory.bookingConfirmed = true;
+  memory.outcome = "booked_no_transfer";
+  const first = nameWords(memory.name)[0] || "";
+  const who = first ? `, ${first}` : "";
   return {
     booked: true,
-    say: `You are booked for ${memory.slot.label}. See you then.`,
+    say: `You're all set for ${memory.slot.label}${who}! See you then.`,
     memory,
     stage: "booked",
   };

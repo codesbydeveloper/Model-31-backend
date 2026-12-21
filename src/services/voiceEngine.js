@@ -18,10 +18,18 @@ const {
   clampRingSeconds,
   salesLinePhones,
   shouldStaffRingFirst,
+  isWithinBusinessHours,
+  nextOpeningInfo,
 } = require("./voiceAnswerMode");
-const { sendBuyerMissedSms } = require("./voiceTransferAlert");
+const { sendBuyerMissedSms, sendCloserCallbackSms } = require("./voiceTransferAlert");
 const { finalizeVoiceCall } = require("./voiceCallClose");
-const { maybeBookVoiceAppointment, guardVoiceReply } = require("./voiceAppointmentService");
+const {
+  maybeBookVoiceAppointment,
+  guardVoiceReply,
+  parseBookingMemory,
+  isRealName,
+} = require("./voiceAppointmentService");
+const { classifyConfirmation, buyerAgrees } = require("./bookingGuard");
 const {
   guardAiReply,
   effectiveQuoteFloor,
@@ -48,10 +56,7 @@ const NO_TRANSFER_LINE =
 const HANGUP_RE =
   /^\s*(bye|goodbye|good bye|hang up|that's all|thats all|no thanks|stop)\s*[.!]?\s*$/i;
 const TRANSFER_RE =
-  /\b(salesperson|sales person|someone|a person|human|closer|bdc|transfer|talk to (someone|a person|sales)|speak to (someone|a person|sales))\b/i;
-const YES_RE =
-  /\b(yes|yeah|yep|yup|sure|ok|okay|please|you can|go ahead|that's fine|thats fine|fine)\b/i;
-const NO_RE = /\b(no|nope|nah|don't|do not|rather not|no thanks)\b/i;
+  /\b((talk|speak|connect|transfer)( me)?( to| with)? (a |the )?(salesperson|sales person|sales rep|sales|someone|a person|person|human|manager|closer|bdc|rep|agent)|transfer( me)?|live (person|agent|rep)|real person|human please|(get|give) me (a |the )?(salesperson|sales person|manager|person|human)|want (a |the )?(salesperson|sales person|person|human|manager))\b/i;
 
 function actionSayListen(say) {
   return { action: "say_listen", say: String(say || "").trim(), listen: true };
@@ -263,7 +268,8 @@ async function loadDealer(dealershipId) {
   const [rows] = await pool.query(
     `SELECT id, name, phone, timezone, senior_closer_mobile, sms_manager_mobile,
             voice_answer_mode, voice_hours_json, voice_staff_ring_phones, voice_bdc_phones,
-            voice_ring_seconds, voice_transfer_seconds, voice_transfer_target
+            voice_ring_seconds, voice_transfer_seconds, voice_transfer_target,
+            voice_test_mode, voice_test_transfer_phone
      FROM dealerships
      WHERE id = ?
      LIMIT 1`,
@@ -410,6 +416,16 @@ async function saveBookingState(callId, booking) {
   } catch (err) {
     console.error("[VOICE] booking memory save failed:", err.message);
   }
+}
+
+async function saveCallState(call, patch = {}) {
+  if (!call?.id) return null;
+  const memory = parseBookingMemory(call.booking_memory, call.from_number || "");
+  Object.assign(memory, patch);
+  const stage = patch.stage !== undefined ? patch.stage : call.booking_stage || null;
+  delete memory.stage;
+  await saveBookingState(call.id, { stage, memory });
+  return memory;
 }
 
 async function aiBlocked(dealershipId, leadId, phone) {
@@ -585,15 +601,53 @@ async function handleStaffResult(callId, dialStatus) {
   return greetAi(call, dealer);
 }
 
+function knownCallerInfo(call, lead) {
+  const mem = parseBookingMemory(call?.booking_memory, call?.from_number || "");
+  const name = isRealName(mem.name)
+    ? mem.name
+    : isRealName(lead?.customerName)
+      ? lead.customerName
+      : "";
+  const phone = mem.phone || call?.from_number || lead?.customerPhone || "";
+  const first = name ? name.split(/\s+/)[0] : "";
+  return { name, first, phone, bothKnown: Boolean(name && phone) };
+}
+
 async function doTransfer(call, dealer, spoken = "", say = TRANSFER_LINE) {
+  const lead = call.lead_id ? await Lead.findById(call.lead_id) : null;
+  if (dealer?.voice_test_mode) {
+    const testPhone = normalizePhone(dealer.voice_test_transfer_phone);
+    if (!testPhone) {
+      await saveCallState(call, { outcome: "test_mode_no_transfer" });
+      return hangUp(call.id, "Test mode is active, so live transfers are turned off. Thanks for calling. Goodbye.");
+    }
+    const whisper = whisperLine(lead);
+    const result = actionTransfer(say, "test_number", [testPhone], transferTimeout(dealer), whisper);
+    await saveTurn(call.lead_id, "AI", result.say);
+    await markCall(call.id, { status: "transferred", transferred_to: "test_number" });
+    return { callId: call.id, leadId: call.lead_id, dealershipId: call.dealership_id, ...result };
+  }
   const choice = transferChoice(dealer, spoken);
   if (!choice.dialPhones.length) {
+    const info = knownCallerInfo(call, lead);
+    await saveCallState(call, { outcome: "transfer_missed" });
+    const closerPhone = normalizePhone(dealer?.senior_closer_mobile);
+    if (closerPhone) {
+      await sendCloserCallbackSms({
+        dealershipId: dealer.id,
+        closerPhone,
+        body: `Missed transfer callback: ${info.name || "Caller"} (${info.phone || "no number"}).`,
+      });
+    }
+    if (info.bothKnown) {
+      const who = info.first ? `, ${info.first}` : "";
+      return hangUp(call.id, `Sorry, no one is available right now${who}. Someone from our team will call you right back.`);
+    }
     const result = actionSayListen(NO_TRANSFER_LINE);
     await saveTurn(call.lead_id, "AI", result.say);
     await markCall(call.id, { status: "ai_active" });
     return { callId: call.id, leadId: call.lead_id, dealershipId: call.dealership_id, ...result };
   }
-  const lead = call.lead_id ? await Lead.findById(call.lead_id) : null;
   const whisper = whisperLine(lead);
   const result = actionTransfer(say, choice.transferTo, choice.dialPhones, transferTimeout(dealer), whisper);
   await saveTurn(call.lead_id, "AI", result.say);
@@ -608,9 +662,29 @@ async function askTransferConsent(call) {
   return { callId: call.id, leadId: call.lead_id, dealershipId: call.dealership_id, ...result };
 }
 
-async function beginTransfer(call, dealer, say = TRANSFER_LINE, spoken = "") {
+async function beginTransfer(call, dealer, say = TRANSFER_LINE, spoken = "", now = new Date()) {
   if (!dealer) {
     return { callId: call.id, ...actionHangup("This dealership line is not available. Goodbye.") };
+  }
+  if (!isWithinBusinessHours(dealer, now)) {
+    const open = nextOpeningInfo(dealer, now);
+    const mem = parseBookingMemory(call.booking_memory, call.from_number || "");
+    const lead = call.lead_id ? await Lead.findById(call.lead_id) : null;
+    const callerName = mem.name || lead?.customerName || "Caller";
+    const callerPhone = mem.phone || call.from_number || "";
+    const line = `We're currently closed. Our Senior Closer will call you ${open.phrase}.`;
+    await saveCallState(call, {
+      outcome: `after_hours_callback:${open.shortLabel}`,
+    });
+    const closerPhone = normalizePhone(dealer.senior_closer_mobile);
+    if (closerPhone) {
+      await sendCloserCallbackSms({
+        dealershipId: dealer.id,
+        closerPhone,
+        body: `After-hours callback (${open.phrase}): ${callerName} (${callerPhone || "no number"}).`,
+      });
+    }
+    return hangUp(call.id, line);
   }
   const lead = call.lead_id ? await Lead.findById(call.lead_id) : null;
   if (!leadHasSmsConsent(lead)) {
@@ -619,13 +693,14 @@ async function beginTransfer(call, dealer, say = TRANSFER_LINE, spoken = "") {
   return doTransfer(call, dealer, spoken, say);
 }
 
-async function transferCall(callId, spoken = "") {
+async function transferCall(callId, spoken = "", now = new Date()) {
   const call = await loadCall(callId);
   if (!call) {
     return { callId, ...actionHangup("This call is no longer active. Goodbye.") };
   }
+  await saveCallState(call, { transferRequested: true });
   const dealer = await loadDealer(call.dealership_id);
-  return beginTransfer(call, dealer, TRANSFER_LINE, spoken);
+  return beginTransfer(call, dealer, TRANSFER_LINE, spoken, now);
 }
 
 async function whisperForCall(callId) {
@@ -645,6 +720,16 @@ async function finishMissedTransfer(call, dealer, now) {
     [call.id]
   );
   const lead = call.lead_id ? await Lead.findById(call.lead_id) : null;
+  const info = knownCallerInfo(call, lead);
+  await saveCallState(call, { outcome: "transfer_missed" });
+  const closerPhone = normalizePhone(dealer?.senior_closer_mobile);
+  if (closerPhone) {
+    await sendCloserCallbackSms({
+      dealershipId: call.dealership_id,
+      closerPhone,
+      body: `Missed transfer callback: ${info.name || "Caller"} (${info.phone || "no number"}).`,
+    });
+  }
   let sms = { sent: false, reason: "NO_CONSENT" };
   if (leadHasSmsConsent(lead)) {
     sms = await sendBuyerMissedSms({
@@ -655,9 +740,8 @@ async function finishMissedTransfer(call, dealer, now) {
       now,
     });
   }
-  const say = sms.sent ? MISSED_SMS_LINE : MISSED_MESSAGE_LINE;
-  await saveTurn(call.lead_id, "AI", say);
   if (sms.sent) {
+    await saveTurn(call.lead_id, "AI", MISSED_SMS_LINE);
     await finalizeVoiceCall(call.id, { status: "missed" });
     return {
       callId: call.id,
@@ -665,16 +749,31 @@ async function finishMissedTransfer(call, dealer, now) {
       dealershipId: call.dealership_id,
       smsSent: true,
       smsReason: null,
-      ...actionHangup(say),
+      ...actionHangup(MISSED_SMS_LINE),
     };
   }
+  if (info.bothKnown) {
+    const who = info.first ? `, ${info.first}` : "";
+    const line = `Sorry we missed you${who}. Someone from our team will call you right back. Goodbye.`;
+    await saveTurn(call.lead_id, "AI", line);
+    await finalizeVoiceCall(call.id, { status: "missed" });
+    return {
+      callId: call.id,
+      leadId: call.lead_id,
+      dealershipId: call.dealership_id,
+      smsSent: false,
+      smsReason: sms.reason || "NO_CONSENT",
+      ...actionHangup(line),
+    };
+  }
+  await saveTurn(call.lead_id, "AI", MISSED_MESSAGE_LINE);
   return {
     callId: call.id,
     leadId: call.lead_id,
     dealershipId: call.dealership_id,
     smsSent: false,
     smsReason: sms.reason || "NO_CONSENT",
-    ...actionSayListen(say),
+    ...actionSayListen(MISSED_MESSAGE_LINE),
   };
 }
 
@@ -767,10 +866,11 @@ async function handleTurn(callId, text) {
   }
 
   if (String(call.status || "") === "sms_consent") {
-    if (NO_RE.test(spoken) && !YES_RE.test(spoken)) {
+    const decision = classifyConfirmation(spoken);
+    if (decision === "no") {
       return doTransfer(call, dealer, spoken, TRANSFER_LINE);
     }
-    if (YES_RE.test(spoken)) {
+    if (decision === "yes") {
       await saveVoiceConsent(call.lead_id, callId);
       return doTransfer(call, dealer, spoken, TRANSFER_LINE);
     }
@@ -779,10 +879,18 @@ async function handleTurn(callId, text) {
     return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...again };
   }
 
+  const callMem = parseBookingMemory(call.booking_memory, call.from_number || "");
+  if (String(call.booking_stage || "") === "transfer_offered") {
+    await saveCallState(call, { stage: null });
+    if (!callMem.bookingConfirmed && buyerAgrees(spoken)) {
+      return transferCall(callId, spoken);
+    }
+  }
+
   if (
     !dealer ||
     (await aiBlocked(call.dealership_id, call.lead_id, call.from_number)) ||
-    TRANSFER_RE.test(spoken)
+    (!callMem.bookingConfirmed && TRANSFER_RE.test(spoken))
   ) {
     return transferCall(callId, spoken);
   }
@@ -791,6 +899,10 @@ async function handleTurn(callId, text) {
     const appointment = await maybeBookVoiceAppointment(dealer, call, spoken);
     if (appointment) {
       await saveBookingState(call.id, appointment);
+      if (appointment.booked && !appointment.alreadyBooked && appointment.say) {
+        // Booking just completed: say goodbye and hang up (never transfer).
+        return hangUp(callId, appointment.say);
+      }
       if (appointment.say) {
         const booked = actionSayListen(appointment.say);
         await saveTurn(call.lead_id, "AI", booked.say);
@@ -809,11 +921,15 @@ async function handleTurn(callId, text) {
   }
   try {
     const fresh = (await loadCall(callId)) || call;
-    const guarded = await guardVoiceReply(dealer, fresh, reply);
-    if (guarded) {
-      await saveBookingState(call.id, guarded);
-      if (guarded.say) reply = guarded.say;
-      if (guarded.blocked) console.log(`[VOICE] Booking guard blocked a false "booked" reply on ${callId}.`);
+    if (reply === speakForPhone(TRANSFER_OFFER)) {
+      await saveCallState(fresh, { stage: "transfer_offered" });
+    } else {
+      const guarded = await guardVoiceReply(dealer, fresh, reply);
+      if (guarded) {
+        await saveBookingState(call.id, guarded);
+        if (guarded.say) reply = guarded.say;
+        if (guarded.blocked) console.log(`[VOICE] Booking guard blocked a false "booked" reply on ${callId}.`);
+      }
     }
   } catch (err) {
     console.error("[VOICE] Booking guard failed:", err.message);

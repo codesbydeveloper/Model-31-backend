@@ -319,6 +319,7 @@ async function callLlm({
                   "NEVER read stock numbers, VINs, brackets, or parentheses aloud. " +
                   "NEVER read written legal disclaimers. " +
                   "NEVER say the caller is booked, scheduled, or set for a visit. If they agree to a time, ask for their full name to lock it in. " +
+                  "Treat natural American affirmative replies — such as 'yes', 'yeah', 'yep', 'yup', 'you bet', 'you betcha', 'for sure', 'sure', 'sure thing', 'sure is', 'that's right', 'that's it', 'correct', 'uh-huh', 'mm-hmm', 'you got it', 'sounds good', 'works for me', 'no problem', or 'go ahead' — as a confirmed YES. Never re-ask once the caller confirms. " +
                   "When stating a price, say it naturally like '$24,500 plus tax and dealer fees' while strictly obeying the asking and floor price rules. " +
                   "Use only the matched inventory facts. Never invent a car, trim, or price. No lists, links, or emoji. Do not mention AI. "
                 : "Write a natural SMS reply in plain text. Do not mention AI. ") +
