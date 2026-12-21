@@ -12,6 +12,14 @@ const AGREE_RE =
 const DECLINE_RE =
   /\b(no|nope|nah|uh[\s-]?uh|not now|not today|not really|not quite|not right|not correct|wrong|incorrect|different( number)?|actually|hold on|wait|can'?t|cannot|busy)\b/i;
 
+/** Unicode-safe: "cómo no" is YES and must be checked before English "no". */
+const ES_AGREE_RE =
+  /(?:^|[^\p{L}])(dale|claro|exacto|perfecto|vale|listo|cabal|de\s+una|c[oó]mo\s+no|por\s+supuesto|as[ií]\s+es|correcto|s[ií]\s+se[nñ]or)(?=$|[^\p{L}])/iu;
+const ES_DECLINE_RE =
+  /(?:^|[^\p{L}])(para\s+nada|otro\s+n[uú]mero|n[uú]mero\s+(equivocado|incorrecto|diferente|distinto)|no\s+es(\s+ese)?|incorrecto|equivocado|no\s+gracias|ahora\s+no|mejor\s+no|ninguno)(?=$|[^\p{L}])/iu;
+const SHORT_YES_RE = /^(s[ií]|dale|claro|exacto|bueno|perfecto|vale|ok|okay|listo)[.!?]*$/iu;
+const SHORT_NO_RE = /^(no|nope|nah|para\s+nada)[.!?]*$/iu;
+
 function claimsBooked(text) {
   return BOOKED_CLAIM_RE.test(String(text || ""));
 }
@@ -20,16 +28,18 @@ const NO_PROBLEM_RE = /\b(no problems?|not a problems?|no worries)\b/i;
 
 /**
  * Classify a caller confirmation reply.
- * Always checks NO / correction BEFORE YES so mixed replies like
- * "Yeah, actually it's a different number" are treated as a correction.
- * "No problem" style phrases count as YES (whitelisted before the NO check).
+ * Spanish YES (dale, cómo no) is checked first so "no" inside "cómo no" is not a decline.
+ * Then NO / correction, then English YES.
  * Returns "no" | "yes" | "unknown".
  */
 function classifyConfirmation(text) {
-  const src = String(text || "");
+  const src = String(text || "").trim();
+  if (!src) return "unknown";
+  if (SHORT_YES_RE.test(src) || ES_AGREE_RE.test(src) || NO_PROBLEM_RE.test(src)) return "yes";
+  if (SHORT_NO_RE.test(src) || ES_DECLINE_RE.test(src)) return "no";
   const stripped = src.replace(new RegExp(NO_PROBLEM_RE.source, "gi"), " ");
   if (DECLINE_RE.test(stripped)) return "no";
-  if (NO_PROBLEM_RE.test(src) || AGREE_RE.test(src)) return "yes";
+  if (AGREE_RE.test(src)) return "yes";
   return "unknown";
 }
 
@@ -56,6 +66,8 @@ module.exports = {
   BOOKED_CLAIM_RE,
   AGREE_RE,
   DECLINE_RE,
+  ES_AGREE_RE,
+  ES_DECLINE_RE,
   NO_PROBLEM_RE,
   claimsBooked,
   classifyConfirmation,

@@ -207,7 +207,7 @@ async function loadOemDisclaimer(dealershipId) {
 async function loadLiveInventory(dealershipId) {
   if (!dealershipId) return [];
   const [rows] = await pool.query(
-    `SELECT year, make, model, trim, vin, stock_number, vehicle, price, min_price, oem_map_price
+    `SELECT id, year, make, model, trim, vin, stock_number, vehicle, price, min_price, oem_map_price
      FROM merchandising_vehicles
      WHERE dealership_id = ?
        AND status = 'LIVE'
@@ -288,6 +288,52 @@ function pickVehicleContext(rows, { leadVehicle = "", customerText = "", replyTe
   return mapVehicleRow(best);
 }
 
+/**
+ * Ensure any car-sized $ price in the reply belongs to the pinned car
+ * (clamped between [floor, asking]). Leaves small discount mentions like $500 untouched.
+ */
+function enforcePinnedCarPrice(text, vehicle) {
+  const src = String(text || "");
+  if (!vehicle) return { text: src, adjusted: false };
+  const asking = toMoneyNumber(vehicle.askingPrice ?? vehicle.price);
+  const floor = effectiveQuoteFloor(vehicle);
+  if (asking == null && floor == null) return { text: src, adjusted: false };
+
+  let adjusted = false;
+  const updated = src.replace(/\$\s?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,7})(?:\.\d{1,2})?/g, (full, rawNum) => {
+    const val = Number(String(rawNum).replace(/,/g, ""));
+    if (!Number.isFinite(val) || val < 2000) return full;
+    if (asking != null && val > asking) {
+      adjusted = true;
+      return formatMoney(asking);
+    }
+    if (floor != null && val < floor) {
+      adjusted = true;
+      return formatMoney(floor);
+    }
+    return full;
+  });
+  return { text: updated, adjusted };
+}
+
+async function resolvePinnedVehicleId(leadId) {
+  if (!leadId) return "";
+  try {
+    const [rows] = await pool.query(
+      `SELECT pinned_vehicle_id
+       FROM leads
+       WHERE id = ?
+         AND pinned_vehicle_id IS NOT NULL
+         AND pinned_vehicle_at >= UTC_TIMESTAMP() - INTERVAL 48 HOUR
+       LIMIT 1`,
+      [leadId]
+    );
+    return String(rows[0]?.pinned_vehicle_id || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 async function resolveLeadVehicle(leadId) {
   if (!leadId) return "";
   try {
@@ -339,21 +385,29 @@ async function guardAiReply({
     };
   }
 
-  const [disclaimer, inventory, leadVehicle] = await Promise.all([
+  const [disclaimer, inventory, leadVehicle, pinnedVehicleId] = await Promise.all([
     skipDisclaimer || isVoice ? Promise.resolve("") : loadOemDisclaimer(dealershipId),
     loadLiveInventory(dealershipId),
     resolveLeadVehicle(leadId),
+    resolvePinnedVehicleId(leadId),
   ]);
 
-  const vehicle = pickVehicleContext(inventory, {
-    leadVehicle,
-    customerText,
-    replyText: original,
-    hint: vehicleHint,
-  });
+  const pinnedRow = pinnedVehicleId
+    ? inventory.find((r) => String(r.id) === pinnedVehicleId) || null
+    : null;
+  const vehicle = pinnedRow
+    ? mapVehicleRow(pinnedRow)
+    : pickVehicleContext(inventory, {
+        leadVehicle,
+        customerText,
+        replyText: original,
+        hint: vehicleHint,
+      });
   const floor = effectiveQuoteFloor(vehicle || {});
 
-  const priced = enforceNeverBelowFloor(original, floor);
+  const pinnedChecked = pinnedRow ? enforcePinnedCarPrice(original, vehicle) : { text: original, adjusted: false };
+  const priced = enforceNeverBelowFloor(pinnedChecked.text, floor);
+  priced.adjusted = Boolean(priced.adjusted || pinnedChecked.adjusted);
 
   if (isVoice) {
     const spoken = ensureSpokenFees(priced.text);
@@ -401,6 +455,7 @@ module.exports = {
   hasDollarPrice,
   effectiveQuoteFloor,
   enforceNeverBelowFloor,
+  enforcePinnedCarPrice,
   ensureStockAndCondition,
   appendOemDisclaimer,
   appendStopOptOut,

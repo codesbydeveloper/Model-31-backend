@@ -10,6 +10,13 @@ const Lead = require("../../models/Lead");
 const { SMS_SALES_PATH } = require("../../utils/aiSalesTalk");
 const { salesPromptBlock } = require("../smsSalesFlow");
 const { matchInventory } = require("./inventoryMatchService");
+const { detectAndSaveLeadLanguage } = require("../languageService");
+const {
+  SPANISH_VOICE_RULES,
+  speakPricesInSpanish,
+  dollarsToSpanishSpoken,
+  spanishVoiceFallback,
+} = require("../voiceSpanish");
 const {
   classifyBuyer,
   normalizeBuyerPath,
@@ -198,18 +205,24 @@ function buildFallbackReply({
   isReengagement,
   vehicleInterest,
   channel = "sms",
+  language = "en",
 }) {
   const isVoice = String(channel || "").toLowerCase() === "voice";
+  const isEs = language === "es";
   if (isReengagement) {
     const target =
       vehicleInterest ||
       vehicleLabel(matches[0]) ||
       "the vehicle you looked at";
+    if (isVoice && isEs) {
+      return `Le escribo por el ${target}. Tenemos disponibilidad. ¿Qué día le viene bien para una visita?`;
+    }
     return `Hi! Checking back in regarding ${target}—we have great availability right now. What day works for a quick visit?`;
   }
 
   if (sales?.booked && sales?.offered) {
     if (isVoice) {
+      if (isEs) return spanishVoiceFallback({ bookedLabel: sales.offered.label });
       return `You're all set for ${sales.offered.label}. We'll see you then.`;
     }
     const { appendHereArrivalLock } = require("../hereArrivalLock");
@@ -218,6 +231,7 @@ function buildFallbackReply({
     );
   }
   if (sales?.readyToOffer) {
+    if (isVoice && isEs) return "¿Quiere venir a visitarnos en horario de tienda?";
     return "Want to come in for a visit during store hours?";
   }
 
@@ -232,12 +246,18 @@ function buildFallbackReply({
           ? ` with ${Number(top.mileage).toLocaleString("en-US")} miles`
           : "";
       let priceBit = "";
-      if (isAdvocate) {
-        const floor = Number(top.minPrice) > 0 ? Number(top.minPrice) : Number(top.askingPrice);
-        if (floor > 0) priceBit = ` at ${money(floor)} plus tax and dealer fees`;
-      } else if (Number(top.askingPrice) > 0) {
-        priceBit = ` at ${money(top.askingPrice)} plus tax and dealer fees`;
+      const priceNum = isAdvocate
+        ? Number(top.minPrice) > 0
+          ? Number(top.minPrice)
+          : Number(top.askingPrice)
+        : Number(top.askingPrice);
+      if (isEs) {
+        if (priceNum > 0) {
+          priceBit = ` en ${dollarsToSpanishSpoken(priceNum)}, más impuestos y cargos del dealer`;
+        }
+        return spanishVoiceFallback({ label, priceBit });
       }
+      if (priceNum > 0) priceBit = ` at ${money(priceNum)} plus tax and dealer fees`;
       return `Yes, we've got that ${label}${miles}${priceBit}. Want to come take a look?`;
     }
     const miles =
@@ -255,10 +275,12 @@ function buildFallbackReply({
   }
 
   if (/accord|camry|f-?150|silverado|civic|corolla|mustang|rav4/i.test(String(text || ""))) {
+    if (isVoice && isEs) return spanishVoiceFallback({ dealershipName, noExact: true });
     return `I don't see that exact unit on the live list right now at ${dealershipName}. Want me to check similar cars?`;
   }
 
   if (isVoice) {
+    if (isEs) return spanishVoiceFallback({ dealershipName });
     return `Thanks for calling ${dealershipName}. Which car are you looking for?`;
   }
   return `Thanks for texting ${dealershipName}. Which vehicle are you asking about?`;
@@ -277,6 +299,7 @@ async function callLlm({
   channel = "sms",
   pinnedCar = "",
   isBrowseMode = false,
+  language = "en",
 }) {
   const apiKey = String(process.env.OPENAI_API_KEY || "").trim();
   if (!apiKey) {
@@ -313,15 +336,22 @@ async function callLlm({
               "If the newest message names no car, stay on the KNOWN VEHICLE OF INTEREST. " +
               "Never bring up a car the customer did not ask about. " +
               (String(channel).toLowerCase() === "voice"
-                ? "VOICE CALL MODE: You are speaking on a live phone call, not texting. " +
-                  "Reply in max 2 short sentences using natural contractions (I'm, we've, it's, don't, you're). " +
-                  "NEVER say 'reply HERE', 'reply STOP', or any texting instructions. " +
-                  "NEVER read stock numbers, VINs, brackets, or parentheses aloud. " +
-                  "NEVER read written legal disclaimers. " +
-                  "NEVER say the caller is booked, scheduled, or set for a visit. If they agree to a time, ask for their full name to lock it in. " +
-                  "Treat natural American affirmative replies — such as 'yes', 'yeah', 'yep', 'yup', 'you bet', 'you betcha', 'for sure', 'sure', 'sure thing', 'sure is', 'that's right', 'that's it', 'correct', 'uh-huh', 'mm-hmm', 'you got it', 'sounds good', 'works for me', 'no problem', or 'go ahead' — as a confirmed YES. Never re-ask once the caller confirms. " +
-                  "When stating a price, say it naturally like '$24,500 plus tax and dealer fees' while strictly obeying the asking and floor price rules. " +
-                  "Use only the matched inventory facts. Never invent a car, trim, or price. No lists, links, or emoji. Do not mention AI. "
+                ? language === "es"
+                  ? "VOICE CALL MODE: You are speaking on a live phone call, not texting. " +
+                    SPANISH_VOICE_RULES +
+                    " NEVER say 'reply HERE', 'reply STOP', or any texting instructions. " +
+                    "NEVER say the caller is booked, scheduled, or set for a visit. If they agree to a time, ask for their full name in Spanish to lock it in. " +
+                    "Treat dale, claro, cómo no, de una, exacto, sí, and bueno as YES. " +
+                    "Use only the matched inventory facts. Never invent a car, trim, or price. Do not mention AI. "
+                  : "VOICE CALL MODE: You are speaking on a live phone call, not texting. " +
+                    "Reply in max 2 short sentences using natural contractions (I'm, we've, it's, don't, you're). " +
+                    "NEVER say 'reply HERE', 'reply STOP', or any texting instructions. " +
+                    "NEVER read stock numbers, VINs, brackets, or parentheses aloud. " +
+                    "NEVER read written legal disclaimers. " +
+                    "NEVER say the caller is booked, scheduled, or set for a visit. If they agree to a time, ask for their full name to lock it in. " +
+                    "Treat natural American affirmative replies — such as 'yes', 'yeah', 'yep', 'yup', 'you bet', 'you betcha', 'for sure', 'sure', 'sure thing', 'sure is', 'that's right', 'that's it', 'correct', 'uh-huh', 'mm-hmm', 'you got it', 'sounds good', 'works for me', 'no problem', or 'go ahead' — as a confirmed YES. Never re-ask once the caller confirms. " +
+                    "When stating a price, say it naturally like '$24,500 plus tax and dealer fees' while strictly obeying the asking and floor price rules. " +
+                    "Use only the matched inventory facts. Never invent a car, trim, or price. No lists, links, or emoji. Do not mention AI. "
                 : "Write a natural SMS reply in plain text. Do not mention AI. ") +
               "\n\n" +
               (behavioralPromptBlock || ""),
@@ -428,6 +458,8 @@ async function processConversationalTurn({
     }
   }
 
+  const preferredLanguage = await detectAndSaveLeadLanguage(leadId, text);
+
   const inventory = await matchInventory(dealershipId, text, {
     limit: 5,
     leadId,
@@ -459,7 +491,9 @@ async function processConversationalTurn({
     isReengagement,
     isServiceToSales: Boolean(isServiceToSales),
   });
-  const inventoryBlock = formatMatchedInventory(inventory.matches, buyerPath, channel);
+  const isSinglePinned = ["pinned", "named"].includes(inventory.source) && inventory.matches.length > 0;
+  const promptMatches = isSinglePinned ? [inventory.matches[0]] : inventory.matches;
+  const inventoryBlock = formatMatchedInventory(promptMatches, buyerPath, channel);
   const historyBlock = formatHistoryForPrompt(history);
   const fallback = isServiceToSales
     ? `Hi! While your ${interest || "vehicle"} is in for service, want a free trade-in appraisal while you wait? Reply YES or STOP.`
@@ -473,6 +507,7 @@ async function processConversationalTurn({
         isReengagement,
         vehicleInterest: interest,
         channel,
+        language: preferredLanguage,
       });
 
   const llm = await callLlm({
@@ -486,8 +521,9 @@ async function processConversationalTurn({
     vehicleInterest: interest,
     behavioralPromptBlock: behavioral.promptBlock,
     channel,
-    pinnedCar: inventory.source === "pinned" ? inventory.pinnedLabel : "",
+    pinnedCar: isSinglePinned ? (inventory.pinnedLabel || promptMatches[0]?.vehicle || "") : "",
     isBrowseMode: inventory.source === "browse",
+    language: preferredLanguage,
   });
 
   const replyCap = Math.max(120, Number(maxReplyLen) || 320);
@@ -499,6 +535,9 @@ async function processConversationalTurn({
     if (!llm.ok) {
       console.error("[BRAIN] LLM failed, using fallback:", llm.reason);
     }
+  }
+  if (String(channel).toLowerCase() === "voice" && preferredLanguage === "es") {
+    generated = speakPricesInSpanish(generated);
   }
 
   // Pillar 2: scrub blocked pricing language for REGULAR

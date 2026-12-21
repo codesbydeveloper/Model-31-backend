@@ -148,7 +148,7 @@ function mapVehicle(row) {
 const PIN_HOURS = 48;
 
 const SWITCH_OR_BROWSE_RE =
-  /\b(changed my mind|different car|different vehicle|something else|other cars|other vehicles|other options|what else|what do you have|besides|instead)\b/i;
+  /(?:^|[^\p{L}])(changed my mind|different car|different vehicle|something else|other cars|other vehicles|other options|what else|what do you have|besides|instead|otro\s+carro|otros\s+carros|otro\s+veh[ií]culo|qu[eé]\s+m[aá]s\s+tienen|qu[eé]\s+otros|adem[aá]s\s+de|cambi[eé]\s+de\s+opini[oó]n|otras\s+opciones|algo\s+m[aá]s|otra\s+cosa|qu[eé]\s+m[aá]s\s+hay)(?=$|[^\p{L}])/iu;
 
 const CAR_MAKES = new Set([
   "acura", "audi", "bmw", "buick", "cadillac", "chevy", "chevrolet", "chrysler", "dodge",

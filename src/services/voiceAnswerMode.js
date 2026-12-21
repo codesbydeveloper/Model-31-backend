@@ -116,6 +116,16 @@ const DAY_NAMES = {
   sat: "Saturday",
 };
 
+const DAY_NAMES_ES = {
+  sun: "domingo",
+  mon: "lunes",
+  tue: "martes",
+  wed: "miércoles",
+  thu: "jueves",
+  fri: "viernes",
+  sat: "sábado",
+};
+
 function formatClock12(hhmm) {
   const mins = clockMinutes(hhmm);
   if (mins == null) return "9 AM";
@@ -167,6 +177,7 @@ function nextOpeningInfo(dealer, date = new Date()) {
       const timeStr = formatClock12(todayHours.open);
       return {
         phrase: `today at ${timeStr}`,
+        phraseEs: `hoy a las ${timeStr}`,
         shortLabel: `today ${timeStr}`,
         dayKey: todayKey,
         openTime: timeStr,
@@ -184,12 +195,17 @@ function nextOpeningInfo(dealer, date = new Date()) {
     if (!h || clockMinutes(h.open) == null) continue;
     const timeStr = formatClock12(h.open);
     const dayName = DAY_NAMES[k] || "Monday";
+    const dayEs = DAY_NAMES_ES[k] || "lunes";
     if (offset === 1) {
       const phrase = todayHours
         ? `first thing tomorrow at ${timeStr}`
         : `first thing tomorrow (${dayName}) at ${timeStr}`;
+      const phraseEs = todayHours
+        ? `mañana a las ${timeStr}`
+        : `mañana (${dayEs}) a las ${timeStr}`;
       return {
         phrase,
+        phraseEs,
         shortLabel: `${dayName} ${timeStr}`,
         dayKey: k,
         openTime: timeStr,
@@ -197,6 +213,7 @@ function nextOpeningInfo(dealer, date = new Date()) {
     }
     return {
       phrase: `first thing ${dayName} at ${timeStr}`,
+      phraseEs: `el ${dayEs} a las ${timeStr}`,
       shortLabel: `${dayName} ${timeStr}`,
       dayKey: k,
       openTime: timeStr,
@@ -205,6 +222,7 @@ function nextOpeningInfo(dealer, date = new Date()) {
 
   return {
     phrase: "first thing tomorrow at 9 AM",
+    phraseEs: "mañana a las 9 AM",
     shortLabel: "tomorrow 9 AM",
     dayKey: "mon",
     openTime: "9 AM",

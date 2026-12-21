@@ -94,13 +94,27 @@ async function listOpenSlots(dealershipId, timeZone, limit = 8) {
   return slots;
 }
 
+const ES_WEEKDAYS = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+
 function resolveDay(text, timeZone) {
   const now = partsInZone(new Date(), timeZone);
   const raw = String(text || "").toLowerCase();
-  if (/\btoday\b/.test(raw)) return { year: now.year, month: now.month, day: now.day };
-  if (/\btomorrow\b/.test(raw)) return addDays(now.year, now.month, now.day, 1);
+  if (/\btoday\b/.test(raw) || /(?:^|[^\p{L}])hoy(?=$|[^\p{L}])/iu.test(raw)) {
+    return { year: now.year, month: now.month, day: now.day };
+  }
+  if (
+    /\btomorrow\b/.test(raw) ||
+    (/(?:^|[^\p{L}])ma[nñ]ana(?=$|[^\p{L}])/iu.test(raw) &&
+      !/(?:esta|la)\s+ma[nñ]ana/iu.test(raw))
+  ) {
+    return addDays(now.year, now.month, now.day, 1);
+  }
+  const folded = raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
   for (let i = 0; i < WEEKDAYS.length; i += 1) {
-    if (!new RegExp(`\\b${WEEKDAYS[i]}\\b`).test(raw)) continue;
+    const en = new RegExp(`\\b${WEEKDAYS[i]}\\b`);
+    const esName = ES_WEEKDAYS[i].normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const es = new RegExp(`(?:^|[^\\p{L}])${esName}s?(?=$|[^\\p{L}])`, "iu");
+    if (!en.test(raw) && !es.test(folded)) continue;
     let year = now.year;
     let month = now.month;
     let day = now.day;

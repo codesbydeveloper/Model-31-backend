@@ -3,7 +3,7 @@
  * Turns engine actions into TwiML. No Brain rules live here.
  * STEP 6: every spoken line uses Twilio's neural voice.
  */
-const { twilioSayXml, neuralVoice } = require("./voiceNeural");
+const { twilioSayXml, neuralVoice, isSpanishLang } = require("./voiceNeural");
 
 function publicVoiceBase() {
   const fromEnv = String(process.env.VOICE_PUBLIC_WEBHOOK_URL || "").trim();
@@ -60,10 +60,10 @@ function xmlEscape(value) {
     .replace(/'/g, "&apos;");
 }
 
-function sayXml(text) {
+function sayXml(text, language = "en") {
   const spoken = String(text || "").trim();
   if (!spoken) return "";
-  return twilioSayXml(xmlEscape(spoken));
+  return twilioSayXml(xmlEscape(spoken), language);
 }
 
 function twimlDocument(inner) {
@@ -77,13 +77,22 @@ const CONFIRM_HINTS = [
   "no", "nope", "nah", "wrong", "different number", "actually",
 ];
 
+const SPANISH_CUBAN_HINTS = [
+  "español", "espanol", "hola", "buenas", "por favor",
+  "guagua", "guaguas", "troca", "trocas", "camioneta", "carro", "carros",
+  "dale", "letra", "letras", "enganche", "mensualidad", "financiamiento",
+  "millaje", "millas", "cita", "claro", "bueno", "perfecto",
+  "cómo no", "de una", "exacto", "asere", "chévere",
+  "busco", "quiero", "tienen", "precio", "disponible",
+];
+
 const BASE_CAR_HINTS = [
   "Honda", "Toyota", "Ford", "Chevrolet", "Chevy", "Nissan", "BMW", "Mercedes",
   "Hyundai", "Kia", "Jeep", "Ram", "Subaru", "Mazda", "Volkswagen", "GMC",
   "Dodge", "Lexus", "Audi", "Tesla", "Acura", "Buick", "Cadillac", "Chrysler", "Volvo",
 ];
 
-function buildSpeechHints(dealerVehicles = []) {
+function buildSpeechHints(dealerVehicles = [], { language = "en" } = {}) {
   const seen = new Set();
   const list = [];
   const add = (word) => {
@@ -94,7 +103,15 @@ function buildSpeechHints(dealerVehicles = []) {
     seen.add(key);
     list.push(clean);
   };
-  CONFIRM_HINTS.forEach(add);
+  if (isSpanishLang(language)) {
+    SPANISH_CUBAN_HINTS.forEach(add);
+    CONFIRM_HINTS.forEach(add);
+  } else {
+    CONFIRM_HINTS.forEach(add);
+    add("español");
+    add("espanol");
+    SPANISH_CUBAN_HINTS.forEach(add);
+  }
   BASE_CAR_HINTS.forEach(add);
   for (const row of dealerVehicles) {
     add(row?.make);
@@ -111,13 +128,14 @@ function buildSpeechHints(dealerVehicles = []) {
 
 function actionToTwiml(action, callId, { hints = "" } = {}) {
   const say = String(action?.say || "").trim();
+  const language = isSpanishLang(action?.language) ? "es" : "en";
   if (action?.action === "hangup") {
-    return twimlDocument(`${sayXml(say)}<Hangup/>`);
+    return twimlDocument(`${sayXml(say, language)}<Hangup/>`);
   }
   if (action?.action === "staff_ring") {
     const phones = Array.isArray(action.dialPhones) ? action.dialPhones.filter(Boolean) : [];
     if (!phones.length) {
-      return twimlDocument(`${sayXml(say || "Thanks for calling. Goodbye.")}<Hangup/>`);
+      return twimlDocument(`${sayXml(say || "Thanks for calling. Goodbye.", language)}<Hangup/>`);
     }
     const timeout = Number(action.timeoutSeconds) > 0 ? Number(action.timeoutSeconds) : 25;
     const resultUrl = xmlEscape(twilioDialResultUrl(callId));
@@ -129,7 +147,7 @@ function actionToTwiml(action, callId, { hints = "" } = {}) {
   if (action?.action === "transfer") {
     const phones = Array.isArray(action.dialPhones) ? action.dialPhones.filter(Boolean) : [];
     if (!phones.length) {
-      return twimlDocument(`${sayXml(say || "Thanks for calling. Goodbye.")}<Hangup/>`);
+      return twimlDocument(`${sayXml(say || "Thanks for calling. Goodbye.", language)}<Hangup/>`);
     }
     const timeout = Number(action.timeoutSeconds) > 0 ? Number(action.timeoutSeconds) : 15;
     const resultUrl = xmlEscape(twilioDialResultUrl(callId));
@@ -138,14 +156,18 @@ function actionToTwiml(action, callId, { hints = "" } = {}) {
       .map((phone) => `<Number url="${whisperUrl}" method="POST">${xmlEscape(phone)}</Number>`)
       .join("");
     return twimlDocument(
-      `${sayXml(say)}<Dial timeout="${timeout}" action="${resultUrl}" method="POST">${numbers}</Dial>`
+      `${sayXml(say, language)}<Dial timeout="${timeout}" action="${resultUrl}" method="POST">${numbers}</Dial>`
     );
   }
   const turnUrl = xmlEscape(twilioTurnUrl(callId));
-  const hintAttr = hints ? ` hints="${xmlEscape(hints)}"` : "";
+  const spokenHints = hints || buildSpeechHints([], { language });
+  const hintAttr = spokenHints ? ` hints="${xmlEscape(spokenHints)}"` : "";
+  const inputAttr = action?.acceptDigits ? "speech dtmf" : "speech";
+  const digitsAttr = action?.acceptDigits ? ` numDigits="1"` : "";
+  const langAttr = language === "es" ? "es-US" : "en-US";
   return twimlDocument(
-    `<Gather input="speech" action="${turnUrl}" method="POST" speechModel="phone_call" enhanced="true" speechTimeout="auto" timeout="6" language="en-US" actionOnEmptyResult="true"${hintAttr}>` +
-      `${sayXml(say || "Thanks for calling. How can I help you?")}` +
+    `<Gather input="${inputAttr}"${digitsAttr} action="${turnUrl}" method="POST" speechModel="phone_call" enhanced="true" speechTimeout="auto" timeout="6" language="${langAttr}" actionOnEmptyResult="true"${hintAttr}>` +
+      `${sayXml(say || "Thanks for calling. How can I help you?", language)}` +
       `</Gather>`
   );
 }
@@ -156,6 +178,7 @@ function readTwilioCall(body = {}, query = {}) {
     from: String(body.From || body.from || "").trim(),
     to: String(body.To || body.to || "").trim(),
     speech: String(body.SpeechResult || body.speechResult || body.Digits || "").trim(),
+    digits: String(body.Digits || body.digits || "").trim(),
     direction: String(body.Direction || body.direction || "").trim().toLowerCase(),
     callStatus: String(body.CallStatus || body.callStatus || "").trim().toLowerCase(),
     dialStatus: String(body.DialCallStatus || body.dialCallStatus || "").trim().toLowerCase(),

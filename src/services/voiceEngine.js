@@ -30,6 +30,27 @@ const {
   isRealName,
 } = require("./voiceAppointmentService");
 const { classifyConfirmation, buyerAgrees } = require("./bookingGuard");
+const { getLeadLanguage, setLeadLanguage, detectSpanish, detectAndSaveLeadLanguage, spanishCallerTag } = require("./languageService");
+const {
+  inventorySpokenAnswerEs,
+  speakPricesInSpanish,
+  SYSTEM_ES,
+  afterHoursLineEs,
+  missedKnownLineEs,
+  missedBuyerSmsEs,
+} = require("./voiceSpanish");
+
+const ES_SWITCH_LINE = "¡Perfecto! Con gusto le atiendo en español. ¿En qué le puedo ayudar hoy?";
+const SPANISH_REQUEST_WORDS_RE =
+  /(?:^|[^\p{L}])(hola|buenas|buenos\s+d[ií]as|oye|por\s+favor|en|in|speak|habla|hablas|hablan|puede|puedes|me|español|espanol|spanish)(?=$|[^\p{L}])/giu;
+
+/** True when the caller only asked for Spanish ("español", "¿Hablas español?") with no other request. */
+function isBareSpanishRequest(text) {
+  const src = String(text || "");
+  if (!/(español|espanol|spanish)/iu.test(src)) return false;
+  const rest = src.replace(SPANISH_REQUEST_WORDS_RE, " ").replace(/[^\p{L}\p{N}]+/gu, "");
+  return rest.length === 0;
+}
 const {
   guardAiReply,
   effectiveQuoteFloor,
@@ -51,15 +72,21 @@ const MISSED_SMS_LINE = "Sorry we missed you. I sent you a text. Goodbye.";
 const MISSED_MESSAGE_LINE =
   "Sorry we missed you. Please leave your name and number after the tone.";
 const NO_TRANSFER_LINE =
-  "I cannot connect you right now. Please leave your name and number, and we will call you back.";
+  "Our team is tied up on another line right now. What's your name and the best number to reach you, and we will call you right back?";
 
 const HANGUP_RE =
   /^\s*(bye|goodbye|good bye|hang up|that's all|thats all|no thanks|stop)\s*[.!]?\s*$/i;
 const TRANSFER_RE =
   /\b((talk|speak|connect|transfer)( me)?( to| with)? (a |the )?(salesperson|sales person|sales rep|sales|someone|a person|person|human|manager|closer|bdc|rep|agent)|transfer( me)?|live (person|agent|rep)|real person|human please|(get|give) me (a |the )?(salesperson|sales person|manager|person|human)|want (a |the )?(salesperson|sales person|person|human|manager))\b/i;
 
-function actionSayListen(say) {
-  return { action: "say_listen", say: String(say || "").trim(), listen: true };
+function actionSayListen(say, { language = "en", acceptDigits = false } = {}) {
+  return {
+    action: "say_listen",
+    say: String(say || "").trim(),
+    listen: true,
+    language: language === "es" ? "es" : "en",
+    acceptDigits: Boolean(acceptDigits),
+  };
 }
 
 function actionTransfer(say, transferTo, dialPhones, timeoutSeconds = 15, whisper = "") {
@@ -74,8 +101,13 @@ function actionTransfer(say, transferTo, dialPhones, timeoutSeconds = 15, whispe
   };
 }
 
-function actionHangup(say) {
-  return { action: "hangup", say: String(say || HANGUP_LINE).trim(), listen: false };
+function actionHangup(say, { language = "en" } = {}) {
+  return {
+    action: "hangup",
+    say: String(say || HANGUP_LINE).trim(),
+    listen: false,
+    language: language === "es" ? "es" : "en",
+  };
 }
 
 function actionStaffRing(phones, timeoutSeconds) {
@@ -95,10 +127,22 @@ function staffRingPhones(dealer) {
   return phones.filter((phone) => phone && phone !== manager);
 }
 
-function greetingFor(dealerName, context = {}) {
+function greetingFor(dealerName, context = {}, lang = "en") {
   const name = String(dealerName || "the dealership").trim() || "the dealership";
   const vehicle = String(context?.vehicle || "").trim();
   const firstName = String(context?.firstName || "").trim();
+
+  if (lang === "es") {
+    const hi = firstName
+      ? `¡Gracias por llamar a ${name}, ${firstName}!`
+      : `¡Gracias por llamar a ${name}!`;
+    if (vehicle) {
+      return `${hi} Soy el asistente virtual y esta llamada puede ser grabada. ¿Llama por el ${vehicle}?`;
+    }
+    return `${hi} Soy el asistente virtual y esta llamada puede ser grabada. ¿En qué le puedo ayudar hoy?`;
+  }
+
+  let base;
   if (vehicle) {
     const channel = String(context?.lastChannel || "").toLowerCase();
     const how =
@@ -108,9 +152,11 @@ function greetingFor(dealerName, context = {}) {
           ? "you texted us about"
           : "you asked us about";
     const hi = firstName ? `Thanks for calling ${name}, ${firstName}!` : `Thanks for calling ${name}!`;
-    return `${hi} This call may be recorded. Are you calling about the ${vehicle} ${how}?`;
+    base = `${hi} This call may be recorded. Are you calling about the ${vehicle} ${how}?`;
+  } else {
+    base = `Thanks for calling ${name}! I'm the virtual assistant, and this call may be recorded. How can I help you?`;
   }
-  return `Thanks for calling ${name}! I'm the virtual assistant, and this call may be recorded. How can I help you?`;
+  return `${base} Para español, diga español o presione dos.`;
 }
 
 function speakForPhone(text, { maxSentences = 2 } = {}) {
@@ -131,7 +177,7 @@ function speakForPhone(text, { maxSentences = 2 } = {}) {
   if (maxSentences > 0) {
     next = sentences.slice(0, maxSentences).join(" ").trim();
   }
-  if (next.length > 240) next = next.slice(0, 237).trim();
+  if (next.length > 280) next = next.slice(0, 277).trim();
   return next;
 }
 
@@ -159,12 +205,13 @@ function buyerAskedPrices(text) {
 }
 
 function asksAboutCar(text) {
-  return /\b(have|available|got|price|cost|how much|looking for|interested in|car|vehicle|suv|truck|accord|camry|civic|corolla|rav4|f-?150|silverado|mustang)\b/i.test(
+  return /(?:^|[^\p{L}])(have|available|got|price|cost|how much|looking for|interested in|car|vehicle|suv|truck|accord|camry|civic|corolla|rav4|f-?150|silverado|mustang|precio|carro|carros|troca|trocas|guagua|guaguas|camioneta|busco|tienen|millaje)(?=$|[^\p{L}])/iu.test(
     String(text || "")
   );
 }
 
-function inventorySpokenAnswer(top) {
+function inventorySpokenAnswer(top, language = "en") {
+  if (language === "es") return inventorySpokenAnswerEs(top);
   if (!top) return "";
   const label =
     String(top.vehicle || "").trim() ||
@@ -230,7 +277,7 @@ async function belowFloorPush(dealershipId, leadId, text) {
   return asked.some((amount) => amount < limit);
 }
 
-async function hardenSpokenReply(dealer, lead, text, reply, vehicle) {
+async function hardenSpokenReply(dealer, lead, text, reply, vehicle, language = "en") {
   const guarded = await guardAiReply({
     dealershipId: dealer.id,
     text: reply,
@@ -245,7 +292,8 @@ async function hardenSpokenReply(dealer, lead, text, reply, vehicle) {
   if (regular && asking > 0) {
     next = enforceNeverBelowFloor(next, asking).text;
   }
-  return speakForPhone(next);
+  if (language === "es") next = speakPricesInSpanish(next);
+  return speakForPhone(next, { maxSentences: 2 });
 }
 
 function phoneList(raw) {
@@ -334,10 +382,11 @@ function whisperLine(lead) {
       : "Regular";
   const buyerBit = who ? `Buyer ${who}` : "Buyer";
   const budgetBit = budget ? `, budget ~${budget.replace(/^~/, "")}` : "";
-  return `${buyerBit}, ${vehicle}${budgetBit}, ${tier}. Connecting now.`;
+  return `${spanishCallerTag(lead)}${buyerBit}, ${vehicle}${budgetBit}, ${tier}. Connecting now.`;
 }
 
-function missedBuyerSms(lead) {
+function missedBuyerSms(lead, lang = "en") {
+  if (lang === "es") return missedBuyerSmsEs(lead);
   const name = namedBuyer(lead);
   const vehicle = String(lead?.vehicle || "").trim();
   const about = vehicle ? ` about the ${vehicle}` : "";
@@ -428,8 +477,7 @@ async function saveCallState(call, patch = {}) {
   return memory;
 }
 
-async function aiBlocked(dealershipId, leadId, phone) {
-  if (await isAiPaused()) return true;
+async function isTakeoverActive(dealershipId, leadId, phone) {
   const gate = await shouldSkipAiReply({
     dealershipId,
     leadId,
@@ -439,8 +487,13 @@ async function aiBlocked(dealershipId, leadId, phone) {
 }
 
 async function spokenReply(dealer, leadId, text) {
+  const lang = await detectAndSaveLeadLanguage(leadId, text);
   if (await belowFloorPush(dealer.id, leadId, text)) {
-    return speakForPhone(TRANSFER_OFFER);
+    return speakForPhone(
+      lang === "es"
+        ? "No puedo bajar a ese precio. ¿Quiere que lo conecte con un vendedor?"
+        : TRANSFER_OFFER
+    );
   }
 
   const found = await matchedVehicle(dealer.id, leadId, text);
@@ -451,12 +504,17 @@ async function spokenReply(dealer, leadId, text) {
         dealer,
         found.lead,
         text,
-        inventorySpokenAnswer(found.top),
-        found.top
+        inventorySpokenAnswer(found.top, lang),
+        found.top,
+        lang
       );
     }
     if (found.matched === false && /\b(accord|camry|civic|corolla|rav4|f-?150|silverado|mustang)\b/i.test(text)) {
-      return speakForPhone(NO_CAR_LINE);
+      return speakForPhone(
+        lang === "es"
+          ? "Ahora mismo no veo ese carro en el lote. ¿En qué más le puedo ayudar?"
+          : NO_CAR_LINE
+      );
     }
   }
 
@@ -466,14 +524,17 @@ async function spokenReply(dealer, leadId, text) {
     leadId,
     lastUserMessage: text,
     persistBuyerPath: true,
-    maxReplyLen: 220,
+    maxReplyLen: lang === "es" ? 280 : 220,
     channel: "voice",
   });
-  const reply = String(decision?.generatedResponse || "").trim() ||
-    "I can help with that. What car are you looking at?";
+  const reply =
+    String(decision?.generatedResponse || "").trim() ||
+    (lang === "es"
+      ? "Con gusto le ayudo. ¿Qué carro está buscando?"
+      : "I can help with that. What car are you looking at?");
   const top = decision?.matchedByToken ? decision.inventoryMatches?.[0] || found.top : found.top;
   if (top) await rememberVehicle(leadId, top);
-  return hardenSpokenReply(dealer, found.lead, text, reply, top);
+  return hardenSpokenReply(dealer, found.lead, text, reply, top, lang);
 }
 
 async function loadCallerContext(leadId) {
@@ -513,15 +574,18 @@ async function loadCallerContext(leadId) {
 }
 
 async function greetAi(call, dealer) {
-  const context = await loadCallerContext(call.lead_id);
-  const greeting = speakForPhone(greetingFor(dealer.name, context), { maxSentences: 0 });
+  const [context, lang] = await Promise.all([
+    loadCallerContext(call.lead_id),
+    getLeadLanguage(call.lead_id),
+  ]);
+  const greeting = speakForPhone(greetingFor(dealer.name, context, lang), { maxSentences: 0 });
   await markCall(call.id, { status: "ai_active" });
   await saveTurn(call.lead_id, "AI", greeting);
   return {
     callId: call.id,
     leadId: call.lead_id,
     dealershipId: dealer.id,
-    ...actionSayListen(greeting),
+    ...actionSayListen(greeting, { language: lang, acceptDigits: lang !== "es" }),
   };
 }
 
@@ -563,8 +627,32 @@ async function startCall({ callId, dealershipId, from, to, carrier, now } = {}) 
     };
   }
 
-  if (await aiBlocked(dealer.id, lead.id, fromNumber)) {
-    return beginTransfer({ id, lead_id: lead.id, dealership_id: dealer.id, from_number: fromNumber }, dealer, PAUSED_LINE);
+  if (await isAiPaused()) {
+    const paused =
+      (await getLeadLanguage(lead.id)) === "es" ? SYSTEM_ES.paused : PAUSED_LINE;
+    return beginTransfer(
+      { id, lead_id: lead.id, dealership_id: dealer.id, from_number: fromNumber },
+      dealer,
+      paused,
+      "",
+      now
+    );
+  }
+
+  // Human takeover mutes SMS only. On Voice: during business hours, try ringing
+  // the closer first; if no answer or after hours, the AI answers normally.
+  if (await isTakeoverActive(dealer.id, lead.id, fromNumber)) {
+    const closer = normalizePhone(dealer.senior_closer_mobile);
+    if (closer && !dealer.voice_test_mode && isWithinBusinessHours(dealer, now)) {
+      await markCall(id, { status: "ringing_staff" });
+      return {
+        callId: id,
+        leadId: lead.id,
+        dealershipId: dealer.id,
+        ...actionStaffRing([closer], transferTimeout(dealer)),
+      };
+    }
+    return greetAi({ id, lead_id: lead.id }, dealer);
   }
 
   return greetAi({ id, lead_id: lead.id }, dealer);
@@ -593,7 +681,7 @@ async function handleStaffResult(callId, dialStatus) {
     return { callId, leadId: call.lead_id, dealershipId: dealer.id, ...actionHangup("") };
   }
 
-  if (await aiBlocked(dealer.id, call.lead_id, call.from_number)) {
+  if (await isAiPaused()) {
     await markCall(callId, { missed: 1 });
     return beginTransfer(call, dealer, PAUSED_LINE);
   }
@@ -636,14 +724,23 @@ async function doTransfer(call, dealer, spoken = "", say = TRANSFER_LINE) {
       await sendCloserCallbackSms({
         dealershipId: dealer.id,
         closerPhone,
-        body: `Missed transfer callback: ${info.name || "Caller"} (${info.phone || "no number"}).`,
+        body: `${spanishCallerTag(lead)}Missed transfer callback: ${info.name || "Caller"} (${info.phone || "no number"}).`,
       });
     }
     if (info.bothKnown) {
+      const lang = await getLeadLanguage(call.lead_id);
       const who = info.first ? `, ${info.first}` : "";
-      return hangUp(call.id, `Sorry, no one is available right now${who}. Someone from our team will call you right back.`);
+      return hangUp(
+        call.id,
+        lang === "es"
+          ? missedKnownLineEs(info.first)
+          : `Sorry, no one is available right now${who}. Someone from our team will call you right back.`
+      );
     }
-    const result = actionSayListen(NO_TRANSFER_LINE);
+    const lang = await getLeadLanguage(call.lead_id);
+    const result = actionSayListen(lang === "es" ? SYSTEM_ES.noTransfer : NO_TRANSFER_LINE, {
+      language: lang,
+    });
     await saveTurn(call.lead_id, "AI", result.say);
     await markCall(call.id, { status: "ai_active" });
     return { callId: call.id, leadId: call.lead_id, dealershipId: call.dealership_id, ...result };
@@ -656,7 +753,10 @@ async function doTransfer(call, dealer, spoken = "", say = TRANSFER_LINE) {
 }
 
 async function askTransferConsent(call) {
-  const result = actionSayListen(CONSENT_LINE);
+  const lang = await getLeadLanguage(call.lead_id);
+  const result = actionSayListen(lang === "es" ? SYSTEM_ES.consent : CONSENT_LINE, {
+    language: lang,
+  });
   await saveTurn(call.lead_id, "AI", result.say);
   await markCall(call.id, { status: "sms_consent" });
   return { callId: call.id, leadId: call.lead_id, dealershipId: call.dealership_id, ...result };
@@ -672,16 +772,21 @@ async function beginTransfer(call, dealer, say = TRANSFER_LINE, spoken = "", now
     const lead = call.lead_id ? await Lead.findById(call.lead_id) : null;
     const callerName = mem.name || lead?.customerName || "Caller";
     const callerPhone = mem.phone || call.from_number || "";
-    const line = `We're currently closed. Our Senior Closer will call you ${open.phrase}.`;
+    const lang = await getLeadLanguage(call.lead_id);
+    const line =
+      lang === "es"
+        ? afterHoursLineEs(open)
+        : `We're currently closed. Our Senior Closer will call you ${open.phrase}.`;
     await saveCallState(call, {
       outcome: `after_hours_callback:${open.shortLabel}`,
     });
     const closerPhone = normalizePhone(dealer.senior_closer_mobile);
     if (closerPhone) {
+      const tag = spanishCallerTag(lead);
       await sendCloserCallbackSms({
         dealershipId: dealer.id,
         closerPhone,
-        body: `After-hours callback (${open.phrase}): ${callerName} (${callerPhone || "no number"}).`,
+        body: `${tag}After-hours callback (${open.phrase}): ${callerName} (${callerPhone || "no number"}).`,
       });
     }
     return hangUp(call.id, line);
@@ -700,7 +805,14 @@ async function transferCall(callId, spoken = "", now = new Date()) {
   }
   await saveCallState(call, { transferRequested: true });
   const dealer = await loadDealer(call.dealership_id);
-  return beginTransfer(call, dealer, TRANSFER_LINE, spoken, now);
+  const lang = await getLeadLanguage(call.lead_id);
+  return beginTransfer(
+    call,
+    dealer,
+    lang === "es" ? SYSTEM_ES.transfer : TRANSFER_LINE,
+    spoken,
+    now
+  );
 }
 
 async function whisperForCall(callId) {
@@ -723,11 +835,12 @@ async function finishMissedTransfer(call, dealer, now) {
   const info = knownCallerInfo(call, lead);
   await saveCallState(call, { outcome: "transfer_missed" });
   const closerPhone = normalizePhone(dealer?.senior_closer_mobile);
+  const lang = await getLeadLanguage(call.lead_id);
   if (closerPhone) {
     await sendCloserCallbackSms({
       dealershipId: call.dealership_id,
       closerPhone,
-      body: `Missed transfer callback: ${info.name || "Caller"} (${info.phone || "no number"}).`,
+      body: `${spanishCallerTag(lead)}Missed transfer callback: ${info.name || "Caller"} (${info.phone || "no number"}).`,
     });
   }
   let sms = { sent: false, reason: "NO_CONSENT" };
@@ -736,12 +849,13 @@ async function finishMissedTransfer(call, dealer, now) {
       dealershipId: call.dealership_id,
       leadId: call.lead_id,
       phone: call.from_number || lead?.customerPhone,
-      body: missedBuyerSms(lead),
+      body: missedBuyerSms(lead, lang),
       now,
     });
   }
   if (sms.sent) {
-    await saveTurn(call.lead_id, "AI", MISSED_SMS_LINE);
+    const line = lang === "es" ? SYSTEM_ES.missedSms : MISSED_SMS_LINE;
+    await saveTurn(call.lead_id, "AI", line);
     await finalizeVoiceCall(call.id, { status: "missed" });
     return {
       callId: call.id,
@@ -749,12 +863,15 @@ async function finishMissedTransfer(call, dealer, now) {
       dealershipId: call.dealership_id,
       smsSent: true,
       smsReason: null,
-      ...actionHangup(MISSED_SMS_LINE),
+      ...actionHangup(line, { language: lang }),
     };
   }
   if (info.bothKnown) {
     const who = info.first ? `, ${info.first}` : "";
-    const line = `Sorry we missed you${who}. Someone from our team will call you right back. Goodbye.`;
+    const line =
+      lang === "es"
+        ? missedKnownLineEs(info.first)
+        : `Sorry we missed you${who}. Someone from our team will call you right back. Goodbye.`;
     await saveTurn(call.lead_id, "AI", line);
     await finalizeVoiceCall(call.id, { status: "missed" });
     return {
@@ -763,17 +880,18 @@ async function finishMissedTransfer(call, dealer, now) {
       dealershipId: call.dealership_id,
       smsSent: false,
       smsReason: sms.reason || "NO_CONSENT",
-      ...actionHangup(line),
+      ...actionHangup(line, { language: lang }),
     };
   }
-  await saveTurn(call.lead_id, "AI", MISSED_MESSAGE_LINE);
+  const leaveLine = lang === "es" ? SYSTEM_ES.missedMessage : MISSED_MESSAGE_LINE;
+  await saveTurn(call.lead_id, "AI", leaveLine);
   return {
     callId: call.id,
     leadId: call.lead_id,
     dealershipId: call.dealership_id,
     smsSent: false,
     smsReason: sms.reason || "NO_CONSENT",
-    ...actionSayListen(MISSED_MESSAGE_LINE),
+    ...actionSayListen(leaveLine, { language: lang }),
   };
 }
 
@@ -814,7 +932,8 @@ async function handleDialResult(callId, dialStatus, now) {
 
 async function hangUp(callId, say = HANGUP_LINE) {
   const call = await loadCall(callId);
-  const result = actionHangup(say);
+  const lang = call?.lead_id ? await getLeadLanguage(call.lead_id) : "en";
+  const result = actionHangup(say, { language: lang });
   if (call?.lead_id) await saveTurn(call.lead_id, "AI", result.say);
   if (call) {
     await pool.query(
@@ -834,7 +953,19 @@ async function hangUp(callId, say = HANGUP_LINE) {
   };
 }
 
-async function handleTurn(callId, text) {
+/** Every spoken / listening reply follows the lead's saved language (Twilio Gather + Say es-US / en-US). */
+async function handleTurn(callId, text, options = {}) {
+  const result = await runTurn(callId, text, options);
+  if (result?.leadId && result.language !== "es") {
+    if ((await getLeadLanguage(result.leadId)) === "es") {
+      result.language = "es";
+      if (result.action === "say_listen") result.acceptDigits = false;
+    }
+  }
+  return result;
+}
+
+async function runTurn(callId, text, { digits = "" } = {}) {
   const call = await loadCall(callId);
   if (!call) {
     return { callId, ...actionHangup("This call is no longer active. Goodbye.") };
@@ -844,14 +975,47 @@ async function handleTurn(callId, text) {
   }
 
   const dealer = await loadDealer(call.dealership_id);
+  const dtmf = String(digits || "").trim();
   const spoken = String(text || "").trim();
+
+  // Keypad "2" from the bilingual greeting switches immediately to Spanish
+  if (dtmf === "2" || (!dtmf && spoken === "2")) {
+    await setLeadLanguage(call.lead_id, "es");
+    await saveTurn(call.lead_id, "CUSTOMER", "2");
+    await saveTurn(call.lead_id, "AI", ES_SWITCH_LINE);
+    return {
+      callId,
+      leadId: call.lead_id,
+      dealershipId: call.dealership_id,
+      ...actionSayListen(ES_SWITCH_LINE, { language: "es" }),
+    };
+  }
+
   if (spoken) await saveTurn(call.lead_id, "CUSTOMER", spoken);
+
+  // Mid-call auto-switch: caller says "español" or speaks Spanish
+  if (spoken && detectSpanish(spoken)) {
+    await setLeadLanguage(call.lead_id, "es");
+    if (isBareSpanishRequest(spoken)) {
+      await saveTurn(call.lead_id, "AI", ES_SWITCH_LINE);
+      return {
+        callId,
+        leadId: call.lead_id,
+        dealershipId: call.dealership_id,
+        ...actionSayListen(ES_SWITCH_LINE, { language: "es" }),
+      };
+    }
+  }
+
+  const lang = await getLeadLanguage(call.lead_id);
 
   if (!spoken) {
     if (String(call.status || "") === "reask") {
-      return hangUp(callId, SILENCE_GOODBYE_LINE);
+      return hangUp(callId, lang === "es" ? SYSTEM_ES.silence : SILENCE_GOODBYE_LINE);
     }
-    const again = actionSayListen(REPEAT_LINE);
+    const again = actionSayListen(lang === "es" ? SYSTEM_ES.repeat : REPEAT_LINE, {
+      language: lang,
+    });
     await markCall(call.id, { status: "reask" });
     await saveTurn(call.lead_id, "AI", again.say);
     return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...again };
@@ -862,19 +1026,22 @@ async function handleTurn(callId, text) {
   }
 
   if (HANGUP_RE.test(spoken) && String(call.status || "") !== "sms_consent") {
-    return hangUp(callId, HANGUP_LINE);
+    return hangUp(callId, lang === "es" ? SYSTEM_ES.hangup : HANGUP_LINE);
   }
 
   if (String(call.status || "") === "sms_consent") {
     const decision = classifyConfirmation(spoken);
+    const connect = lang === "es" ? SYSTEM_ES.transfer : TRANSFER_LINE;
     if (decision === "no") {
-      return doTransfer(call, dealer, spoken, TRANSFER_LINE);
+      return doTransfer(call, dealer, spoken, connect);
     }
     if (decision === "yes") {
       await saveVoiceConsent(call.lead_id, callId);
-      return doTransfer(call, dealer, spoken, TRANSFER_LINE);
+      return doTransfer(call, dealer, spoken, connect);
     }
-    const again = actionSayListen(CONSENT_LINE);
+    const again = actionSayListen(lang === "es" ? SYSTEM_ES.consent : CONSENT_LINE, {
+      language: lang,
+    });
     await saveTurn(call.lead_id, "AI", again.say);
     return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...again };
   }
@@ -889,7 +1056,7 @@ async function handleTurn(callId, text) {
 
   if (
     !dealer ||
-    (await aiBlocked(call.dealership_id, call.lead_id, call.from_number)) ||
+    (await isAiPaused()) ||
     (!callMem.bookingConfirmed && TRANSFER_RE.test(spoken))
   ) {
     return transferCall(callId, spoken);
@@ -904,7 +1071,7 @@ async function handleTurn(callId, text) {
         return hangUp(callId, appointment.say);
       }
       if (appointment.say) {
-        const booked = actionSayListen(appointment.say);
+        const booked = actionSayListen(appointment.say, { language: lang });
         await saveTurn(call.lead_id, "AI", booked.say);
         return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...booked };
       }

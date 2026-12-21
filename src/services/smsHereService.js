@@ -5,6 +5,7 @@ const { sendDealSheetEmail } = require("./postmarkService");
 const { pushCrmAdfHandoff } = require("./crmAdfService");
 const { formatDisplayPhone } = require("../utils/smsPhone");
 const { resolveSeniorCloserRecipients } = require("./seniorCloserAlertService");
+const { spanishCallerTag } = require("./languageService");
 
 const JOHN_REPLY = "Got it! Our manager has your details and is bringing the keys out now.";
 
@@ -198,7 +199,8 @@ async function handleHereArrival({ message, account }) {
   }
 
   // STEP 6: prefer Senior Closer cell; else manager / sales alert phones.
-  const managerBody = `VIP ON LOT (${displayPhone}):\n${sheet}`;
+  const spanishTag = spanishCallerTag(lead);
+  const managerBody = `${spanishTag}VIP ON LOT (${displayPhone}):\n${sheet}`;
   const alertTargets = resolveSeniorCloserRecipients({
     seniorCloserMobile: account.seniorCloserMobile,
     salesAlertPhones: account.salesAlertPhones,
@@ -221,7 +223,7 @@ async function handleHereArrival({ message, account }) {
     to: account.managerEmail,
     customerName: displayName(lead, displayPhone),
     phone: displayPhone,
-    sheet,
+    sheet: spanishTag ? `${spanishTag.trim()}\n${sheet}` : sheet,
   });
 
   try {

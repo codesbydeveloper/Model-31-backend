@@ -25,6 +25,8 @@ function channelBadge(channel) {
 }
 
 function buildCopyNote(row, extras = {}) {
+  const lang = String(row.preferred_language || extras.preferredLanguage || "").toLowerCase();
+  const spanishTag = lang === "es" || lang.startsWith("es-") ? "[SPANISH CALLER]" : "";
   const sourceCode = String(row.source_code || extras.sourceCode || "").trim() || "DEALER";
   const repName = String(row.salesperson_name || extras.salespersonName || "").trim();
   const sourceLabel =
@@ -35,6 +37,7 @@ function buildCopyNote(row, extras = {}) {
   const buyer = buyerTierBadges(row.buyer_tier || extras.buyerTier);
   const ch = channelBadge(extras.channel || row.last_channel || "sms");
   const lines = [
+    ...(spanishTag ? [spanishTag] : []),
     `Customer: ${row.customer_name || "Unknown"}`,
     `Phone: ${row.customer_phone || "-"}`,
     `Email: ${row.customer_email || "-"}`,
@@ -103,6 +106,7 @@ function mapThread(row) {
     onLotBadge: onLot ? "VIP ON LOT" : "",
     vipOnLot: onLot,
     vipOnLotBadge: onLot ? "🟠 VIP ON LOT" : "",
+    preferredLanguage: String(row.preferred_language || "en").toLowerCase() === "es" ? "es" : "en",
     badges: {
       tier: buyer.tierBadge,
       tierLabel: buyer.tierLabel,
@@ -187,7 +191,7 @@ async function listConversationLeads(dealershipId, search = "") {
   const [rows] = await pool.query(
     `SELECT l.id, l.customer_name, l.customer_phone, l.customer_email, l.vehicle, l.source,
       l.source_code, l.locked, l.status, l.on_lot, l.on_lot_at, l.human_takeover,
-      l.buyer_tier, l.salesperson_id, u.name AS salesperson_name, l.updated_at,
+      l.buyer_tier, l.preferred_language, l.salesperson_id, u.name AS salesperson_name, l.updated_at,
       (SELECT message FROM conversation_messages cm
        WHERE cm.lead_id = l.id ORDER BY cm.created_at DESC LIMIT 1) AS last_message,
       (SELECT cm.channel FROM conversation_messages cm

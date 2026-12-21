@@ -73,6 +73,7 @@ function mapRow(row) {
     consentSource: row.consent_source || "",
     consentIpOrSignature: row.consent_ip_or_signature || "",
     optedOut: Boolean(Number(row.opted_out)),
+    preferredLanguage: String(row.preferred_language || "en").toLowerCase() === "es" ? "es" : "en",
     timezone: row.timezone || "",
     pipeline: row.pipeline,
     notes: row.notes || "",

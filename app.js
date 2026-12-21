@@ -74,8 +74,11 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: "15mb" }));
-app.use(express.urlencoded({ extended: false, limit: "15mb" }));
+function captureRawBody(req, _res, buf) {
+  req.rawBody = buf;
+}
+app.use(express.json({ limit: "15mb", verify: captureRawBody }));
+app.use(express.urlencoded({ extended: false, limit: "15mb", verify: captureRawBody }));
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
 
 async function healthCheck(req, res) {
