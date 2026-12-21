@@ -21,7 +21,7 @@ const {
 } = require("./voiceAnswerMode");
 const { sendBuyerMissedSms } = require("./voiceTransferAlert");
 const { finalizeVoiceCall } = require("./voiceCallClose");
-const { maybeBookVoiceAppointment } = require("./voiceAppointmentService");
+const { maybeBookVoiceAppointment, guardVoiceReply } = require("./voiceAppointmentService");
 const {
   guardAiReply,
   effectiveQuoteFloor,
@@ -202,6 +202,7 @@ async function matchedVehicle(dealershipId, leadId, text) {
   });
   return {
     lead,
+    source: inventory.source,
     matched: Boolean(inventory.matchedByToken),
     top: inventory.matchedByToken ? inventory.matches?.[0] || null : null,
   };
@@ -427,7 +428,7 @@ async function spokenReply(dealer, leadId, text) {
   }
 
   const found = await matchedVehicle(dealer.id, leadId, text);
-  if (asksAboutCar(text)) {
+  if (asksAboutCar(text) && found.source !== "browse") {
     if (found.top) {
       await rememberVehicle(leadId, found.top);
       return hardenSpokenReply(
@@ -805,6 +806,17 @@ async function handleTurn(callId, text) {
     reply = await spokenReply(dealer, call.lead_id, spoken);
   } catch (err) {
     console.error("[VOICE] Brain turn failed:", err.message);
+  }
+  try {
+    const fresh = (await loadCall(callId)) || call;
+    const guarded = await guardVoiceReply(dealer, fresh, reply);
+    if (guarded) {
+      await saveBookingState(call.id, guarded);
+      if (guarded.say) reply = guarded.say;
+      if (guarded.blocked) console.log(`[VOICE] Booking guard blocked a false "booked" reply on ${callId}.`);
+    }
+  } catch (err) {
+    console.error("[VOICE] Booking guard failed:", err.message);
   }
   const result = actionSayListen(reply);
   await saveTurn(call.lead_id, "AI", result.say);

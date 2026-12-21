@@ -9,6 +9,7 @@
 const Appointment = require("../models/Appointment");
 const Lead = require("../models/Lead");
 const { normalizePhone } = require("../utils/smsPhone");
+const { claimsBooked, buyerAgrees } = require("./bookingGuard");
 const {
   extractRequestedSlot,
   findHost,
@@ -31,7 +32,9 @@ const NAME_STOP_WORDS = new Set([
   "here", "for", "a", "an", "the", "to", "at", "on", "is", "am", "my",
   "name", "isn", "was", "were", "this", "that", "what", "are", "your",
   "you", "do", "does", "can", "could", "would", "when", "how", "much",
-  "it", "there", "any", "and",
+  "it", "there", "any", "and", "sounds", "sound", "great", "good", "perfect",
+  "works", "work", "fine", "cool", "awesome", "alright", "right", "correct",
+  "deal", "lets", "let's", "do", "that's", "thats", "me",
 ]);
 
 function wantsAppointment(text) {
@@ -285,7 +288,12 @@ function phoneReadbackLine(memory) {
  */
 async function maybeBookVoiceAppointment(dealer, call, text) {
   if (!dealer?.id || !call?.lead_id) return null;
-  const inBooking = String(call.booking_stage || "") === "collecting";
+  const stage = String(call.booking_stage || "");
+  const timezone0 = dealer.timezone || "America/New_York";
+  const acceptsOffer =
+    stage === "offered" &&
+    (buyerAgrees(text) || Boolean(extractRequestedSlot(text, timezone0)));
+  const inBooking = stage === "collecting" || acceptsOffer;
   if (!inBooking && !wantsAppointment(text)) return null;
 
   const leadId = call.lead_id;
@@ -500,9 +508,78 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
   };
 }
 
+const PROPOSAL_RE =
+  /\b(how about|would|does|do you want|want to|can you|could you|works? for you|come in|stop by|swing by|visit|test drive|see you)\b/i;
+const HOURS_TALK_RE = /\b(open|close[sd]?|hours)\b/i;
+
+/** A time the AI itself proposed ("How about tomorrow at 10 AM for a test drive?"). */
+function proposedSlot(reply, timezone) {
+  const src = String(reply || "");
+  if (!DAY_WORD_RE.test(src) || !PROPOSAL_RE.test(src) || HOURS_TALK_RE.test(src)) return null;
+  const slot = extractRequestedSlot(src, timezone);
+  return slot && slot.withinHours ? slot : null;
+}
+
+function anySlotIn(reply, timezone) {
+  const slot = extractRequestedSlot(String(reply || ""), timezone);
+  return slot && slot.withinHours && DAY_WORD_RE.test(String(reply || "")) ? slot : null;
+}
+
+/**
+ * Runs on every Brain voice reply.
+ * - Reply claims "you're booked" but no appointment exists → replace it with the
+ *   next booking question (day/time → full name → phone read-back).
+ * - Reply proposes a time → remember it as an offer (stage "offered") so a
+ *   "Sounds great" next turn enters the booking flow instead of the Brain.
+ * Returns { say, memory, stage } or null (reply unchanged, offer cleared).
+ */
+async function guardVoiceReply(dealer, call, reply) {
+  if (!dealer?.id || !call?.lead_id) return null;
+  const timezone = dealer.timezone || "America/New_York";
+  const memory = parseBookingMemory(call.booking_memory, call.from_number || "");
+
+  if (claimsBooked(reply) && !(await Appointment.findByLead(call.lead_id))) {
+    const slot = anySlotIn(reply, timezone);
+    if (slot) memory.slot = { date: slot.date, time: slot.time, label: slot.label };
+    if (!memory.slot) {
+      memory.asked.slot = true;
+      return {
+        say: "Before I lock that in, what day and time works best for you?",
+        memory,
+        stage: "collecting",
+        blocked: true,
+      };
+    }
+    const next = await maybeBookVoiceAppointment(
+      dealer,
+      { ...call, booking_stage: "collecting", booking_memory: JSON.stringify(memory) },
+      ""
+    );
+    if (next?.say) return { ...next, blocked: true };
+    return {
+      say: `Before I lock in ${memory.slot.label}, what's your full name?`,
+      memory,
+      stage: "collecting",
+      blocked: true,
+    };
+  }
+
+  const offer = proposedSlot(reply, timezone);
+  if (offer && String(call.booking_stage || "") !== "collecting") {
+    memory.slot = { date: offer.date, time: offer.time, label: offer.label };
+    return { say: reply, memory, stage: "offered", blocked: false };
+  }
+  if (String(call.booking_stage || "") === "offered") {
+    return { say: reply, memory, stage: null, blocked: false };
+  }
+  return null;
+}
+
 module.exports = {
   wantsAppointment,
   maybeBookVoiceAppointment,
+  guardVoiceReply,
+  proposedSlot,
   emptyBookingMemory,
   parseBookingMemory,
   collectBookingInfo,

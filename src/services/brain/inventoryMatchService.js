@@ -147,6 +147,9 @@ function mapVehicle(row) {
 
 const PIN_HOURS = 48;
 
+const SWITCH_OR_BROWSE_RE =
+  /\b(changed my mind|different car|different vehicle|something else|other cars|other vehicles|other options|what else|what do you have|besides|instead)\b/i;
+
 const CAR_MAKES = new Set([
   "acura", "audi", "bmw", "buick", "cadillac", "chevy", "chevrolet", "chrysler", "dodge",
   "ford", "genesis", "gmc", "honda", "hyundai", "infiniti", "jaguar", "jeep", "kia", "lexus",
@@ -206,6 +209,44 @@ async function pinVehicle(leadId, row) {
   }
 }
 
+async function clearPinnedVehicle(leadId) {
+  if (!leadId) return;
+  try {
+    await pool.query(
+      `UPDATE leads
+       SET pinned_vehicle_id = NULL, pinned_vehicle_label = NULL, pinned_vehicle_at = NULL
+       WHERE id = ?`,
+      [leadId]
+    );
+  } catch (err) {
+    console.error("[BRAIN] clear pinned vehicle failed:", err.message);
+  }
+}
+
+async function findAvailableSample(dealershipId, { excludeId = null, excludeVin = null, limit = 5 } = {}) {
+  const where = ["dealership_id = ?", "status = 'LIVE'"];
+  const params = [dealershipId];
+  if (excludeId) {
+    where.push("id <> ?");
+    params.push(excludeId);
+  }
+  if (excludeVin) {
+    where.push("(vin IS NULL OR vin <> ?)");
+    params.push(excludeVin);
+  }
+  params.push(Math.max(1, Number(limit) || 5));
+  const [rows] = await pool.query(
+    `SELECT id, year, make, model, trim, mileage, color, vin, stock_number, vehicle,
+            price, min_price, oem_map_price, status
+     FROM merchandising_vehicles
+     WHERE ${where.join(" AND ")}
+     ORDER BY updated_at DESC
+     LIMIT ?`,
+    params
+  );
+  return rows;
+}
+
 async function loadPinnedRow(dealershipId, leadId) {
   if (!leadId) return null;
   try {
@@ -247,38 +288,74 @@ function namedRows(ranked, tokens) {
   return ranked.filter((x) => x.named >= need).map((x) => x.row);
 }
 
+function askedYear(tokens) {
+  for (const t of tokens) {
+    if (/^(199\d|20[0-3]\d)$/.test(t)) return Number(t);
+  }
+  return null;
+}
+
 /**
- * Order: car named in this message (pinned 48h) → pinned car → lead's known car → loose hit.
- * Never falls back to random rows from the lot.
- * @returns {{ matches: object[], tokens: string[], matchedByToken: boolean, source: string, pinnedLabel: string }}
+ * 3-case routing:
+ *  Case A (switch / browse / car not in stock): clear MySQL pin, return up to 5 other LIVE cars.
+ *  Case B (named car in stock): pin it in MySQL for 48h and return it.
+ *  Case C (general follow-up): keep the pinned car (or lead's known car).
+ * Never falls back to random rows on a cold follow-up.
  */
 async function matchInventory(
   dealershipId,
   buyerMessage,
   { limit = 5, leadId = null, knownVehicle = "" } = {}
 ) {
-  const tokens = tokenize(buyerMessage);
+  const rawMessage = String(buyerMessage || "").trim();
+  const tokens = tokenize(rawMessage);
   const rows = await loadLiveInventory(dealershipId);
-  const result = (picked, source) => ({
+  const result = (picked, source, extra = {}) => ({
     matches: picked.slice(0, limit).map(mapVehicle),
     tokens,
-    matchedByToken: picked.length > 0,
+    matchedByToken: picked.length > 0 && source !== "browse",
     source,
-    pinnedLabel: picked.length && source !== "loose" ? rowLabel(picked[0]) : "",
+    pinnedLabel: picked.length && source !== "loose" && source !== "browse" ? rowLabel(picked[0]) : "",
+    ...extra,
   });
   if (!rows.length) return result([], "none");
 
+  const isSwitchOrBrowse = SWITCH_OR_BROWSE_RE.test(rawMessage);
   const ranked = rankRows(rows, tokens);
-  const named = namedRows(ranked, tokens);
+  let named = namedRows(ranked, tokens);
+  const year = askedYear(tokens);
+  if (year && named.length) {
+    const yearMatched = named.filter((r) => Number(r.year) === year);
+    named = yearMatched;
+  }
+
+  // If caller says "besides the Silverado" or "other cars", ignore a match that is ONLY the old pinned car.
+  const prevPinned = await loadPinnedRow(dealershipId, leadId);
+  if (isSwitchOrBrowse && prevPinned && named.length) {
+    named = named.filter((r) => r.id !== prevPinned.id);
+  }
+
+  // Case B: Caller named a car we DO have in stock -> pin it
   if (named.length) {
     await pinVehicle(leadId, named[0]);
     return result(named, "named");
   }
 
-  if (namesSomeCar(tokens)) return result([], "not_found");
+  // Case A: Caller wants a different car/brand not in stock OR is browsing other inventory
+  if (isSwitchOrBrowse || namesSomeCar(tokens)) {
+    await clearPinnedVehicle(leadId);
+    const sample = await findAvailableSample(dealershipId, {
+      excludeId: prevPinned?.id || null,
+      limit: Math.min(5, limit),
+    });
+    return result(sample, "browse", {
+      requestedText: rawMessage.slice(0, 80),
+      excludedVehicle: prevPinned ? rowLabel(prevPinned) : "",
+    });
+  }
 
-  const pinned = await loadPinnedRow(dealershipId, leadId);
-  if (pinned) return result([pinned], "pinned");
+  // Case C: General follow-up -> keep pinned car
+  if (prevPinned) return result([prevPinned], "pinned");
 
   const knownTokens = tokenize(knownVehicle);
   const known = namedRows(rankRows(rows, knownTokens), knownTokens);
@@ -293,11 +370,14 @@ async function matchInventory(
 
 module.exports = {
   PIN_HOURS,
+  SWITCH_OR_BROWSE_RE,
   tokenize,
   namesVehicle,
   matchInventory,
   loadLiveInventory,
   loadPinnedRow,
   pinVehicle,
+  clearPinnedVehicle,
+  findAvailableSample,
   mapVehicle,
 };

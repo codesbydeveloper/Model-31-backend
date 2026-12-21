@@ -160,6 +160,23 @@ async function optIn(dealershipId, phone, leadId) {
   await setLeadOptedOut(dealershipId, phone, leadId, false);
 }
 
+/** Never text "you're booked" unless an appointment row exists for this lead. */
+async function guardSmsBookingClaim(leadId, text, timezone) {
+  const { isFalseBookingClaim } = require("./bookingGuard");
+  if (!(await isFalseBookingClaim(leadId, text))) return text;
+  const Lead = require("../models/Lead");
+  const { isRealName } = require("./voiceAppointmentService");
+  const { extractRequestedSlot } = require("./smsSalesFlow");
+  const lead = await Lead.findById(leadId);
+  const slot = extractRequestedSlot(text, timezone || "America/New_York");
+  const when = slot?.withinHours ? slot.label : "that time";
+  console.log(`[SMS] Booking guard blocked a false "booked" reply for ${leadId}.`);
+  if (!isRealName(lead?.customerName)) {
+    return `Great! Before I lock in ${when}, can I get your full name?`;
+  }
+  return `Just to confirm, does ${when} work for you? Reply YES and I'll lock it in.`;
+}
+
 async function sendAndRecord(
   message,
   account,
@@ -180,6 +197,14 @@ async function sendAndRecord(
       label: "SMS",
       maxLen: applyPriceCompliance ? 900 : 320,
     });
+  }
+
+  if (message.lead_id && outbound) {
+    try {
+      outbound = await guardSmsBookingClaim(message.lead_id, outbound, account.timezone);
+    } catch (err) {
+      console.error("[SMS] Booking guard failed:", err.message);
+    }
   }
 
   // STEP 4: MAP floor + price-quote disclaimer + stock/condition + STOP on re-engage.
@@ -724,4 +749,4 @@ async function processSmsQueue() {
   }
 }
 
-module.exports = { processSmsQueue, keywordOf };
+module.exports = { processSmsQueue, keywordOf, guardSmsBookingClaim };

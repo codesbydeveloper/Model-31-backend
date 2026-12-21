@@ -224,6 +224,56 @@ async function findHost(dealershipId, preferredId) {
   return staff[0]?.id || null;
 }
 
+function nameHelpers() {
+  // Lazy: voiceAppointmentService requires this module.
+  const { isRealName, extractSpokenName } = require("./voiceAppointmentService");
+  return { isRealName, extractSpokenName };
+}
+
+async function lastAiAskedName(leadId) {
+  const [rows] = await pool.query(
+    `SELECT message FROM conversation_messages
+     WHERE lead_id = ? AND sender_type = 'AI'
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [leadId]
+  );
+  return /full name/i.test(String(rows[0]?.message || ""));
+}
+
+async function bookOfferedSlot({ dealershipId, timezone, lead, leadId, offered, hostId, patch }) {
+  const appointment = await Appointment.create({
+    leadId,
+    salespersonId: hostId,
+    dealershipId,
+    customerName: lead.customerName || lead.customerPhone || "Customer",
+    vehicle: lead.vehicle || "",
+    appointmentType: "Test Drive",
+    date: offered.date,
+    time: offered.time,
+    timezone,
+    notes: "Booked by SMS",
+    status: "SCHEDULED",
+  });
+  const updated = await Lead.updateSalesFacts(leadId, {
+    ...patch,
+    status: "APPOINTMENT",
+    timeline: `${offered.date} ${offered.time}`,
+  });
+  try {
+    const { recordAppointmentOutcome } = require("./brain/outcomeFeedbackService");
+    await recordAppointmentOutcome({
+      dealershipId,
+      leadId,
+      buyerPath: updated.buyerTier || "REGULAR",
+      notes: `appointment ${offered.date} ${offered.time}`,
+    });
+  } catch (err) {
+    console.error("[BRAIN] appointment outcome log failed:", err.message);
+  }
+  return { appointment, lead: updated };
+}
+
 async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
   const hours = `Open 8:00 AM to 9:00 PM dealer time (${timezone || "America/New_York"}). Closed before 8:00 AM and from 9:00 PM.`;
   const openSlots = leadId ? await listOpenSlots(dealershipId, timezone) : [];
@@ -260,40 +310,58 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
     };
   }
 
+  const { isRealName, extractSpokenName } = nameHelpers();
+  const offeredNow = parseOfferedSlot(lead.timeline);
+
+  // Buyer answering our "full name" question for an agreed time → save name, then book.
+  if (offeredNow && !isRealName(lead.customerName) && (await lastAiAskedName(leadId))) {
+    const spokenName = extractSpokenName(text, { expectName: true });
+    const hostId = spokenName ? await findHost(dealershipId, lead.salespersonId) : null;
+    if (spokenName && hostId) {
+      await Lead.update(leadId, { ...lead, customerName: spokenName });
+      lead = await Lead.findById(leadId);
+      const done = await bookOfferedSlot({
+        dealershipId, timezone, lead, leadId, offered: offeredNow, hostId, patch,
+      });
+      lead = done.lead;
+      return {
+        hours,
+        openSlots,
+        tradeIn: lead.tradeIn || "",
+        budget: lead.budget || "",
+        vehicle: lead.vehicle || "",
+        offered: {
+          date: done.appointment.date,
+          time: done.appointment.time,
+          label: `${offeredNow.date} at ${offeredNow.time}`,
+        },
+        booked: true,
+      };
+    }
+  }
+
   if (isAffirmative(text)) {
     const offered = parseOfferedSlot(lead.timeline);
     const hostId = await findHost(dealershipId, lead.salespersonId);
-    if (offered && hostId) {
-      const appointment = await Appointment.create({
-        leadId,
-        salespersonId: hostId,
-        dealershipId,
-        customerName: lead.customerName || lead.customerPhone || "Customer",
+    if (offered && hostId && !isRealName(lead.customerName)) {
+      // Booking rule: never book without the buyer's full name.
+      return {
+        hours,
+        openSlots,
+        tradeIn: lead.tradeIn || "",
+        budget: lead.budget || "",
         vehicle: lead.vehicle || "",
-        appointmentType: "Test Drive",
-        date: offered.date,
-        time: offered.time,
-        timezone,
-        notes: "Booked by SMS",
-        status: "SCHEDULED",
+        offered: { ...offered, label: `${offered.date} at ${offered.time}` },
+        needsName: true,
+        booked: false,
+      };
+    }
+    if (offered && hostId) {
+      const done = await bookOfferedSlot({
+        dealershipId, timezone, lead, leadId, offered, hostId, patch,
       });
-      lead = await Lead.updateSalesFacts(leadId, {
-        ...patch,
-        status: "APPOINTMENT",
-        timeline: `${offered.date} ${offered.time}`,
-      });
-      // STEP 2 pillar 4: outcome log — appointment + buyer type
-      try {
-        const { recordAppointmentOutcome } = require("./brain/outcomeFeedbackService");
-        await recordAppointmentOutcome({
-          dealershipId,
-          leadId,
-          buyerPath: lead.buyerTier || "REGULAR",
-          notes: `appointment ${offered.date} ${offered.time}`,
-        });
-      } catch (err) {
-        console.error("[BRAIN] appointment outcome log failed:", err.message);
-      }
+      const appointment = done.appointment;
+      lead = done.lead;
       return {
         hours,
         openSlots,
@@ -371,7 +439,11 @@ function salesPromptBlock(sales) {
       `Customer asked for ${sales.closedRequest.label}, which is outside store hours. Say the store is closed then and offer one open time instead.`
     );
   }
-  if (sales.booked && sales.offered) {
+  if (sales.needsName && sales.offered) {
+    lines.push(
+      `The customer agreed to ${sales.offered.label}, but it is NOT booked yet. Do not say they are booked, set, or scheduled. Ask for their full name so you can lock it in.`
+    );
+  } else if (sales.booked && sales.offered) {
     const { HERE_ARRIVAL_BRAIN_RULE, HERE_ARRIVAL_LOCK_TEXT } = require("./hereArrivalLock");
     lines.push(`BOOKED: ${sales.offered.label}. Confirm this time. Do not offer another time.`);
     lines.push(HERE_ARRIVAL_BRAIN_RULE);
@@ -379,7 +451,7 @@ function salesPromptBlock(sales) {
   } else if (sales.offered) {
     lines.push(`If they already agreed to a time, keep ${sales.offered.label}.`);
   }
-  if (sales.readyToOffer && !sales.booked) {
+  if (sales.readyToOffer && !sales.booked && !sales.needsName) {
     lines.push("Trade-in is answered. Suggest one open visit time now.");
   }
   return lines.join("\n");

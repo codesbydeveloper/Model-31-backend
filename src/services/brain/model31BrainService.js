@@ -276,6 +276,7 @@ async function callLlm({
   behavioralPromptBlock = "",
   channel = "sms",
   pinnedCar = "",
+  isBrowseMode = false,
 }) {
   const apiKey = String(process.env.OPENAI_API_KEY || "").trim();
   if (!apiKey) {
@@ -317,6 +318,7 @@ async function callLlm({
                   "NEVER say 'reply HERE', 'reply STOP', or any texting instructions. " +
                   "NEVER read stock numbers, VINs, brackets, or parentheses aloud. " +
                   "NEVER read written legal disclaimers. " +
+                  "NEVER say the caller is booked, scheduled, or set for a visit. If they agree to a time, ask for their full name to lock it in. " +
                   "When stating a price, say it naturally like '$24,500 plus tax and dealer fees' while strictly obeying the asking and floor price rules. " +
                   "Use only the matched inventory facts. Never invent a car, trim, or price. No lists, links, or emoji. Do not mention AI. "
                 : "Write a natural SMS reply in plain text. Do not mention AI. ") +
@@ -329,6 +331,9 @@ async function callLlm({
               `KNOWN VEHICLE OF INTEREST: ${vehicleInterest || "Not specified"}\n` +
               (pinnedCar
                 ? `PINNED CAR: ${pinnedCar}. This is the buyer's car for this chat. Mention it by name in your first sentence.\n`
+                : "") +
+              (isBrowseMode
+                ? `SWITCH/BROWSE MODE: The customer wants something different or a car not in stock. If they asked for a specific car not in MATCHED INVENTORY, honestly say we don't have it right now, then mention 2-3 real alternatives from MATCHED INVENTORY.\n`
                 : "") +
               `MATCHED INVENTORY:\n${inventoryBlock}\n\n` +
               `Customer file:\n${salesPromptBlock(sales) || "none"}\n\n` +
@@ -427,7 +432,11 @@ async function processConversationalTurn({
     leadId,
     knownVehicle: interest,
   });
-  if (inventory.pinnedLabel) interest = inventory.pinnedLabel;
+  if (inventory.source === "browse") {
+    interest = inventory.requestedText || "other available vehicles";
+  } else if (inventory.pinnedLabel) {
+    interest = inventory.pinnedLabel;
+  }
 
   // STEP 3: stage detector → only that stage's tactics in the prompt
   const stage = classifyConversationStage({
@@ -477,6 +486,7 @@ async function processConversationalTurn({
     behavioralPromptBlock: behavioral.promptBlock,
     channel,
     pinnedCar: inventory.source === "pinned" ? inventory.pinnedLabel : "",
+    isBrowseMode: inventory.source === "browse",
   });
 
   const replyCap = Math.max(120, Number(maxReplyLen) || 320);
