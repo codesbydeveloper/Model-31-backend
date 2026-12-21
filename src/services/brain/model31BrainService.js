@@ -78,9 +78,10 @@ function vehicleLabel(v) {
  * REGULAR → asking only (no floor/OTD in prompt).
  * ADVOCATE → asking + authorized OTD floor (min) + MAP hard floor.
  */
-function formatMatchedInventory(matches, buyerPath) {
+function formatMatchedInventory(matches, buyerPath, channel = "sms") {
   if (!matches.length) return "No matching LIVE vehicles found for this message.";
   const isAdvocate = normalizeBuyerPath(buyerPath) === "ADVOCATE";
+  const isVoice = String(channel || "").toLowerCase() === "voice";
 
   return matches
     .map((v) => {
@@ -90,8 +91,8 @@ function formatMatchedInventory(matches, buyerPath) {
       if (v.mileage != null && v.mileage !== "") {
         bits.push(`${Number(v.mileage).toLocaleString("en-US")} miles`);
       }
-      if (v.stockNumber) bits.push(`stock ${v.stockNumber}`);
-      if (v.vin) bits.push(`VIN ${v.vin}`);
+      if (!isVoice && v.stockNumber) bits.push(`stock ${v.stockNumber}`);
+      if (!isVoice && v.vin) bits.push(`VIN ${v.vin}`);
 
       const asking = Number(v.askingPrice);
       const floor = Number(v.minPrice);
@@ -196,7 +197,9 @@ function buildFallbackReply({
   buyerPath,
   isReengagement,
   vehicleInterest,
+  channel = "sms",
 }) {
+  const isVoice = String(channel || "").toLowerCase() === "voice";
   if (isReengagement) {
     const target =
       vehicleInterest ||
@@ -206,6 +209,9 @@ function buildFallbackReply({
   }
 
   if (sales?.booked && sales?.offered) {
+    if (isVoice) {
+      return `You're all set for ${sales.offered.label}. We'll see you then.`;
+    }
     const { appendHereArrivalLock } = require("../hereArrivalLock");
     return appendHereArrivalLock(
       `You are booked for ${sales.offered.label}. See you then.`
@@ -220,6 +226,20 @@ function buildFallbackReply({
   const isAdvocate = normalizeBuyerPath(buyerPath) === "ADVOCATE";
 
   if (matchedByToken && label) {
+    if (isVoice) {
+      const miles =
+        top.mileage != null && top.mileage !== ""
+          ? ` with ${Number(top.mileage).toLocaleString("en-US")} miles`
+          : "";
+      let priceBit = "";
+      if (isAdvocate) {
+        const floor = Number(top.minPrice) > 0 ? Number(top.minPrice) : Number(top.askingPrice);
+        if (floor > 0) priceBit = ` at ${money(floor)} plus tax and dealer fees`;
+      } else if (Number(top.askingPrice) > 0) {
+        priceBit = ` at ${money(top.askingPrice)} plus tax and dealer fees`;
+      }
+      return `Yes, we've got that ${label}${miles}${priceBit}. Want to come take a look?`;
+    }
     const miles =
       top.mileage != null && top.mileage !== ""
         ? ` (${Number(top.mileage).toLocaleString("en-US")} mi)`
@@ -238,6 +258,9 @@ function buildFallbackReply({
     return `I don't see that exact unit on the live list right now at ${dealershipName}. Want me to check similar cars?`;
   }
 
+  if (isVoice) {
+    return `Thanks for calling ${dealershipName}. Which car are you looking for?`;
+  }
   return `Thanks for texting ${dealershipName}. Which vehicle are you asking about?`;
 }
 
@@ -252,6 +275,7 @@ async function callLlm({
   vehicleInterest,
   behavioralPromptBlock = "",
   channel = "sms",
+  pinnedCar = "",
 }) {
   const apiKey = String(process.env.OPENAI_API_KEY || "").trim();
   if (!apiKey) {
@@ -285,8 +309,16 @@ async function callLlm({
               priceRules +
               SMS_SALES_PATH +
               " Prefer the MATCHED INVENTORY list when answering availability. " +
+              "If the newest message names no car, stay on the KNOWN VEHICLE OF INTEREST. " +
+              "Never bring up a car the customer did not ask about. " +
               (String(channel).toLowerCase() === "voice"
-                ? "Write a short spoken reply in one or two sentences. Use only the matched inventory facts. Never invent a car, trim, or price. No lists, links, or emoji. Do not mention AI. "
+                ? "VOICE CALL MODE: You are speaking on a live phone call, not texting. " +
+                  "Reply in max 2 short sentences using natural contractions (I'm, we've, it's, don't, you're). " +
+                  "NEVER say 'reply HERE', 'reply STOP', or any texting instructions. " +
+                  "NEVER read stock numbers, VINs, brackets, or parentheses aloud. " +
+                  "NEVER read written legal disclaimers. " +
+                  "When stating a price, say it naturally like '$24,500 plus tax and dealer fees' while strictly obeying the asking and floor price rules. " +
+                  "Use only the matched inventory facts. Never invent a car, trim, or price. No lists, links, or emoji. Do not mention AI. "
                 : "Write a natural SMS reply in plain text. Do not mention AI. ") +
               "\n\n" +
               (behavioralPromptBlock || ""),
@@ -295,6 +327,9 @@ async function callLlm({
             role: "user",
             content:
               `KNOWN VEHICLE OF INTEREST: ${vehicleInterest || "Not specified"}\n` +
+              (pinnedCar
+                ? `PINNED CAR: ${pinnedCar}. This is the buyer's car for this chat. Mention it by name in your first sentence.\n`
+                : "") +
               `MATCHED INVENTORY:\n${inventoryBlock}\n\n` +
               `Customer file:\n${salesPromptBlock(sales) || "none"}\n\n` +
               `Recent chat (last ${HISTORY_LIMIT}):\n${historyBlock}\n\n` +
@@ -387,11 +422,12 @@ async function processConversationalTurn({
     }
   }
 
-  const inventory = await matchInventory(
-    dealershipId,
-    interest ? `${text} ${interest}` : text,
-    { limit: 5 }
-  );
+  const inventory = await matchInventory(dealershipId, text, {
+    limit: 5,
+    leadId,
+    knownVehicle: interest,
+  });
+  if (inventory.pinnedLabel) interest = inventory.pinnedLabel;
 
   // STEP 3: stage detector → only that stage's tactics in the prompt
   const stage = classifyConversationStage({
@@ -413,7 +449,7 @@ async function processConversationalTurn({
     isReengagement,
     isServiceToSales: Boolean(isServiceToSales),
   });
-  const inventoryBlock = formatMatchedInventory(inventory.matches, buyerPath);
+  const inventoryBlock = formatMatchedInventory(inventory.matches, buyerPath, channel);
   const historyBlock = formatHistoryForPrompt(history);
   const fallback = isServiceToSales
     ? `Hi! While your ${interest || "vehicle"} is in for service, want a free trade-in appraisal while you wait? Reply YES or STOP.`
@@ -426,6 +462,7 @@ async function processConversationalTurn({
         buyerPath,
         isReengagement,
         vehicleInterest: interest,
+        channel,
       });
 
   const llm = await callLlm({
@@ -439,6 +476,7 @@ async function processConversationalTurn({
     vehicleInterest: interest,
     behavioralPromptBlock: behavioral.promptBlock,
     channel,
+    pinnedCar: inventory.source === "pinned" ? inventory.pinnedLabel : "",
   });
 
   const replyCap = Math.max(120, Number(maxReplyLen) || 320);
@@ -459,10 +497,22 @@ async function processConversationalTurn({
 
   // Short-buyer mirror (SMS-oriented): one sentence when buyer ≤6 words
   if (channel !== "email" && behavioral.wordCount > 0 && behavioral.wordCount <= 6) {
-    const firstSentence = String(generated)
+    const sentences = String(generated)
       .split(/(?<=[.!?])\s+/)
-      .filter(Boolean)[0];
-    if (firstSentence) {
+      .filter(Boolean);
+    const firstSentence = sentences[0];
+    const carWord =
+      inventory.source === "pinned"
+        ? String(inventory.matches[0]?.model || "").trim().toLowerCase()
+        : "";
+    if (
+      firstSentence &&
+      carWord &&
+      !firstSentence.toLowerCase().includes(carWord) &&
+      String(sentences[1] || "").toLowerCase().includes(carWord)
+    ) {
+      generated = `${firstSentence.trim()} ${sentences[1].trim()}`.slice(0, 220);
+    } else if (firstSentence) {
       generated = firstSentence.trim().slice(0, 160);
     }
   }

@@ -107,8 +107,28 @@ function scoreVehicle(row, tokens) {
   return score;
 }
 
+/** 2 = model, stock, or VIN named; 1 = only the make named; 0 = not named. */
+function namesVehicle(row, tokens) {
+  if (!tokens.length) return 0;
+  const make = String(row.make || "").toLowerCase();
+  const model = String(row.model || "").toLowerCase();
+  const modelWords = model.match(/[a-z0-9]{2,}/g) || [];
+  const stock = String(row.stock_number || "").toLowerCase();
+  const vin = String(row.vin || "").toLowerCase();
+  const exact = tokens.some(
+    (t) =>
+      modelWords.includes(t) ||
+      (model && t.length >= 3 && model.includes(t)) ||
+      (stock && t === stock) ||
+      (vin && t === vin)
+  );
+  if (exact) return 2;
+  return make && tokens.includes(make) ? 1 : 0;
+}
+
 function mapVehicle(row) {
   return {
+    id: row.id,
     year: row.year,
     make: row.make,
     model: row.model,
@@ -125,9 +145,35 @@ function mapVehicle(row) {
   };
 }
 
-async function loadLiveInventory(dealershipId, limit = 50) {
+const PIN_HOURS = 48;
+
+const CAR_MAKES = new Set([
+  "acura", "audi", "bmw", "buick", "cadillac", "chevy", "chevrolet", "chrysler", "dodge",
+  "ford", "genesis", "gmc", "honda", "hyundai", "infiniti", "jaguar", "jeep", "kia", "lexus",
+  "lincoln", "mazda", "mercedes", "benz", "mini", "mitsubishi", "nissan", "porsche", "ram",
+  "subaru", "tesla", "toyota", "volkswagen", "vw", "volvo",
+]);
+
+const CAR_MODELS = new Set([
+  "accord", "civic", "crv", "pilot", "odyssey", "camry", "corolla", "rav4", "highlander",
+  "tacoma", "tundra", "f150", "explorer", "escape", "mustang", "bronco", "silverado",
+  "equinox", "tahoe", "suburban", "malibu", "altima", "sentra", "rogue", "pathfinder",
+  "elantra", "sonata", "tucson", "santa", "optima", "sorento", "sportage", "telluride",
+  "wrangler", "cherokee", "charger", "durango", "outback", "forester", "crosstrek",
+  "jetta", "tiguan", "cx5", "mazda3", "sierra",
+]);
+
+function asksForModel(tokens) {
+  return tokens.some((t) => CAR_MODELS.has(t));
+}
+
+function namesSomeCar(tokens) {
+  return tokens.some((t) => CAR_MAKES.has(t) || CAR_MODELS.has(t));
+}
+
+async function loadLiveInventory(dealershipId, limit = 500) {
   const [rows] = await pool.query(
-    `SELECT year, make, model, trim, mileage, color, vin, stock_number, vehicle,
+    `SELECT id, year, make, model, trim, mileage, color, vin, stock_number, vehicle,
             price, min_price, oem_map_price, status
      FROM merchandising_vehicles
      WHERE dealership_id = ?
@@ -139,40 +185,119 @@ async function loadLiveInventory(dealershipId, limit = 50) {
   return rows;
 }
 
-/**
- * @returns {{ matches: object[], tokens: string[], matchedByToken: boolean }}
- */
-async function matchInventory(dealershipId, buyerMessage, { limit = 5 } = {}) {
-  const rows = await loadLiveInventory(dealershipId, 50);
-  const tokens = tokenize(buyerMessage);
-  if (!rows.length) {
-    return { matches: [], tokens, matchedByToken: false };
-  }
+function rowLabel(row) {
+  return (
+    String(row.vehicle || "").trim() ||
+    [row.year, row.make, row.model, row.trim].filter(Boolean).join(" ")
+  );
+}
 
-  const scored = rows
-    .map((row) => ({ row, score: scoreVehicle(row, tokens) }))
+async function pinVehicle(leadId, row) {
+  if (!leadId || !row?.id) return;
+  try {
+    await pool.query(
+      `UPDATE leads
+       SET pinned_vehicle_id = ?, pinned_vehicle_label = ?, pinned_vehicle_at = UTC_TIMESTAMP()
+       WHERE id = ?`,
+      [row.id, rowLabel(row).slice(0, 191), leadId]
+    );
+  } catch (err) {
+    console.error("[BRAIN] pin vehicle failed:", err.message);
+  }
+}
+
+async function loadPinnedRow(dealershipId, leadId) {
+  if (!leadId) return null;
+  try {
+    const [pins] = await pool.query(
+      `SELECT pinned_vehicle_id
+       FROM leads
+       WHERE id = ?
+         AND pinned_vehicle_id IS NOT NULL
+         AND pinned_vehicle_at >= UTC_TIMESTAMP() - INTERVAL ${PIN_HOURS} HOUR
+       LIMIT 1`,
+      [leadId]
+    );
+    const vehicleId = pins[0]?.pinned_vehicle_id;
+    if (!vehicleId) return null;
+    const [rows] = await pool.query(
+      `SELECT id, year, make, model, trim, mileage, color, vin, stock_number, vehicle,
+              price, min_price, oem_map_price, status
+       FROM merchandising_vehicles
+       WHERE id = ? AND dealership_id = ? AND status = 'LIVE'
+       LIMIT 1`,
+      [vehicleId, dealershipId]
+    );
+    return rows[0] || null;
+  } catch (err) {
+    console.error("[BRAIN] pinned vehicle load failed:", err.message);
+    return null;
+  }
+}
+
+function rankRows(rows, tokens) {
+  return rows
+    .map((row) => ({ row, score: scoreVehicle(row, tokens), named: namesVehicle(row, tokens) }))
     .filter((x) => x.score > 0)
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => b.named - a.named || b.score - a.score);
+}
 
-  if (scored.length) {
-    return {
-      matches: scored.slice(0, limit).map((x) => mapVehicle(x.row)),
-      tokens,
-      matchedByToken: true,
-    };
+function namedRows(ranked, tokens) {
+  const need = asksForModel(tokens) ? 2 : 1;
+  return ranked.filter((x) => x.named >= need).map((x) => x.row);
+}
+
+/**
+ * Order: car named in this message (pinned 48h) → pinned car → lead's known car → loose hit.
+ * Never falls back to random rows from the lot.
+ * @returns {{ matches: object[], tokens: string[], matchedByToken: boolean, source: string, pinnedLabel: string }}
+ */
+async function matchInventory(
+  dealershipId,
+  buyerMessage,
+  { limit = 5, leadId = null, knownVehicle = "" } = {}
+) {
+  const tokens = tokenize(buyerMessage);
+  const rows = await loadLiveInventory(dealershipId);
+  const result = (picked, source) => ({
+    matches: picked.slice(0, limit).map(mapVehicle),
+    tokens,
+    matchedByToken: picked.length > 0,
+    source,
+    pinnedLabel: picked.length && source !== "loose" ? rowLabel(picked[0]) : "",
+  });
+  if (!rows.length) return result([], "none");
+
+  const ranked = rankRows(rows, tokens);
+  const named = namedRows(ranked, tokens);
+  if (named.length) {
+    await pinVehicle(leadId, named[0]);
+    return result(named, "named");
   }
 
-  // No token hit → give Brain a small recent LIVE sample (Brian-style fallback).
-  return {
-    matches: rows.slice(0, Math.min(3, limit)).map(mapVehicle),
-    tokens,
-    matchedByToken: false,
-  };
+  if (namesSomeCar(tokens)) return result([], "not_found");
+
+  const pinned = await loadPinnedRow(dealershipId, leadId);
+  if (pinned) return result([pinned], "pinned");
+
+  const knownTokens = tokenize(knownVehicle);
+  const known = namedRows(rankRows(rows, knownTokens), knownTokens);
+  if (known.length) {
+    await pinVehicle(leadId, known[0]);
+    return result(known, "known");
+  }
+
+  if (ranked.length) return result(ranked.map((x) => x.row), "loose");
+  return result([], "none");
 }
 
 module.exports = {
+  PIN_HOURS,
   tokenize,
+  namesVehicle,
   matchInventory,
   loadLiveInventory,
+  loadPinnedRow,
+  pinVehicle,
   mapVehicle,
 };

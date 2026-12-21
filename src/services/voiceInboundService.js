@@ -15,6 +15,7 @@ const {
   twilioDialResultUrl,
   twilioWhisperUrl,
   twilioRecordingUrl,
+  buildSpeechHints,
   actionToTwiml,
   withRecording,
   readTwilioCall,
@@ -134,6 +135,23 @@ function voiceCarrierReady(carrier) {
   return carrier === "twilio";
 }
 
+async function loadDealerSpeechHints(dealershipId) {
+  if (!dealershipId) return buildSpeechHints([]);
+  try {
+    const [rows] = await pool.query(
+      `SELECT DISTINCT make, model
+       FROM merchandising_vehicles
+       WHERE dealership_id = ? AND status = 'LIVE'
+       LIMIT 100`,
+      [dealershipId]
+    );
+    return buildSpeechHints(rows);
+  } catch (err) {
+    console.error("[VOICE] speech hints load failed:", err.message);
+    return buildSpeechHints([]);
+  }
+}
+
 async function handleIncoming(req) {
   const carrier = carrierName(req.params?.carrier);
   if (!voiceCarrierReady(carrier)) {
@@ -161,15 +179,21 @@ async function handleIncoming(req) {
   const denied = await requireTwilioSignature(req, dealer, [twilioIncomingUrl()]);
   if (denied) return denied;
 
-  const action = await startCall({
-    callId: inbound.callId,
-    dealershipId: dealer.id,
-    from,
-    to,
-    carrier,
-  });
+  const [action, hints] = await Promise.all([
+    startCall({
+      callId: inbound.callId,
+      dealershipId: dealer.id,
+      from,
+      to,
+      carrier,
+    }),
+    loadDealerSpeechHints(dealer.id),
+  ]);
   console.log(`[VOICE] Twilio call ${inbound.callId} answered for ${dealer.id}: ${action.action}.`);
-  return xmlResult(200, withRecording(actionToTwiml(action, inbound.callId), inbound.callId));
+  return xmlResult(
+    200,
+    withRecording(actionToTwiml(action, inbound.callId, { hints }), inbound.callId)
+  );
 }
 
 async function handleTurnWebhook(req) {
@@ -195,8 +219,11 @@ async function handleTurnWebhook(req) {
   ]);
   if (denied) return denied;
 
-  const action = await handleTurn(inbound.callId, inbound.speech);
-  return xmlResult(200, actionToTwiml(action, inbound.callId));
+  const [action, hints] = await Promise.all([
+    handleTurn(inbound.callId, inbound.speech),
+    loadDealerSpeechHints(dealer.id),
+  ]);
+  return xmlResult(200, actionToTwiml(action, inbound.callId, { hints }));
 }
 
 async function handleDialResultWebhook(req) {
@@ -219,8 +246,11 @@ async function handleDialResultWebhook(req) {
   const denied = await requireTwilioSignature(req, dealer, [twilioDialResultUrl(inbound.callId)]);
   if (denied) return denied;
 
-  const action = await handleDialResult(inbound.callId, inbound.dialStatus || inbound.callStatus);
-  return xmlResult(200, actionToTwiml(action, inbound.callId));
+  const [action, hints] = await Promise.all([
+    handleDialResult(inbound.callId, inbound.dialStatus || inbound.callStatus),
+    loadDealerSpeechHints(dealer.id),
+  ]);
+  return xmlResult(200, actionToTwiml(action, inbound.callId, { hints }));
 }
 
 async function handleWhisper(req) {

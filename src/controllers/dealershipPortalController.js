@@ -656,8 +656,9 @@ async function testBrainTurn(req, res, next) {
       req.body?.persistBuyerPath === true || req.body?.persist === true;
     const isReengagement =
       req.body?.isReengagement === true || req.body?.reengage === true;
+    const rawChannel = String(req.body?.channel || "sms").toLowerCase();
     const channel =
-      String(req.body?.channel || "sms").toLowerCase() === "email" ? "email" : "sms";
+      rawChannel === "email" ? "email" : rawChannel === "voice" ? "voice" : "sms";
 
     const pool = require("../config/database");
     const { processConversationalTurn } = require("../services/brain/model31BrainService");
@@ -704,6 +705,7 @@ async function testBrainTurn(req, res, next) {
       leadId,
       customerText: message,
       isReengagement,
+      channel,
       vehicleHint: topMatch
         ? {
             vehicle: topMatch.vehicle,

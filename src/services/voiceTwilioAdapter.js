@@ -3,7 +3,7 @@
  * Turns engine actions into TwiML. No Brain rules live here.
  * STEP 6: every spoken line uses Twilio's neural voice.
  */
-const { twilioSayOpen, neuralVoice } = require("./voiceNeural");
+const { twilioSayXml, neuralVoice } = require("./voiceNeural");
 
 function publicVoiceBase() {
   const fromEnv = String(process.env.VOICE_PUBLIC_WEBHOOK_URL || "").trim();
@@ -63,14 +63,45 @@ function xmlEscape(value) {
 function sayXml(text) {
   const spoken = String(text || "").trim();
   if (!spoken) return "";
-  return `${twilioSayOpen()}${xmlEscape(spoken)}</Say>`;
+  return twilioSayXml(xmlEscape(spoken));
 }
 
 function twimlDocument(inner) {
   return `<?xml version="1.0" encoding="UTF-8"?><Response>${inner || ""}</Response>`;
 }
 
-function actionToTwiml(action, callId) {
+const BASE_CAR_HINTS = [
+  "Honda", "Toyota", "Ford", "Chevrolet", "Chevy", "Nissan", "BMW", "Mercedes",
+  "Hyundai", "Kia", "Jeep", "Ram", "Subaru", "Mazda", "Volkswagen", "GMC",
+  "Dodge", "Lexus", "Audi", "Tesla", "Acura", "Buick", "Cadillac", "Chrysler", "Volvo",
+];
+
+function buildSpeechHints(dealerVehicles = []) {
+  const seen = new Set();
+  const list = [];
+  const add = (word) => {
+    const clean = String(word || "").replace(/[,<>"]/g, " ").replace(/\s+/g, " ").trim();
+    if (!clean || clean.length < 2) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push(clean);
+  };
+  BASE_CAR_HINTS.forEach(add);
+  for (const row of dealerVehicles) {
+    add(row?.make);
+    add(row?.model);
+  }
+  let out = "";
+  for (const item of list) {
+    const next = out ? `${out}, ${item}` : item;
+    if (next.length > 850) break;
+    out = next;
+  }
+  return out;
+}
+
+function actionToTwiml(action, callId, { hints = "" } = {}) {
   const say = String(action?.say || "").trim();
   if (action?.action === "hangup") {
     return twimlDocument(`${sayXml(say)}<Hangup/>`);
@@ -103,11 +134,11 @@ function actionToTwiml(action, callId) {
     );
   }
   const turnUrl = xmlEscape(twilioTurnUrl(callId));
+  const hintAttr = hints ? ` hints="${xmlEscape(hints)}"` : "";
   return twimlDocument(
-    `<Gather input="speech" action="${turnUrl}" method="POST" timeout="6" speechTimeout="auto" language="en-US" actionOnEmptyResult="true">` +
+    `<Gather input="speech" action="${turnUrl}" method="POST" speechModel="phone_call" enhanced="true" speechTimeout="auto" timeout="6" language="en-US" actionOnEmptyResult="true"${hintAttr}>` +
       `${sayXml(say || "Thanks for calling. How can I help you?")}` +
-      `</Gather>` +
-      `<Redirect method="POST">${turnUrl}</Redirect>`
+      `</Gather>`
   );
 }
 
@@ -138,6 +169,7 @@ module.exports = {
   withRecording,
   xmlEscape,
   sayXml,
+  buildSpeechHints,
   actionToTwiml,
   neuralVoice,
   readTwilioCall,

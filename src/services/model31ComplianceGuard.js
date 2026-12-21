@@ -4,6 +4,7 @@
  * - Stock # / condition tag on price quotes
  * - Never quote below OEM MAP (or floor when MAP missing)
  * - Reply STOP on re-engagement outbound
+ * - Voice: floor clamp only, plus "plus tax and dealer fees" (no written add-ons)
  */
 const pool = require("../config/database");
 
@@ -178,6 +179,19 @@ function appendStopOptOut(text, { isReengagement = false } = {}) {
   };
 }
 
+/** Voice: say "plus tax and dealer fees" after the first cash price, once. */
+function ensureSpokenFees(text) {
+  const body = String(text || "").trim();
+  if (!body || /\btax\b/i.test(body)) return { text: body, feesAdded: false };
+  const first = extractQuotedPrices(body)[0];
+  if (!first) return { text: body, feesAdded: false };
+  const end = first.index + first.length;
+  return {
+    text: `${body.slice(0, end)} plus tax and dealer fees${body.slice(end)}`,
+    feesAdded: true,
+  };
+}
+
 async function loadOemDisclaimer(dealershipId) {
   if (!dealershipId) return "";
   const [rows] = await pool.query(
@@ -276,6 +290,21 @@ function pickVehicleContext(rows, { leadVehicle = "", customerText = "", replyTe
 
 async function resolveLeadVehicle(leadId) {
   if (!leadId) return "";
+  try {
+    const [pins] = await pool.query(
+      `SELECT pinned_vehicle_label
+       FROM leads
+       WHERE id = ?
+         AND pinned_vehicle_label IS NOT NULL
+         AND pinned_vehicle_at >= UTC_TIMESTAMP() - INTERVAL 48 HOUR
+       LIMIT 1`,
+      [leadId]
+    );
+    const pinned = String(pins[0]?.pinned_vehicle_label || "").trim();
+    if (pinned) return pinned;
+  } catch (err) {
+    console.error("[COMPLIANCE] pinned vehicle load failed:", err.message);
+  }
   const [rows] = await pool.query(
     `SELECT vehicle FROM leads WHERE id = ? LIMIT 1`,
     [leadId]
@@ -294,7 +323,9 @@ async function guardAiReply({
   vehicleHint = null,
   skipDisclaimer = false,
   isReengagement = false,
+  channel = "sms",
 } = {}) {
+  const isVoice = String(channel || "").toLowerCase() === "voice";
   const original = String(text || "").trim();
   if (!original) {
     return {
@@ -309,7 +340,7 @@ async function guardAiReply({
   }
 
   const [disclaimer, inventory, leadVehicle] = await Promise.all([
-    skipDisclaimer ? Promise.resolve("") : loadOemDisclaimer(dealershipId),
+    skipDisclaimer || isVoice ? Promise.resolve("") : loadOemDisclaimer(dealershipId),
     loadLiveInventory(dealershipId),
     resolveLeadVehicle(leadId),
   ]);
@@ -323,6 +354,24 @@ async function guardAiReply({
   const floor = effectiveQuoteFloor(vehicle || {});
 
   const priced = enforceNeverBelowFloor(original, floor);
+
+  if (isVoice) {
+    const spoken = ensureSpokenFees(priced.text);
+    return {
+      text: spoken.text,
+      adjusted: priced.adjusted,
+      pricesRaised: priced.pricesRaised || 0,
+      disclaimerAppended: false,
+      stockAppended: false,
+      stopAppended: false,
+      feesAdded: spoken.feesAdded,
+      floor,
+      vehicle,
+      disclaimer: "",
+      hasPriceQuote: hasPriceQuote(spoken.text),
+    };
+  }
+
   const withStock = ensureStockAndCondition(priced.text, vehicle);
   const withDisclaimer = appendOemDisclaimer(withStock.text, disclaimer);
   const withStop = appendStopOptOut(withDisclaimer.text, { isReengagement });
@@ -355,6 +404,7 @@ module.exports = {
   ensureStockAndCondition,
   appendOemDisclaimer,
   appendStopOptOut,
+  ensureSpokenFees,
   stockConditionTag,
   loadOemDisclaimer,
   loadLiveInventory,

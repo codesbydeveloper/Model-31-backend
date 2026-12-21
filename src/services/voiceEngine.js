@@ -34,7 +34,9 @@ const HANGUP_LINE = "Thanks for calling. Goodbye.";
 const TRANSFER_LINE = "I will connect you now. Please hold.";
 const TRANSFER_OFFER =
   "I cannot go that low. I can connect you with a salesperson if you want.";
-const REPEAT_LINE = "I did not catch that. Could you say it again?";
+const REPEAT_LINE = "Sorry, I didn't quite catch that — how can I help you today?";
+const SILENCE_GOODBYE_LINE =
+  "It looks like we got disconnected. Feel free to call us back anytime. Goodbye.";
 const NO_CAR_LINE = "I do not see that car on the lot right now. What else can I help with?";
 const CONSENT_LINE = "If we miss you, can I text you?";
 const MISSED_SMS_LINE = "Sorry we missed you. I sent you a text. Goodbye.";
@@ -88,8 +90,21 @@ function staffRingPhones(dealer) {
   return phones.filter((phone) => phone && phone !== manager);
 }
 
-function greetingFor(dealerName) {
+function greetingFor(dealerName, context = {}) {
   const name = String(dealerName || "the dealership").trim() || "the dealership";
+  const vehicle = String(context?.vehicle || "").trim();
+  const firstName = String(context?.firstName || "").trim();
+  if (vehicle) {
+    const channel = String(context?.lastChannel || "").toLowerCase();
+    const how =
+      channel === "email"
+        ? "you emailed us about"
+        : channel === "sms"
+          ? "you texted us about"
+          : "you asked us about";
+    const hi = firstName ? `Thanks for calling ${name}, ${firstName}!` : `Thanks for calling ${name}!`;
+    return `${hi} This call may be recorded. Are you calling about the ${vehicle} ${how}?`;
+  }
   return `Thanks for calling ${name}! I'm the virtual assistant, and this call may be recorded. How can I help you?`;
 }
 
@@ -99,7 +114,12 @@ function speakForPhone(text, { maxSentences = 2 } = {}) {
     .replace(/www\.\S+/gi, "")
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "")
     .replace(/[*_`#]+/g, "")
+    .replace(/[\(\[]\s*(?:stock|stk|vin|ref|nr)[^\)\]]*[\)\]]/gi, "")
+    .replace(/\b(?:stock|stk)\s*#?\s*[a-z0-9-]+\b/gi, "")
+    .replace(/[^.!?]*\breply\s+here\b[^.!?]*[.!?]?/gi, "")
+    .replace(/[^.!?]*\breply\s+stop\b[^.!?]*[.!?]?/gi, "")
     .replace(/\s*·\s*/g, ", ")
+    .replace(/\s+,/g, ",")
     .replace(/\s+/g, " ")
     .trim();
   const sentences = next.split(/(?<=[.!?])\s+/).filter(Boolean);
@@ -146,7 +166,7 @@ function inventorySpokenAnswer(top) {
     [top.year, top.make, top.model, top.trim].filter(Boolean).join(" ");
   if (!label) return "";
   const trim = String(top.trim || "").trim();
-  let line = `Yes, we have a ${label}`;
+  let line = `Yes, we've got a ${label}`;
   if (trim && !new RegExp(`\\b${trim.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(line)) {
     line += ` ${trim}`;
   }
@@ -155,7 +175,7 @@ function inventorySpokenAnswer(top) {
     line += ` with ${Number(top.mileage).toLocaleString("en-US")} miles`;
   }
   if (Number(top.askingPrice) > 0) {
-    line += `, asking $${Math.round(Number(top.askingPrice)).toLocaleString("en-US")}`;
+    line += ` at $${Math.round(Number(top.askingPrice)).toLocaleString("en-US")} plus tax and dealer fees`;
   }
   return `${line}.`;
 }
@@ -175,12 +195,11 @@ async function rememberVehicle(leadId, top) {
 
 async function matchedVehicle(dealershipId, leadId, text) {
   const lead = leadId ? await Lead.findById(leadId) : null;
-  const interest = String(lead?.vehicle || "").trim();
-  const inventory = await matchInventory(
-    dealershipId,
-    interest ? `${text} ${interest}` : text,
-    { limit: 3 }
-  );
+  const inventory = await matchInventory(dealershipId, text, {
+    limit: 3,
+    leadId,
+    knownVehicle: String(lead?.vehicle || "").trim(),
+  });
   return {
     lead,
     matched: Boolean(inventory.matchedByToken),
@@ -212,7 +231,7 @@ async function hardenSpokenReply(dealer, lead, text, reply, vehicle) {
     leadId: lead?.id || null,
     customerText: text,
     vehicleHint: vehicle,
-    skipDisclaimer: true,
+    channel: "voice",
   });
   let next = guarded.text || reply;
   const regular = String(lead?.buyerTier || "REGULAR").toUpperCase() !== "ADVOCATE";
@@ -380,6 +399,18 @@ async function markCall(callId, fields) {
   await pool.query(`UPDATE voice_calls SET ${sets.join(", ")} WHERE id = ?`, values);
 }
 
+async function saveBookingState(callId, booking) {
+  if (!callId || !booking) return;
+  try {
+    await markCall(callId, {
+      booking_stage: booking.stage || null,
+      booking_memory: booking.memory ? JSON.stringify(booking.memory) : null,
+    });
+  } catch (err) {
+    console.error("[VOICE] booking memory save failed:", err.message);
+  }
+}
+
 async function aiBlocked(dealershipId, leadId, phone) {
   if (await isAiPaused()) return true;
   const gate = await shouldSkipAiReply({
@@ -428,8 +459,45 @@ async function spokenReply(dealer, leadId, text) {
   return hardenSpokenReply(dealer, found.lead, text, reply, top);
 }
 
+async function loadCallerContext(leadId) {
+  if (!leadId) return { firstName: "", vehicle: "", lastChannel: "" };
+  try {
+    const [leadRows] = await pool.query(
+      `SELECT customer_name, vehicle,
+              CASE WHEN pinned_vehicle_at >= UTC_TIMESTAMP() - INTERVAL 48 HOUR THEN pinned_vehicle_label ELSE NULL END AS pinned_label
+       FROM leads
+       WHERE id = ?
+       LIMIT 1`,
+      [leadId]
+    );
+    const leadRow = leadRows[0];
+    if (!leadRow) return { firstName: "", vehicle: "", lastChannel: "" };
+    const vehicle = String(leadRow.pinned_label || leadRow.vehicle || "").trim();
+    const firstName = namedBuyer({ customerName: leadRow.customer_name });
+    const [msgRows] = await pool.query(
+      `SELECT channel
+       FROM conversation_messages
+       WHERE lead_id = ?
+         AND (channel IS NULL OR channel <> 'voice')
+       ORDER BY created_at DESC
+       LIMIT 5`,
+      [leadId]
+    );
+    let lastChannel = "";
+    if (msgRows.length) {
+      const ch = String(msgRows[0].channel || "").trim().toLowerCase();
+      lastChannel = ch === "email" ? "email" : "sms";
+    }
+    return { firstName, vehicle, lastChannel };
+  } catch (err) {
+    console.error("[VOICE] caller context load failed:", err.message);
+    return { firstName: "", vehicle: "", lastChannel: "" };
+  }
+}
+
 async function greetAi(call, dealer) {
-  const greeting = speakForPhone(greetingFor(dealer.name), { maxSentences: 0 });
+  const context = await loadCallerContext(call.lead_id);
+  const greeting = speakForPhone(greetingFor(dealer.name, context), { maxSentences: 0 });
   await markCall(call.id, { status: "ai_active" });
   await saveTurn(call.lead_id, "AI", greeting);
   return {
@@ -680,9 +748,17 @@ async function handleTurn(callId, text) {
   if (spoken) await saveTurn(call.lead_id, "CUSTOMER", spoken);
 
   if (!spoken) {
+    if (String(call.status || "") === "reask") {
+      return hangUp(callId, SILENCE_GOODBYE_LINE);
+    }
     const again = actionSayListen(REPEAT_LINE);
+    await markCall(call.id, { status: "reask" });
     await saveTurn(call.lead_id, "AI", again.say);
     return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...again };
+  }
+
+  if (String(call.status || "") === "reask") {
+    await markCall(call.id, { status: "ai_active" });
   }
 
   if (HANGUP_RE.test(spoken) && String(call.status || "") !== "sms_consent") {
@@ -711,11 +787,14 @@ async function handleTurn(callId, text) {
   }
 
   try {
-    const appointment = await maybeBookVoiceAppointment(dealer, call.lead_id, spoken);
-    if (appointment?.say) {
-      const booked = actionSayListen(appointment.say);
-      await saveTurn(call.lead_id, "AI", booked.say);
-      return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...booked };
+    const appointment = await maybeBookVoiceAppointment(dealer, call, spoken);
+    if (appointment) {
+      await saveBookingState(call.id, appointment);
+      if (appointment.say) {
+        const booked = actionSayListen(appointment.say);
+        await saveTurn(call.lead_id, "AI", booked.say);
+        return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...booked };
+      }
     }
   } catch (err) {
     console.error("[VOICE] Phone appointment failed:", err.message);
