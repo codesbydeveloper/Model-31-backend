@@ -55,6 +55,8 @@ function buildCopyNote(row, extras = {}) {
     lines.push(`Call duration: ${Number(duration) || 0}s`);
   }
   if (summary) lines.push(`Call summary: ${summary}`);
+  const appointmentLabel = String(extras.appointmentLabel || extras.appointmentTime || "").trim();
+  if (appointmentLabel) lines.push(`Appointment: ${appointmentLabel}`);
   return lines.join("\n");
 }
 

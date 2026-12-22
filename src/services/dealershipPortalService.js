@@ -371,11 +371,15 @@ async function listConversations(dealershipId, query = {}) {
         dealershipId,
         customerPhone: row.customerPhone,
       });
+      const appointmentTime = appointment?.label || null;
       return {
         ...row,
         appointment,
-        appointmentTime: appointment?.label || null,
-        appointmentLabel: appointment?.label || null,
+        appointmentTime,
+        appointmentLabel: appointmentTime,
+        copyNote: appointmentTime
+          ? `${row.copyNote || ""}\nAppointment: ${appointmentTime}`.trim()
+          : row.copyNote,
         ...takeover,
         ...redirect,
       };
@@ -463,10 +467,12 @@ async function getConversation(dealershipId, leadId, query = {}) {
   }
   const { latestVoiceCallForLead } = require("./voiceCallClose");
   const voiceCall = await latestVoiceCallForLead(lead.id);
-  const extras = threadExtrasFromLead(lead, messages, voiceCall);
-  // STEP 6 FE: show appointment time in Inbox thread (small)
   const { getLeadAppointmentSummary } = require("./appointmentReminderService");
   const appointment = await getLeadAppointmentSummary(lead.id);
+  const extras = threadExtrasFromLead(lead, messages, voiceCall);
+  if (appointment?.label) {
+    extras.copyNote = `${extras.copyNote || ""}\nAppointment: ${appointment.label}`.trim();
+  }
   // STEP 8 FE: "Human until [time]" on the thread
   const { getTakeoverSummaryForLead } = require("./collisionGuardService");
   const [[dealerTz]] = await pool.query(

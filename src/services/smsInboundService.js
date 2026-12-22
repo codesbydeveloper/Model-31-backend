@@ -90,6 +90,7 @@ async function findDealerByPhone(phone) {
             sms_phone_number, sms_status
      FROM dealerships
      WHERE sms_phone_number = ?
+       AND archived_at IS NULL
      LIMIT 1`,
     [phone]
   );

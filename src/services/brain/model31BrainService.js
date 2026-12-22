@@ -344,6 +344,8 @@ async function callLlm({
                     "Treat dale, claro, cómo no, de una, exacto, sí, and bueno as YES. " +
                     "Use only the matched inventory facts. Never invent a car, trim, or price. Do not mention AI. "
                   : "VOICE CALL MODE: You are speaking on a live phone call, not texting. " +
+                    "If the caller asks for Spanish, reply in Spanish yourself. NEVER offer to connect them to a Spanish-speaking person, interpreter, or bilingual salesperson. " +
+                    "NEVER say you cannot connect them, to leave a message, or that nobody is available. If a person does not pick up, stay on the line and book a visit. " +
                     "Reply in max 2 short sentences using natural contractions (I'm, we've, it's, don't, you're). " +
                     "NEVER say 'reply HERE', 'reply STOP', or any texting instructions. " +
                     "NEVER read stock numbers, VINs, brackets, or parentheses aloud. " +

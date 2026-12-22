@@ -3,8 +3,9 @@ const { success } = require("../utils/response");
 
 async function list(req, res, next) {
   try {
-    const { dealerships, pagination } = await dealershipService.listDealerships(req.query);
-    return success(res, { dealerships, pagination });
+    const { dealerships, pagination, statuses, groupTags } =
+      await dealershipService.listDealerships(req.query);
+    return success(res, { dealerships, pagination, statuses, groupTags });
   } catch (err) {
     next(err);
   }
@@ -12,8 +13,8 @@ async function list(req, res, next) {
 
 async function options(req, res, next) {
   try {
-    const { dealerships } = await dealershipService.listDealershipOptions();
-    return success(res, { dealerships });
+    const { dealerships, statuses } = await dealershipService.listDealershipOptions();
+    return success(res, { dealerships, statuses });
   } catch (err) {
     next(err);
   }
@@ -55,4 +56,22 @@ async function setStatus(req, res, next) {
   }
 }
 
-module.exports = { list, options, getOne, create, update, setStatus };
+async function archive(req, res, next) {
+  try {
+    const dealership = await dealershipService.archiveDealership(req.params.id);
+    return success(res, { message: "Dealership archived", dealership });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function unarchive(req, res, next) {
+  try {
+    const dealership = await dealershipService.unarchiveDealership(req.params.id);
+    return success(res, { message: "Dealership restored", dealership });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { list, options, getOne, create, update, setStatus, archive, unarchive };

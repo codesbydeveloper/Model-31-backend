@@ -15,5 +15,8 @@ router.post("/", dealershipController.create);
 router.get("/:id", dealershipController.getOne);
 router.put("/:id", dealershipController.update);
 router.patch("/:id/status", dealershipController.setStatus);
+router.patch("/:id/archive", dealershipController.archive);
+router.patch("/:id/unarchive", dealershipController.unarchive);
+router.delete("/:id", dealershipController.archive);
 
 module.exports = router;

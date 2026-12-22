@@ -4,6 +4,7 @@ const { inboundAddress, serviceInboundAddress } = require("../services/emailAiSe
 
 function mapRow(row) {
   if (!row) return null;
+  const archivedAt = row.archived_at || null;
   return {
     id: row.id,
     name: row.name,
@@ -21,6 +22,9 @@ function mapRow(row) {
       : [],
     timezone: row.timezone || "America/New_York",
     status: row.status,
+    groupTag: row.group_tag || "",
+    archived: Boolean(archivedAt),
+    archivedAt,
     crmStatus: row.crm_status || "Disconnected",
     socialStatus: row.social_status || "Disconnected",
     salespeople: Number(row.salespeople) || 0,
@@ -56,14 +60,29 @@ async function findByName(name) {
   return mapRow(rows[0]);
 }
 
-async function list({ search, status, city, crmStatus, socialStatus, page = 1, limit = 10 } = {}) {
+function isTruthy(value) {
+  return ["1", "true", "yes"].includes(String(value || "").trim().toLowerCase());
+}
+
+async function list({
+  search,
+  status,
+  city,
+  crmStatus,
+  socialStatus,
+  groupTag,
+  includeArchived,
+  archived,
+  page = 1,
+  limit = 10,
+} = {}) {
   const where = [];
   const params = [];
 
   if (search) {
-    where.push("(d.name LIKE ? OR d.city LIKE ? OR d.address LIKE ?)");
+    where.push("(d.name LIKE ? OR d.city LIKE ? OR d.address LIKE ? OR d.group_tag LIKE ?)");
     const like = `%${search}%`;
-    params.push(like, like, like);
+    params.push(like, like, like, like);
   }
   if (status) {
     where.push("d.status = ?");
@@ -80,6 +99,15 @@ async function list({ search, status, city, crmStatus, socialStatus, page = 1, l
   if (socialStatus) {
     where.push("d.social_status = ?");
     params.push(socialStatus);
+  }
+  if (groupTag) {
+    where.push("d.group_tag = ?");
+    params.push(groupTag);
+  }
+  if (isTruthy(archived)) {
+    where.push("d.archived_at IS NOT NULL");
+  } else if (!isTruthy(includeArchived)) {
+    where.push("d.archived_at IS NULL");
   }
 
   const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
@@ -111,21 +139,35 @@ async function list({ search, status, city, crmStatus, socialStatus, page = 1, l
 
 async function listAllOptions() {
   const [rows] = await pool.query(
-    `SELECT id, name, status FROM dealerships ORDER BY name ASC`
+    `SELECT id, name, status, group_tag
+     FROM dealerships
+     WHERE archived_at IS NULL
+     ORDER BY name ASC`
   );
   return rows.map((row) => ({
     id: row.id,
     name: row.name,
     status: row.status,
+    groupTag: row.group_tag || "",
   }));
+}
+
+async function listGroupTags() {
+  const [rows] = await pool.query(
+    `SELECT DISTINCT group_tag AS groupTag
+     FROM dealerships
+     WHERE group_tag IS NOT NULL AND TRIM(group_tag) <> '' AND archived_at IS NULL
+     ORDER BY group_tag ASC`
+  );
+  return rows.map((row) => row.groupTag);
 }
 
 async function create(data) {
   const id = data.id || `dlr_${randomUUID().slice(0, 8)}`;
   await pool.query(
     `INSERT INTO dealerships
-      (id, name, address, city, state, zip_code, phone, website, brands, timezone, status, crm_status, social_status, active_leads, email_ai_enabled, inbound_email, service_inbound_email)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      (id, name, address, city, state, zip_code, phone, website, brands, timezone, status, group_tag, crm_status, social_status, active_leads, email_ai_enabled, inbound_email, service_inbound_email)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
     [
       id,
       data.name,
@@ -137,7 +179,8 @@ async function create(data) {
       data.website || null,
       brandsToString(data.brands) || null,
       data.timezone || "America/New_York",
-      data.status || "Active",
+      data.status || "Live",
+      data.groupTag || null,
       data.crmStatus || "Disconnected",
       data.socialStatus || "Disconnected",
       data.activeLeads || 0,
@@ -161,6 +204,7 @@ async function update(id, data) {
       brands = ?,
       timezone = ?,
       status = ?,
+      group_tag = ?,
       crm_status = ?,
       social_status = ?
      WHERE id = ?`,
@@ -174,7 +218,8 @@ async function update(id, data) {
       data.website || null,
       brandsToString(data.brands) || null,
       data.timezone || "America/New_York",
-      data.status || "Active",
+      data.status || "Live",
+      data.groupTag || null,
       data.crmStatus || "Disconnected",
       data.socialStatus || "Disconnected",
       id,
@@ -185,6 +230,19 @@ async function update(id, data) {
 
 async function updateStatus(id, status) {
   await pool.query("UPDATE dealerships SET status = ? WHERE id = ?", [status, id]);
+  return findById(id);
+}
+
+async function archive(id) {
+  await pool.query(
+    `UPDATE dealerships SET archived_at = COALESCE(archived_at, UTC_TIMESTAMP()) WHERE id = ?`,
+    [id]
+  );
+  return findById(id);
+}
+
+async function unarchive(id) {
+  await pool.query(`UPDATE dealerships SET archived_at = NULL WHERE id = ?`, [id]);
   return findById(id);
 }
 
@@ -199,8 +257,11 @@ module.exports = {
   findByName,
   list,
   listAllOptions,
+  listGroupTags,
   create,
   update,
   updateStatus,
+  archive,
+  unarchive,
   findOrCreateByName,
 };

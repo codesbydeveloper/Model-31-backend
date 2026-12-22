@@ -520,6 +520,10 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
 
   const hostId = await findHost(dealer.id, lead?.salespersonId);
   if (!hostId) {
+    await Lead.updateSalesFacts(leadId, {
+      status: "APPOINTMENT",
+      timeline: `${memory.slot.date} ${memory.slot.time}`,
+    });
     return {
       booked: false,
       say: es

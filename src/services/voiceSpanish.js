@@ -96,6 +96,8 @@ function speakPricesInSpanish(text) {
 
 const SPANISH_VOICE_RULES =
   "SPANISH VOICE: Reply entirely in neutral Latin American Spanish (Miami / Caribbean). " +
+  "YOU speak Spanish. NEVER offer to connect, transfer, or find someone who speaks Spanish. " +
+  "NEVER say you cannot connect them, to leave a message, or that nobody is available. If a person does not pick up, stay on the line and book a visit. " +
   "Use usted. Never Spain Spanish (no vosotros, no coche). " +
   "Understand Cuban and LatAm car slang: guagua = SUV, troca = truck, dale = yes, " +
   "letra = monthly payment, millaje = mileage, enganche = down payment, " +
@@ -144,10 +146,18 @@ const SYSTEM_ES = {
   repeat: "Disculpe, no le escuché bien. ¿En qué le puedo ayudar?",
   silence: "Parece que nos desconectamos. Puede volver a llamar cuando guste. Adiós.",
   consent: "Si no lo alcanzamos, ¿le puedo enviar un mensaje de texto? Responda sí o no.",
-  missedSms: "Lamentamos no haberle atendido. Le envié un texto. Adiós.",
-  missedMessage: "Lamentamos no haberle atendido. Deje su nombre y número después del tono.",
+  missedSms:
+    "Nadie contestó, así que le envié un texto. Puedo agendarle una visita ahora. ¿Qué día y hora le funciona?",
+  missedMessage:
+    "Nadie contestó. Puedo agendarle una visita ahora. ¿Qué día y hora le funciona?",
   noTransfer:
-    "El equipo está en otra línea. ¿Su nombre y el mejor número para localizarle, y le devolvemos la llamada?",
+    "Nadie contestó. Puedo agendarle una visita ahora. ¿Qué día y hora le funciona?",
+  bookAfterMiss:
+    "Nadie contestó. Puedo agendarle una visita ahora. ¿Qué día y hora le funciona?",
+  bookAfterMissSms:
+    "Nadie contestó, así que le envié un texto. Puedo agendarle una visita ahora. ¿Qué día y hora le funciona?",
+  bookAfterHours:
+    "En este momento estamos cerrados. Aún así puedo agendarle una visita. ¿Qué día y hora le funciona?",
   paused: "Nuestro equipo le atiende desde aquí. Permanezca en la línea.",
   unavailable: "Esta línea del dealer no está disponible. Adiós.",
   callGone: "Esta llamada ya no está activa. Adiós.",

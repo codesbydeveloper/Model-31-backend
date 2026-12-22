@@ -218,22 +218,21 @@ function extractVehicle(text) {
 
 async function findHost(dealershipId, preferredId) {
   if (preferredId) return preferredId;
-  const [sales] = await pool.query(
-    `SELECT id FROM users
-     WHERE dealership_id = ? AND role = 'Salesperson' AND status = 'Active'
-     ORDER BY created_at ASC
-     LIMIT 1`,
-    [dealershipId]
-  );
-  if (sales[0]) return sales[0].id;
-  const [staff] = await pool.query(
+  const [rows] = await pool.query(
     `SELECT id FROM users
      WHERE dealership_id = ?
-     ORDER BY FIELD(role, 'Dealership Admin', 'Dealership Manager', 'BDC Manager') ASC
+     ORDER BY
+       CASE
+         WHEN role = 'Salesperson' AND status = 'Active' THEN 1
+         WHEN role = 'Salesperson' THEN 2
+         WHEN role IN ('Dealership Admin', 'Dealership Manager', 'BDC Manager') THEN 3
+         ELSE 4
+       END,
+       created_at ASC
      LIMIT 1`,
     [dealershipId]
   );
-  return staff[0]?.id || null;
+  return rows[0]?.id || null;
 }
 
 function nameHelpers() {

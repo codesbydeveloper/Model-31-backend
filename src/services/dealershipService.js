@@ -1,7 +1,7 @@
 const Dealership = require("../models/Dealership");
 const AppError = require("../utils/AppError");
 
-const STATUSES = ["Active", "Inactive"];
+const STATUSES = ["Inactive", "Demo", "Live"];
 const CONNECTION_STATUSES = ["Connected", "Partial", "Disconnected"];
 const TIMEZONES = [
   "America/New_York",
@@ -11,12 +11,33 @@ const TIMEZONES = [
   "America/Phoenix",
 ];
 
+function normalizeStatus(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  if (raw === "live" || raw === "active") return "Live";
+  if (raw === "demo") return "Demo";
+  if (raw === "inactive") return "Inactive";
+  return "";
+}
+
+function readGroupTag(body, fallback) {
+  const raw = body.groupTag !== undefined ? body.groupTag : body.group_tag;
+  if (raw === undefined) return fallback === undefined ? null : fallback || null;
+  const tag = String(raw || "").trim();
+  if (tag.length > 64) {
+    throw new AppError("groupTag must be 64 characters or less", 400);
+  }
+  return tag || null;
+}
+
 function validatePayload(body) {
   if (!body.name || String(body.name).trim() === "") {
     throw new AppError("Dealership Name is required", 400);
   }
-  if (body.status && !STATUSES.includes(body.status)) {
-    throw new AppError("status must be Active or Inactive", 400);
+  if (body.status) {
+    const status = normalizeStatus(body.status);
+    if (!status) {
+      throw new AppError("status must be Inactive, Demo, or Live", 400);
+    }
   }
   if (body.timezone && !TIMEZONES.includes(body.timezone)) {
     throw new AppError("Invalid timezone", 400);
@@ -30,15 +51,25 @@ function validatePayload(body) {
 }
 
 async function listDealerships(query) {
-  return Dealership.list({
+  const status = query.status ? normalizeStatus(query.status) : "";
+  if (query.status && !status) {
+    throw new AppError("status must be Inactive, Demo, or Live", 400);
+  }
+  const groupTag = String(query.groupTag || query.group_tag || query.group || "").trim();
+  const { dealerships, pagination } = await Dealership.list({
     search: query.search || "",
-    status: query.status || "",
+    status,
     city: query.city || "",
     crmStatus: query.crmStatus || "",
     socialStatus: query.socialStatus || "",
+    groupTag,
+    includeArchived: query.includeArchived || query.include_archived,
+    archived: query.archived,
     page: query.page,
     limit: query.limit,
   });
+  const groupTags = await Dealership.listGroupTags();
+  return { dealerships, pagination, statuses: STATUSES, groupTags };
 }
 
 async function listDealershipOptions() {
@@ -48,6 +79,7 @@ async function listDealershipOptions() {
       ...dealerships,
       { id: null, name: "Unassigned" },
     ],
+    statuses: STATUSES,
   };
 }
 
@@ -68,33 +100,53 @@ async function createDealership(body) {
   return Dealership.create({
     ...body,
     name: String(body.name).trim(),
+    status: normalizeStatus(body.status) || "Live",
+    groupTag: readGroupTag(body, null),
   });
 }
 
 async function updateDealership(id, body) {
   const current = await getDealership(id);
   validatePayload({ ...current, ...body });
+  const status =
+    body.status !== undefined ? normalizeStatus(body.status) || current.status : current.status;
   return Dealership.update(id, {
     ...current,
     ...body,
     name: body.name ? String(body.name).trim() : current.name,
     brands: body.brands !== undefined ? body.brands : current.brands,
+    status,
+    groupTag: readGroupTag(body, current.groupTag),
   });
 }
 
 async function setDealershipStatus(id, status) {
   await getDealership(id);
-  if (!["Active", "Inactive"].includes(status)) {
-    throw new AppError("status must be Active or Inactive", 400);
+  const next = normalizeStatus(status);
+  if (!next) {
+    throw new AppError("status must be Inactive, Demo, or Live", 400);
   }
-  return Dealership.updateStatus(id, status);
+  return Dealership.updateStatus(id, next);
+}
+
+async function archiveDealership(id) {
+  await getDealership(id);
+  return Dealership.archive(id);
+}
+
+async function unarchiveDealership(id) {
+  await getDealership(id);
+  return Dealership.unarchive(id);
 }
 
 module.exports = {
+  STATUSES,
   listDealerships,
   listDealershipOptions,
   getDealership,
   createDealership,
   updateDealership,
   setDealershipStatus,
+  archiveDealership,
+  unarchiveDealership,
 };

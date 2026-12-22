@@ -14,9 +14,13 @@ function normalizeLanguage(value) {
   return "en";
 }
 
-// Explicit request for Spanish
+// Explicit request for Spanish (the AI must speak it — never transfer)
 const EXPLICIT_ES_RE =
-  /(?:^|[^\p{L}])(español|espanol|in spanish|speak spanish|hablas?\s+español|hablas?\s+espanol|en\s+español|en\s+espanol)(?=$|[^\p{L}])/iu;
+  /(?:^|[^\p{L}])(español|espanol|in spanish|speak(?:s|ing)?\s+spanish|spanish\s+speaker|hablas?\s+español|hablas?\s+espanol|en\s+español|en\s+espanol|idioma\s+espa[nñ]ol)(?=$|[^\p{L}])/iu;
+
+/** Filler around "I want Spanish" — leftover after this means they also asked something else. */
+const SPANISH_REQUEST_FILLER_RE =
+  /(?:^|[^\p{L}])(hola|buenas|buenos\s+d[ií]as|oye|por\s+favor|please|do|does|did|you|i|we|me|my|can|could|would|will|want|need|like|get|give|put|connect|transfer|talk|speak|speaks|speaking|habla|hablas|hablan|speaker|someone|somebody|person|human|agent|who|that|in|en|with|a|an|the|to|for|of|and|or|idioma|language|bilingual|interpreter|salesperson|sales|rep|live|ahora|mismo|español|espanol|spanish)(?=$|[^\p{L}])/giu;
 
 // Unambiguous Spanish words / Cuban & LatAm car-buying terms (1 hit is enough)
 const STRONG_ES_RE =
@@ -70,11 +74,30 @@ async function setLeadLanguage(leadId, lang) {
  * Returns the lead's effective language ("en" | "es").
  */
 async function detectAndSaveLeadLanguage(leadId, text) {
-  if (detectSpanish(text)) {
+  if (detectSpanish(text) || isSpanishLanguageRequest(text)) {
     if (leadId) await setLeadLanguage(leadId, "es");
     return "es";
   }
   return getLeadLanguage(leadId);
+}
+
+/**
+ * True when the caller is asking to talk in Spanish
+ * ("Hola, ¿hablas español?", "Do you speak Spanish?", "someone who speaks Spanish").
+ * Those turns must switch the AI to Spanish — never ring a person.
+ */
+function isSpanishLanguageRequest(text) {
+  const src = String(text || "").trim();
+  if (!src) return false;
+  if (!/(español|espanol|spanish)/iu.test(src)) return false;
+  const rest = src.replace(SPANISH_REQUEST_FILLER_RE, " ").replace(/[^\p{L}\p{N}]+/gu, "");
+  return rest.length === 0;
+}
+
+function offersSpanishSpeaker(text) {
+  return /spanish[- ]speaking|speaks?\s+spanish|quien\s+hable\s+espa[nñ]ol|alguien\s+que\s+hable/iu.test(
+    String(text || "")
+  ) && /connect|transfer|someone|somebody|person|agent|salesperson|vendedor|humano/iu.test(String(text || ""));
 }
 
 function spanishCallerTag(lead) {
@@ -85,6 +108,8 @@ function spanishCallerTag(lead) {
 module.exports = {
   normalizeLanguage,
   detectSpanish,
+  isSpanishLanguageRequest,
+  offersSpanishSpeaker,
   getLeadLanguage,
   setLeadLanguage,
   detectAndSaveLeadLanguage,
