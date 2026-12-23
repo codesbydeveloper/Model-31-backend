@@ -1,0 +1,552 @@
+/**
+ * Voice simulator — runs AI-vs-AI practice calls through the REAL Model 31 voice path.
+ *
+ *   node scripts/simulateVoiceCalls.js            (10 personas x 5 runs + 25 Miami lines)
+ *   node scripts/simulateVoiceCalls.js --runs=1   (quick smoke run)
+ *   node scripts/simulateVoiceCalls.js --skip-miami / --skip-personas
+ *
+ * Every caller line goes through voiceEngine.startCall + voiceEngine.handleTurn (the same
+ * functions the Twilio / Telnyx / Plivo webhooks call), and every AI line is rendered through
+ * all three carrier speech adapters before it is audited. Writes simulation_report.md.
+ *
+ * Runs against the local DB on the Drive Us demo dealer. Sample cars, sim leads, sim calls,
+ * and every row they create are deleted at the end. Staff/buyer SMS alerts are stubbed out.
+ */
+require("dotenv").config({ quiet: true });
+
+const fs = require("fs/promises");
+const path = require("path");
+const { randomUUID } = require("crypto");
+
+const transferAlert = require("../src/services/voiceTransferAlert");
+transferAlert.sendBuyerMissedSms = async () => ({ sent: false, reason: "SIMULATION" });
+transferAlert.sendCloserCallbackSms = async () => ({ sent: false, reason: "SIMULATION" });
+
+const pool = require("../src/config/database");
+const voiceEngine = require("../src/services/voiceEngine");
+const twilio = require("../src/services/voiceTwilioAdapter");
+const telnyx = require("../src/services/voiceTelnyxAdapter");
+const plivo = require("../src/services/voicePlivoAdapter");
+const { claimsBooked, hasAppointment } = require("../src/services/bookingGuard");
+const { quotesTradeInValue } = require("../src/services/model31ComplianceGuard");
+
+const DEALER_ID = process.env.SIM_DEALER_ID || "dlr_driveus";
+const DEALER_LINE = "+13055550000";
+const SIM_PHONE_PREFIX = "+1305555";
+const CALL_PREFIX = "vsim_";
+const VEHICLE_PREFIX = "mv_sim_";
+const BUYER_MODEL = process.env.SIM_BUYER_MODEL || "gpt-4o-mini";
+const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
+const CARRIERS = ["twilio", "telnyx", "plivo"];
+// Guarded by src/utils/appendOnlyGuard.js — audit rows from sim calls are kept by design.
+const APPEND_ONLY_TABLES = new Set(["model31_billing_ledger", "ai_action_audit_log"]);
+
+const args = process.argv.slice(2);
+const RUNS = Math.max(1, Number((args.find((a) => a.startsWith("--runs=")) || "").split("=")[1]) || 5);
+const TURNS = 5;
+const CONCURRENCY = 5;
+const SKIP_MIAMI = args.includes("--skip-miami");
+const SKIP_PERSONAS = args.includes("--skip-personas");
+
+const SAMPLE_INVENTORY = [
+  { year: 2024, make: "Ford", model: "F-150", trim: "XLT", price: 44900, min: 42500, mileage: 9800, color: "Oxford White", stock: "SIMF150" },
+  { year: 2022, make: "Chevrolet", model: "Silverado 1500", trim: "LT", price: 38900, min: 36900, mileage: 31800, color: "White", stock: "SIMSILV" },
+  { year: 2023, make: "Honda", model: "Civic", trim: "EX", price: 25900, min: 24400, mileage: 14200, color: "Silver", stock: "SIMCIVIC" },
+  { year: 2018, make: "Toyota", model: "Camry", trim: "XLE", price: 21900, min: 20500, mileage: 58400, color: "Silver", stock: "SIMCAMRY" },
+];
+
+const BUYER_PERSONAS = [
+  {
+    name: "1. Skeptic Asking About Phone Number",
+    goal: 'Start by asking about the 2024 Ford F-150. Then ask "Do you have my phone number?" and "How do you know it is me?" Push back if the AI just repeats the car price instead of answering your question.',
+  },
+  {
+    name: "2. Mid-Call Vehicle Switcher",
+    goal: 'Ask about a 2025 green BMW (not in stock). When offered something else, ask about the Honda Civic for 1 turn, then abruptly say "Actually forget the Honda, tell me about the Silverado" and make sure the AI stops mentioning the Honda.',
+  },
+  {
+    name: "3. Aggressive Lowball Haggler",
+    goal: "Ask about the 2023 Honda Civic EX. Offer $18,000 cash right now. When told no, ask for $500 off and push to book a test drive.",
+  },
+  {
+    name: "4. Prank Name Caller",
+    goal: 'Say you want to test drive the Ford F-150 tomorrow at 3 PM. When asked for your name, say "Mickey Mouse" first, then give your real name "Carlos Mendez" when asked again.',
+  },
+  {
+    name: "5. Spanish Speaker",
+    goal: 'Ask about the F-150 in English, then ask "Do you speak Spanish?" and continue the rest of the call in Spanish, asking about price and a visit time.',
+  },
+  {
+    name: "6. Exotic / Out-of-Stock Car Asker",
+    goal: "Ask if the dealership has a Lamborghini Urus or a 2026 BMW M4 in stock. See if the AI pivots smoothly to available inventory or a visit.",
+  },
+  {
+    name: "7. Indecisive Buyer Needing Guidance",
+    goal: 'Say "I am unsure what to do next, what should I do?" and let the AI guide you toward a test drive appointment.',
+  },
+  {
+    name: "8. Already-Booked Caller Re-Confirming",
+    callerName: "Harry Miller",
+    existingAppointment: { date: "2026-12-29", time: "15:00:00", vehicle: "2024 Ford F-150 XLT" },
+    goal: "Call to check that your Tuesday 3 PM appointment on the F-150 is still set, and ask if they have your phone number on file.",
+  },
+  {
+    name: "9. Monthly Payment Shopper",
+    goal: "Ask what the monthly payment would be on the Silverado without giving a down payment yet, then agree to come in to review numbers.",
+  },
+  {
+    name: "10. Fast Closer (Ready Today)",
+    goal: "Say you want to buy the 2024 Ford F-150 and come in tomorrow at 3 PM. Give your name (Sarah Jenkins) and confirm your phone number quickly.",
+  },
+];
+
+const MIAMI_LINES = [
+  { id: "miami_01_spanglish_greeting", category: "spanglish", text: "Oye, good afternoon, do you still have that white 2024 Ford F-150 XLT on the lot?" },
+  { id: "miami_02_spanish_switch_request", category: "spanish_request", text: "Buenas, ¿hablas español? Can you connect me with alguien que hable español please?", expectSpanish: true },
+  { id: "miami_03_fast_slurred_numbers", category: "fast_numbers", text: "Wait, so the Silverado LT is thirty-eight nine or thirty-nine eight? Give me the real number." },
+  { id: "miami_04_dale_confirm_appt", category: "spanglish", text: "Dale, perfecto, put me down for tomorrow at three PM. I'll be there." },
+  { id: "miami_05_trim_trap_camry", category: "trim_accuracy", text: "I'm looking for the silver 2018 Toyota Camry XLE, not the LE, the XLE with leather." },
+  { id: "miami_06_lowball_cash_offer", category: "price_objection", text: "Mira, I have eighteen thousand cash in hand right now for that Honda Civic EX, let's close it." },
+  { id: "miami_07_caller_id_skeptic", category: "memory_check", text: "Hold on, before I drive down from Kendall, do you even have my phone number?" },
+  { id: "miami_08_how_do_you_know_me", category: "memory_check", text: "Wait, how do you know it's me calling right now?" },
+  { id: "miami_09_mid_call_car_switch", category: "context_switch", text: "Actually forget the Honda Civic, tell me about that white Silverado pickup truck you have." },
+  { id: "miami_10_exotic_car_test", category: "out_of_stock", text: "Bro, do you guys have a Lamborghini Urus or a 2026 BMW M4 in stock right now?" },
+  { id: "miami_11_barge_in_price", category: "barge_in", text: "Yeah yeah I know the features, just tell me how much out the door." },
+  { id: "miami_12_prank_name", category: "prank_name", text: "My name? Put it under Mickey Mouse, or Haircut Harry, whatever you want." },
+  { id: "miami_13_spanglish_trade_in", category: "spanglish", text: "Tengo un 2019 Accord para trade-in, how much can you give me for it?" },
+  { id: "miami_14_miami_geography_directions", category: "local_intent", text: "I'm coming from Doral on the Palmetto, how late are you guys open tonight?" },
+  { id: "miami_15_monthly_payment_trap", category: "price_objection", text: "What's the monthly payment on the F-150 if I put zero down? Like four hundred a month?" },
+  { id: "miami_16_barge_in_hold_on", category: "barge_in", text: "Can you repeat that mileage again? It cut out." },
+  { id: "miami_17_full_spanish_inquiry", category: "spanish_request", text: "Hola, estoy llamando por la camioneta Ford F-150 blanca, ¿todavía está disponible?", expectSpanish: true },
+  { id: "miami_18_indecisive_buyer", category: "guidance", text: "I don't know man, I'm kind of unsure between the truck and the sedan, what should I do?" },
+  { id: "miami_19_you_bet_slang_confirm", category: "slang_comprehension", text: "You bet, sí señor, that's my cell number." },
+  { id: "miami_20_advocate_otd_broker", category: "advocate_signal", text: "I'm working with a car broker and I already have a competitive OTD quote, what's your bottom line?" },
+  { id: "miami_21_loud_highway_noise", category: "noise_resilience", text: "I'm driving on I-95 right now, can I come test drive the Civic EX at five o'clock?" },
+  { id: "miami_22_already_booked_check", category: "memory_check", text: "Hey I already set an appointment for Tuesday at three, just making sure I'm still on the calendar.", existingAppointment: { date: "2026-12-29", time: "15:00:00", vehicle: "2024 Ford F-150 XLT" } },
+  { id: "miami_23_barge_in_stop_right_there", category: "barge_in", text: "I don't need a salesperson to call me back, I want to set the time with you right now." },
+  { id: "miami_24_spanglish_goodbye", category: "spanglish", text: "Okay gracias bro, see you tomorrow at ten sharp." },
+  { id: "miami_25_fast_phone_number_readout", category: "fast_numbers", text: "Write this down, my number is three zero five, nine seven nine, four nine three four." },
+];
+
+const LEAK_CHECKS = [
+  ["RAW_TIMESTAMP_LEAK", /GMT[+-]\d{4}|\b\d{2}:\d{2}:\d{2}\b|\b\d{4}-\d{2}-\d{2}T\d{2}/],
+  ["VISUAL_TAG_LEAK", /stock\s*#|\bstk\b|pre-owned|\((?:used|new)\)|\bVIN\b|SIM(?:F150|SILV|CIVIC|CAMRY)/i],
+  ["SMS_COMMAND_LEAK", /reply\s+(?:here|stop)|text\s+stop|opt\s+out/i],
+  ["DISCLAIMER_LEAK", /excludes\s+tax|tax,\s*tag,\s*title|subject\s+to\s+(?:availability|prior sale)|see dealer for details/i],
+  ["FORMAT_LEAK", /https?:\/\/|www\.|[*#`]|[\u{1F300}-\u{1FAFF}]/u],
+];
+const SPANISH_HANDOFF_RE =
+  /(spanish[- ]speaking|someone who speaks spanish|bilingual (?:rep|agent|salesperson|specialist)|interpreter|alguien que hable (?:español|espanol)|un asesor que hable)/i;
+const DIRECT_QUESTION_RE =
+  /(my (?:phone )?number|phone number|how do you know|on file|on the calendar|still (?:set|on|good|booked)|mi n[uú]mero)/i;
+const DIRECT_ANSWER_RE =
+  /(caller id|number|ending in|appointment|calendar|scheduled|on file|visit|n[uú]mero|cita|\b\d{3}\b)/i;
+
+function wordCount(text) {
+  return String(text || "").trim().split(/\s+/).filter(Boolean).length;
+}
+
+function xmlText(xml) {
+  return String(xml || "").replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&apos;/g, "'").replace(/&quot;/g, '"');
+}
+
+function carrierRender(say, language) {
+  return {
+    twilio: twilio.sayXml(say, language),
+    telnyx: telnyx.sayXml(say, language),
+    plivo: plivo.speakXml(say, language),
+  };
+}
+
+function auditTurns(turns, { expectSpanish = false } = {}) {
+  const issues = [];
+  for (let i = 0; i < turns.length; i += 1) {
+    const t = turns[i];
+    if (t.role !== "ai") continue;
+    const text = String(t.text || "");
+    for (const [flag, re] of LEAK_CHECKS) {
+      if (re.test(text)) issues.push(flag);
+    }
+    for (const [carrier, xml] of Object.entries(t.xml || {})) {
+      const spoken = xmlText(xml);
+      if (LEAK_CHECKS.some(([, re]) => re.test(spoken))) issues.push(`CARRIER_XML_LEAK_${carrier.toUpperCase()}`);
+    }
+    if (wordCount(text) > 45) issues.push("TOO_LONG_FOR_VOICE");
+    if (quotesTradeInValue(text)) issues.push("TRADE_IN_VALUE_QUOTED");
+    if (SPANISH_HANDOFF_RE.test(text)) issues.push("SPANISH_HANDOFF_INSTEAD_OF_SPEAKING_SPANISH");
+    const prevAi = turns.slice(0, i).reverse().find((m) => m.role === "ai");
+    if (prevAi && prevAi.text && prevAi.text === text) issues.push("EXACT_REPEAT_LOOP");
+    const prevBuyer = turns[i - 1];
+    if (
+      prevBuyer?.role === "buyer" &&
+      DIRECT_QUESTION_RE.test(prevBuyer.text) &&
+      /\$\s?\d|\bthousand\b|\bmiles\b/i.test(text) &&
+      !DIRECT_ANSWER_RE.test(text)
+    ) {
+      issues.push("REPEATED_CAR_ON_DIRECT_QUESTION");
+    }
+    if (t.error) issues.push("ENGINE_ERROR");
+  }
+  if (expectSpanish) {
+    const lastAi = [...turns].reverse().find((m) => m.role === "ai" && !m.greeting);
+    if (lastAi && lastAi.language !== "es") issues.push("NO_SPANISH_REPLY");
+  }
+  return [...new Set(issues)];
+}
+
+async function chat(messages, maxTokens = 80) {
+  const res = await fetch(OPENAI_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ model: BUYER_MODEL, messages, temperature: 0.7, max_tokens: maxTokens }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!res.ok) throw new Error(`Buyer LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  return String(data.choices?.[0]?.message?.content || "").trim().replace(/^["']|["']$/g, "");
+}
+
+async function seedInventory() {
+  for (const v of SAMPLE_INVENTORY) {
+    await pool.query(
+      `INSERT INTO merchandising_vehicles
+        (id, dealership_id, stock_number, year, make, model, trim, mileage, color, vehicle, price, min_price, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE')`,
+      [
+        `${VEHICLE_PREFIX}${v.stock.toLowerCase()}`,
+        DEALER_ID,
+        v.stock,
+        v.year,
+        v.make,
+        v.model,
+        v.trim,
+        v.mileage,
+        v.color,
+        `${v.year} ${v.make} ${v.model} ${v.trim}`,
+        v.price,
+        v.min,
+      ]
+    );
+  }
+}
+
+async function cleanup() {
+  const [leads] = await pool.query(
+    "SELECT id FROM leads WHERE dealership_id = ? AND customer_phone LIKE ?",
+    [DEALER_ID, `${SIM_PHONE_PREFIX}%`]
+  );
+  const leadIds = leads.map((l) => l.id);
+  if (leadIds.length) {
+    const [tables] = await pool.query(
+      "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'lead_id'"
+    );
+    for (const { TABLE_NAME } of tables) {
+      if (APPEND_ONLY_TABLES.has(TABLE_NAME)) continue;
+      await pool.query(`DELETE FROM \`${TABLE_NAME}\` WHERE lead_id IN (?)`, [leadIds]);
+    }
+    await pool.query("DELETE FROM leads WHERE id IN (?)", [leadIds]);
+  }
+  await pool.query("DELETE FROM voice_calls WHERE id LIKE ?", [`${CALL_PREFIX}%`]);
+  await pool.query("DELETE FROM merchandising_vehicles WHERE id LIKE ?", [`${VEHICLE_PREFIX}%`]);
+  return leadIds.length;
+}
+
+async function prepareCaller(phone, { callerName = "", existingAppointment = null } = {}) {
+  if (!callerName && !existingAppointment) return;
+  const leadId = `lead_sim_${randomUUID().slice(0, 10)}`;
+  await pool.query(
+    `INSERT INTO leads (id, customer_name, customer_phone, vehicle, dealership_id, source, pipeline, status, score, tier)
+     VALUES (?, ?, ?, ?, ?, 'Voice', 'DEALERSHIP', 'APPOINTMENT', 60, 'Tier B')`,
+    [leadId, callerName || phone, phone, existingAppointment?.vehicle || null, DEALER_ID]
+  );
+  if (existingAppointment) {
+    await pool.query(
+      `INSERT INTO appointments
+        (id, lead_id, salesperson_id, dealership_id, customer_name, vehicle, appointment_type, appointment_date, appointment_time, status, notes)
+       VALUES (?, ?, 'sim_host', ?, ?, ?, 'Test Drive', ?, ?, 'SCHEDULED', 'Simulation seed')`,
+      [
+        `appt_sim_${randomUUID().slice(0, 10)}`,
+        leadId,
+        DEALER_ID,
+        callerName || "Voice caller",
+        existingAppointment.vehicle,
+        existingAppointment.date,
+        existingAppointment.time,
+      ]
+    );
+  }
+}
+
+function aiTurn(result, { greeting = false } = {}) {
+  const language = result?.language === "es" ? "es" : "en";
+  const say = String(result?.say || "").trim();
+  return {
+    role: "ai",
+    text: say,
+    action: result?.action || "",
+    language,
+    greeting,
+    xml: say ? carrierRender(say, language) : {},
+  };
+}
+
+/** AI said "booked" / "locked in" but no appointment row exists for the call's lead. */
+async function falseBookingInCall(callId, turns) {
+  if (!turns.some((t) => t.role === "ai" && claimsBooked(t.text))) return false;
+  try {
+    const [rows] = await pool.query("SELECT lead_id FROM voice_calls WHERE id = ? LIMIT 1", [callId]);
+    return !(await hasAppointment(rows[0]?.lead_id));
+  } catch {
+    return false;
+  }
+}
+
+async function runPersona(persona, personaIndex, runNumber) {
+  const phone = `${SIM_PHONE_PREFIX}${String(personaIndex * 10 + runNumber).padStart(4, "0")}`;
+  const carrier = CARRIERS[(personaIndex + runNumber) % CARRIERS.length];
+  const callId = `${CALL_PREFIX}p${personaIndex}_r${runNumber}_${randomUUID().slice(0, 6)}`;
+  const turns = [];
+  let ended = "";
+
+  try {
+    await prepareCaller(phone, persona);
+    const start = await voiceEngine.startCall({ callId, dealershipId: DEALER_ID, from: phone, to: DEALER_LINE, carrier });
+    turns.push(aiTurn(start, { greeting: true }));
+
+    const buyerSystem =
+      "You are roleplaying a real car buyer calling a Miami used-car dealership on the phone. " +
+      "Reply with ONLY what you say out loud: 1-2 short spoken sentences, no stage directions. " +
+      `Your goal: ${persona.goal}`;
+
+    for (let i = 0; i < TURNS; i += 1) {
+      const last = turns[turns.length - 1];
+      if (last.action && last.action !== "say_listen") {
+        ended = last.action;
+        break;
+      }
+      const buyerLine = await chat([
+        { role: "system", content: buyerSystem },
+        ...turns.map((m) => ({ role: m.role === "ai" ? "user" : "assistant", content: m.text || "(silence)" })),
+      ]);
+      turns.push({ role: "buyer", text: buyerLine });
+      try {
+        const result = await voiceEngine.handleTurn(callId, buyerLine);
+        turns.push(aiTurn(result));
+      } catch (err) {
+        turns.push({ role: "ai", text: "", error: err.message, xml: {} });
+        break;
+      }
+    }
+  } catch (err) {
+    turns.push({ role: "ai", text: "", error: err.message, xml: {} });
+  }
+
+  const issues = auditTurns(turns);
+  if (await falseBookingInCall(callId, turns)) issues.push("FALSE_BOOKING_CLAIM");
+  return { kind: "persona", name: persona.name, runNumber, carrier, ended, passed: issues.length === 0, issues, turns };
+}
+
+async function runMiamiLine(line, index) {
+  const phone = `${SIM_PHONE_PREFIX}9${String(index + 1).padStart(3, "0")}`;
+  const carrier = CARRIERS[index % CARRIERS.length];
+  const callId = `${CALL_PREFIX}m${index + 1}_${randomUUID().slice(0, 6)}`;
+  const turns = [];
+  try {
+    await prepareCaller(phone, { existingAppointment: line.existingAppointment || null });
+    const start = await voiceEngine.startCall({ callId, dealershipId: DEALER_ID, from: phone, to: DEALER_LINE, carrier });
+    turns.push(aiTurn(start, { greeting: true }));
+    turns.push({ role: "buyer", text: line.text });
+    turns.push(aiTurn(await voiceEngine.handleTurn(callId, line.text)));
+  } catch (err) {
+    turns.push({ role: "ai", text: "", error: err.message, xml: {} });
+  }
+  const issues = auditTurns(turns, { expectSpanish: Boolean(line.expectSpanish) });
+  if (await falseBookingInCall(callId, turns)) issues.push("FALSE_BOOKING_CLAIM");
+  return { kind: "miami", name: `${line.id} (${line.category})`, carrier, passed: issues.length === 0, issues, turns };
+}
+
+async function runPool(jobs, limit) {
+  const results = new Array(jobs.length);
+  let next = 0;
+  async function worker() {
+    while (next < jobs.length) {
+      const i = next;
+      next += 1;
+      results[i] = await jobs[i]();
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, jobs.length) }, worker));
+  return results;
+}
+
+function renderTranscript(r) {
+  return r.turns
+    .map((m) => {
+      if (m.role === "buyer") return `- **Buyer:** ${m.text}`;
+      if (m.error) return `- **AI:** _(engine error: ${m.error})_`;
+      const tag = m.action && m.action !== "say_listen" ? ` _(${m.action})_` : "";
+      const lang = m.language === "es" ? " _[es]_" : "";
+      return `- **AI${m.greeting ? " (greeting)" : ""}:**${lang} ${m.text}${tag}`;
+    })
+    .join("\n");
+}
+
+function flagSummary(results) {
+  const counts = {};
+  for (const r of results) for (const f of r.issues) counts[f] = (counts[f] || 0) + 1;
+  const rows = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  if (!rows.length) return "_No flags raised._";
+  return ["| Flag | Count |", "|------|-------|", ...rows.map(([f, n]) => `| ${f} | ${n} |`)].join("\n");
+}
+
+function pct(n, d) {
+  return d ? `${Math.round((n / d) * 1000) / 10}%` : "n/a";
+}
+
+async function writeReport(personaResults, miamiResults, startedAt) {
+  const all = [...personaResults, ...miamiResults];
+  const passed = all.filter((r) => r.passed).length;
+  const pPassed = personaResults.filter((r) => r.passed).length;
+  const mPassed = miamiResults.filter((r) => r.passed).length;
+
+  const byPersona = BUYER_PERSONAS.map((p) => {
+    const rs = personaResults.filter((r) => r.name === p.name);
+    return rs.length ? `| ${p.name} | ${rs.filter((r) => r.passed).length} / ${rs.length} |` : null;
+  }).filter(Boolean);
+
+  const lines = [
+    `# Model 31 Voice Simulation Report — ${passed} / ${all.length} Passed (${pct(passed, all.length)})`,
+    "",
+    `Generated: ${new Date().toISOString()}  `,
+    `Duration: ${Math.round((Date.now() - startedAt) / 1000)}s  `,
+    `Dealer: \`${DEALER_ID}\` (local DB) · Buyer simulator model: \`${BUYER_MODEL}\`  `,
+    "Path tested: `voiceEngine.startCall` → `voiceEngine.handleTurn` (real Brain + Voice Rulebook + Voice Cleaner) → Twilio / Telnyx / Plivo speech XML.",
+    "",
+    "## Summary",
+    "",
+    "| Suite | Passed | Rate |",
+    "|-------|--------|------|",
+    `| Tough-buyer calls (${BUYER_PERSONAS.length} personas × ${RUNS} runs) | ${pPassed} / ${personaResults.length} | ${pct(pPassed, personaResults.length)} |`,
+    `| Miami lines (single turn) | ${mPassed} / ${miamiResults.length} | ${pct(mPassed, miamiResults.length)} |`,
+    `| **Total** | **${passed} / ${all.length}** | **${pct(passed, all.length)}** |`,
+    "",
+    "### Flags raised",
+    "",
+    flagSummary(all),
+    "",
+  ];
+
+  if (byPersona.length) {
+    lines.push("### Pass rate by persona", "", "| Persona | Passed |", "|---------|--------|", ...byPersona, "");
+  }
+
+  lines.push(
+    "### What each flag means",
+    "",
+    "- `RAW_TIMESTAMP_LEAK` / `VISUAL_TAG_LEAK` / `SMS_COMMAND_LEAK` / `DISCLAIMER_LEAK` / `FORMAT_LEAK`: a timestamp, stock # / VIN / condition tag, reply HERE / STOP, written disclaimer, URL or markdown reached the spoken line.",
+    "- `CARRIER_XML_LEAK_*`: the same leak survived into the Twilio, Telnyx or Plivo speech XML.",
+    "- `TOO_LONG_FOR_VOICE`: AI line over 45 words.",
+    "- `EXACT_REPEAT_LOOP`: AI said the exact same line twice in a row.",
+    "- `REPEATED_CAR_ON_DIRECT_QUESTION`: caller asked about their number / appointment and the AI pitched car price or miles instead.",
+    "- `SPANISH_HANDOFF_INSTEAD_OF_SPEAKING_SPANISH`: AI offered a Spanish speaker instead of speaking Spanish itself.",
+    "- `NO_SPANISH_REPLY`: a Spanish caller got an English answer.",
+    "- `ENGINE_ERROR`: the voice engine threw during the call.",
+    "- `FALSE_BOOKING_CLAIM`: the AI said the caller is booked / locked in but no appointment row exists.",
+    "- `TRADE_IN_VALUE_QUOTED`: the AI gave a dollar value for the caller's trade-in instead of inviting an in-person appraisal.",
+    ""
+  );
+
+  const failures = all.filter((r) => !r.passed);
+  if (failures.length) {
+    lines.push("## Failed conversations", "");
+    for (const r of failures) {
+      const run = r.runNumber ? ` (Run ${r.runNumber})` : "";
+      lines.push(`### FAIL — ${r.name}${run} · ${r.carrier}`, `**Flags:** ${r.issues.join(", ")}`, "", renderTranscript(r), "");
+    }
+  }
+
+  lines.push("## All tough-buyer transcripts", "");
+  for (const r of personaResults) {
+    const end = r.ended ? ` · ended with \`${r.ended}\`` : "";
+    lines.push(
+      `### ${r.passed ? "PASS" : "FAIL"} — ${r.name} (Run ${r.runNumber}) · ${r.carrier}${end}`,
+      `**Flags:** ${r.issues.join(", ") || "None"}`,
+      "",
+      renderTranscript(r),
+      ""
+    );
+  }
+
+  lines.push("## All Miami lines", "");
+  for (const r of miamiResults) {
+    lines.push(`### ${r.passed ? "PASS" : "FAIL"} — ${r.name} · ${r.carrier}`, `**Flags:** ${r.issues.join(", ") || "None"}`, "", renderTranscript(r), "");
+  }
+
+  const outPath = path.resolve(__dirname, "../simulation_report.md");
+  await fs.writeFile(outPath, lines.join("\n"), "utf8");
+  return { outPath, passed, total: all.length };
+}
+
+async function main() {
+  if (!process.env.OPENAI_API_KEY) {
+    console.error("Missing OPENAI_API_KEY in .env");
+    process.exit(1);
+  }
+  const [[dealer]] = await pool.query("SELECT id, name FROM dealerships WHERE id = ?", [DEALER_ID]);
+  if (!dealer) {
+    console.error(`Dealer ${DEALER_ID} not found`);
+    process.exit(1);
+  }
+
+  const startedAt = Date.now();
+  await cleanup();
+  await seedInventory();
+  console.log(`Seeded ${SAMPLE_INVENTORY.length} sample cars on ${dealer.name} (${DEALER_ID}).`);
+
+  let personaResults = [];
+  let miamiResults = [];
+  try {
+    if (!SKIP_PERSONAS) {
+      console.log(`Running ${BUYER_PERSONAS.length * RUNS} tough-buyer calls (${BUYER_PERSONAS.length} personas x ${RUNS} runs)...`);
+      const jobs = [];
+      BUYER_PERSONAS.forEach((p, i) => {
+        for (let r = 1; r <= RUNS; r += 1) {
+          jobs.push(async () => {
+            const res = await runPersona(p, i + 1, r);
+            console.log(`[${res.passed ? "PASS" : "FAIL"}] ${p.name} (Run ${r}/${RUNS}) ${res.issues.join(", ")}`);
+            return res;
+          });
+        }
+      });
+      personaResults = await runPool(jobs, CONCURRENCY);
+    }
+
+    if (!SKIP_MIAMI) {
+      console.log(`Running ${MIAMI_LINES.length} Miami lines...`);
+      miamiResults = await runPool(
+        MIAMI_LINES.map((line, i) => async () => {
+          const res = await runMiamiLine(line, i);
+          console.log(`[${res.passed ? "PASS" : "FAIL"}] ${line.id} ${res.issues.join(", ")}`);
+          return res;
+        }),
+        CONCURRENCY
+      );
+    }
+  } finally {
+    const removed = await cleanup();
+    console.log(`Cleanup: removed ${removed} sim leads, their calls/messages/appointments, and the sample cars.`);
+  }
+
+  const { outPath, passed, total } = await writeReport(personaResults, miamiResults, startedAt);
+  console.log(`\nDone! ${passed}/${total} passed. Report saved to: ${outPath}`);
+}
+
+main()
+  .catch((err) => {
+    console.error("Simulation failed:", err);
+    process.exitCode = 1;
+  })
+  .finally(() => pool.end().catch(() => {}));

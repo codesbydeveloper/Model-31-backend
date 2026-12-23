@@ -34,8 +34,10 @@ function telnyxWhisperUrl(callId) {
   return `${publicVoiceBase()}/telnyx/whisper?callId=${id}`;
 }
 
+const { sanitizeVoiceOutput } = require("./brain/voicePromptLayer");
+
 function sayXml(text, language = "en") {
-  const spoken = String(text || "").trim();
+  const spoken = sanitizeVoiceOutput(text);
   if (!spoken) return "";
   return carrierSayXml("telnyx", xmlEscape(spoken), language);
 }

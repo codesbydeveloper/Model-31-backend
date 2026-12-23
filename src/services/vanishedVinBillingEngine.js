@@ -601,6 +601,11 @@ async function appendLedgerCharge({
       ]
     );
 
+    if (leadId) {
+      const { promoteWinningLeadConversations } = require("./brain/voiceSelfImprover");
+      promoteWinningLeadConversations(dealershipId, leadId).catch(() => {});
+    }
+
     return {
       id,
       fingerprint,

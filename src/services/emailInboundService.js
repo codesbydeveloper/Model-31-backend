@@ -777,6 +777,13 @@ async function answerQuestion(dealer, mail, fields, options = {}) {
   if (!text) return result("question_saved", { leadId, replySent: false });
 
   try {
+    const { guardSmsBookingClaim } = require("./smsWorkerService");
+    text = await guardSmsBookingClaim(leadId, text, dealer.timezone || "America/New_York");
+  } catch (err) {
+    console.error("[EMAIL] Booking guard failed:", err.message);
+  }
+
+  try {
     await auditSuccessfulTurn({
       dealershipId: dealer.id,
       channel: "email",

@@ -13,6 +13,8 @@ const { normalizePhone } = require("../utils/smsPhone");
 const { isAiPaused } = require("./aiAuthorizationService");
 const { shouldSkipAiReply } = require("./collisionGuardService");
 const { processConversationalTurn } = require("./brain/model31BrainService");
+const { sanitizeVoiceOutput } = require("./brain/voicePromptLayer");
+const { getLeadAppointmentSummary } = require("./appointmentReminderService");
 const { matchInventory } = require("./brain/inventoryMatchService");
 const {
   clampRingSeconds,
@@ -160,23 +162,15 @@ function greetingFor(dealerName, context = {}, lang = "en") {
   return `${base} Para español, diga español o presione dos.`;
 }
 
-function speakForPhone(text, { maxSentences = 2 } = {}) {
-  let next = String(text || "")
-    .replace(/https?:\/\/\S+/gi, "")
-    .replace(/www\.\S+/gi, "")
-    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "")
-    .replace(/[*_`#]+/g, "")
-    .replace(/[\(\[]\s*(?:stock|stk|vin|ref|nr)[^\)\]]*[\)\]]/gi, "")
-    .replace(/\b(?:stock|stk)\s*#?\s*[a-z0-9-]+\b/gi, "")
-    .replace(/[^.!?]*\breply\s+here\b[^.!?]*[.!?]?/gi, "")
-    .replace(/[^.!?]*\breply\s+stop\b[^.!?]*[.!?]?/gi, "")
-    .replace(/\s*·\s*/g, ", ")
-    .replace(/\s+,/g, ",")
-    .replace(/\s+/g, " ")
-    .trim();
+function speakForPhone(text, { maxSentences = 2, maxWords = 38 } = {}) {
+  let next = sanitizeVoiceOutput(text);
   const sentences = next.split(/(?<=[.!?])\s+/).filter(Boolean);
   if (maxSentences > 0) {
     next = sentences.slice(0, maxSentences).join(" ").trim();
+  }
+  const words = next.split(/\s+/).filter(Boolean);
+  if (maxWords > 0 && words.length > maxWords) {
+    next = `${words.slice(0, maxWords).join(" ").replace(/[,;:\-]+$/, "")}.`;
   }
   if (next.length > 280) next = next.slice(0, 277).trim();
   return next;
@@ -493,6 +487,9 @@ async function isTakeoverActive(dealershipId, leadId, phone) {
   return Boolean(gate.skip);
 }
 
+const VOICE_NEEDS_BRAIN_RE =
+  /\b(phone number|my number|how do you know|on file|appointment|calendar|features|specs|specifications|financing|monthly|payment|trade[\s-]?in|discount|hours|open|close|directions|spanish|español|espanol)\b/i;
+
 async function spokenReply(dealer, leadId, text) {
   const lang = await detectAndSaveLeadLanguage(leadId, text);
   if (await belowFloorPush(dealer.id, leadId, text)) {
@@ -504,7 +501,16 @@ async function spokenReply(dealer, leadId, text) {
   }
 
   const found = await matchedVehicle(dealer.id, leadId, text);
-  if (asksAboutCar(text) && found.source !== "browse") {
+  const alreadyDiscussed =
+    found.top &&
+    found.lead?.vehicle &&
+    String(found.lead.vehicle).toLowerCase().includes(String(found.top.model || "").toLowerCase());
+  if (
+    asksAboutCar(text) &&
+    found.source !== "browse" &&
+    !VOICE_NEEDS_BRAIN_RE.test(String(text || "")) &&
+    !alreadyDiscussed
+  ) {
     if (found.top) {
       await rememberVehicle(leadId, found.top);
       return hardenSpokenReply(
@@ -525,6 +531,13 @@ async function spokenReply(dealer, leadId, text) {
     }
   }
 
+  let existingAppointment = null;
+  try {
+    existingAppointment = await getLeadAppointmentSummary(leadId);
+  } catch {
+    existingAppointment = null;
+  }
+
   const decision = await processConversationalTurn({
     dealershipId: dealer.id,
     dealershipName: dealer.name,
@@ -533,6 +546,13 @@ async function spokenReply(dealer, leadId, text) {
     persistBuyerPath: true,
     maxReplyLen: lang === "es" ? 280 : 220,
     channel: "voice",
+    callerContext: {
+      callerPhone: found.lead?.customerPhone || "",
+      callerName: found.lead?.customerName || "",
+      existingAppointment,
+      activeVehicle: found.top || found.lead?.vehicle || "",
+      timezone: dealer.timezone || "America/New_York",
+    },
   });
   const reply =
     String(decision?.generatedResponse || "").trim() ||
@@ -1092,6 +1112,27 @@ async function runTurn(callId, text, { digits = "" } = {}) {
     console.error("[VOICE] Booking guard failed:", err.message);
   }
   const speakLang = (await getLeadLanguage(call.lead_id)) === "es" ? "es" : lang;
+  // Code-level anti-repeat guard: never speak the exact same line twice in a row.
+  try {
+    const [prevRows] = await pool.query(
+      `SELECT message FROM conversation_messages
+       WHERE lead_id = ? AND sender_type = 'AI'
+       ORDER BY created_at DESC LIMIT 1`,
+      [call.lead_id]
+    );
+    const prevAi = String(prevRows[0]?.message || "").trim();
+    if (prevAi && prevAi === String(reply || "").trim()) {
+      if (speakLang === "es") {
+        reply = "Para aclararlo de otra forma, su número aparece en nuestro identificador de llamadas. ¿En qué más le puedo ayudar hoy?";
+      } else if (/caller id|phone number|ending in/i.test(reply)) {
+        reply = "Your number shows up on our caller ID and matches your inquiry with us. How else can I help you today?";
+      } else {
+        reply = "Just to put that another way, I want to make sure I answered your question clearly. What else would you like to know?";
+      }
+    }
+  } catch {
+    /* keep reply */
+  }
   const result = actionSayListen(reply, { language: speakLang });
   await saveTurn(call.lead_id, "AI", result.say);
   return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...result };

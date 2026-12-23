@@ -1,0 +1,57 @@
+/**
+ * Step 3: Protected SMS & Email channel rules.
+ * Used ONLY when channel !== "voice" (i.e. "sms" or "email").
+ * Keeps the exact opposite formatting rules from Voice:
+ *  - Stock # + condition + written disclaimer on prices
+ *  - "reply HERE" check-in instruction on appointments
+ *  - "Reply STOP to opt out." on old-lead / re-engagement messages
+ *  - Regular buyer -> asking price only; Advocate -> authorized OTD floor allowed
+ */
+
+const { normalizeBuyerPath } = require("./buyerClassifier");
+
+function inferVehicleCondition(vehicle = {}) {
+  const explicit = String(vehicle.condition || vehicle.vehicleCondition || "").trim();
+  if (explicit) return explicit;
+  const miles = Number(vehicle.mileage);
+  if (Number.isFinite(miles) && miles >= 0 && miles <= 500) {
+    return "New";
+  }
+  return "Pre-Owned";
+}
+
+function buildTextChannelPrompt({
+  channel = "sms",
+  isReengagement = false,
+  buyerPath = "REGULAR",
+} = {}) {
+  const ch = String(channel || "sms").toLowerCase();
+  const isEmail = ch === "email";
+  const isAdvocate = normalizeBuyerPath(buyerPath) === "ADVOCATE";
+
+  const lines = [
+    isEmail
+      ? "EMAIL MODE: Write a clear, professional, plain-text dealership email reply. Do not mention AI."
+      : "SMS MODE: Write a natural, concise plain-text SMS reply. Do not mention AI.",
+    "TEXT CHANNEL RULES (STRICT — DO NOT APPLY VOICE-ONLY STRIPPING):",
+    "- VEHICLE DETAILS: Whenever you reference a matched vehicle, include its Stock # and condition (e.g., 'Stock #C5076 · Pre-Owned' or 'Stock #N102 · New').",
+    "- PRICE DISCLAIMER: Whenever you quote a vehicle price, include the written disclaimer: 'Excludes tax, tag, title, and dealer fees.'",
+    isAdvocate
+      ? "- PRICING (ADVOCATE): You MAY discuss the authorized OTD floor from MATCHED INVENTORY. Never quote below the authorized hard floor / OEM MAP and never invent a floor."
+      : "- PRICING (REGULAR BUYER): Quote the ASKING PRICE ONLY. Never quote OTD, invoice, holdback, dealer cost, or any number below asking.",
+    "- APPOINTMENTS: Whenever you confirm or book an appointment time, include: \"When you pull into the lot, reply HERE and we'll have it pulled up for you.\"",
+  ];
+
+  if (isReengagement) {
+    lines.push(
+      "- OLD-LEAD OPT-OUT: Because this is an old-lead re-engagement message, end the message with: 'Reply STOP to opt out.'"
+    );
+  }
+
+  return lines.join("\n");
+}
+
+module.exports = {
+  inferVehicleCondition,
+  buildTextChannelPrompt,
+};

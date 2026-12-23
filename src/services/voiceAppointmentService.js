@@ -160,7 +160,7 @@ function extractSpokenName(text, { expectName = false } = {}) {
   const src = String(text || "").trim();
   if (!src) return "";
   const named = src.match(
-    /(?:^|[^\p{L}])(?:my name is|name'?s|i'?m|i am|me llamo|mi nombre es|soy)\s+([\p{L}][\p{L}' -]{1,40})/iu
+    /(?:^|[^\p{L}])(?:my name is|name'?s|it'?s|this is|call me|i'?m|i am|me llamo|mi nombre es|soy)\s+([\p{L}][\p{L}' -]{1,40})/iu
   );
   if (named) {
     const firstWord = String(named[1] || "").trim().split(/\s+/)[0].toLowerCase();
@@ -350,12 +350,15 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
 
   const existing = await Appointment.findByLead(leadId);
   if (existing) {
+    if (stage === "booked") return null;
+    const { spokenAppointment } = require("./brain/voicePromptLayer");
+    const whenSpoken = spokenAppointment(existing, timezone) || "your scheduled time";
     return {
       booked: true,
       alreadyBooked: true,
       say: es
-        ? `Ya tiene una visita el ${existing.date} a las ${existing.time}.`
-        : `You already have a visit on ${existing.date} at ${existing.time}.`,
+        ? `Sí, su cita sigue confirmada para ${whenSpoken}. ¿Hay algo más en lo que pueda ayudarle?`
+        : `Yes, you're still confirmed for ${whenSpoken}. Anything else I can help with?`,
       memory,
       stage: "booked",
     };
@@ -524,13 +527,15 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
       status: "APPOINTMENT",
       timeline: `${memory.slot.date} ${memory.slot.time}`,
     });
+    memory.bookingConfirmed = true;
+    memory.outcome = "held_pending_host";
     return {
-      booked: false,
+      booked: true,
       say: es
-        ? "Puedo guardar esa hora. El equipo se lo confirma en breve."
-        : "I can hold that time. Our team will confirm it shortly.",
+        ? "Perfecto, le pasé esa hora a nuestro equipo y le llamarán en breve para confirmarla. ¡Gracias por llamar!"
+        : "I've passed that time to our team, and they'll call you shortly to confirm it. Thanks for calling!",
       memory,
-      stage: "collecting",
+      stage: "booked",
     };
   }
 

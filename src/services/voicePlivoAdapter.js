@@ -28,8 +28,10 @@ function plivoDialResultUrl(callId) {
   return `${publicVoiceBase()}/plivo/dial-result?callId=${id}`;
 }
 
+const { sanitizeVoiceOutput } = require("./brain/voicePromptLayer");
+
 function speakXml(text, language = "en") {
-  const spoken = String(text || "").trim();
+  const spoken = sanitizeVoiceOutput(text);
   if (!spoken) return "";
   return carrierSayXml("plivo", xmlEscape(spoken), language);
 }

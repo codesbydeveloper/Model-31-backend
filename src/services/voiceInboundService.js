@@ -345,7 +345,11 @@ async function loadDealerHintVehicles(dealershipId) {
 }
 
 function hintsForAction(vehicles, action) {
-  return buildSpeechHints(vehicles, { language: action?.language || "en" });
+  const base = buildSpeechHints(vehicles, { language: action?.language || "en" });
+  const { DEFAULT_CARRIER_HINTS } = require("./brain/voiceSelfImprover");
+  const seen = new Set(base.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const extra = DEFAULT_CARRIER_HINTS.filter((h) => !seen.has(h.toLowerCase()));
+  return [base, ...extra].filter(Boolean).join(", ");
 }
 
 async function handleIncoming(req) {

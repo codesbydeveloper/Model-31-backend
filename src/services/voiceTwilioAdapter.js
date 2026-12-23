@@ -60,8 +60,10 @@ function xmlEscape(value) {
     .replace(/'/g, "&apos;");
 }
 
+const { sanitizeVoiceOutput } = require("./brain/voicePromptLayer");
+
 function sayXml(text, language = "en") {
-  const spoken = String(text || "").trim();
+  const spoken = sanitizeVoiceOutput(text);
   if (!spoken) return "";
   return twilioSayXml(xmlEscape(spoken), language);
 }

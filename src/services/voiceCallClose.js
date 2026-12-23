@@ -184,6 +184,23 @@ async function finalizeVoiceCall(callId, extras = {}) {
   }
 
   const visit = await ensureAppointmentVisit(call, lead);
+
+  // Step 7: Background post-call AI judge (never blocks hangup response).
+  if (call.dealership_id && messages.length >= 2) {
+    const { gradeAndLearnFromConversation } = require("./brain/voiceSelfImprover");
+    gradeAndLearnFromConversation({
+      dealershipId: call.dealership_id,
+      leadId: call.lead_id || null,
+      channel: "voice",
+      transcript: messages.map((m) => ({
+        role: m.sender_type === "AI" ? "assistant" : "user",
+        text: m.message,
+      })),
+      durationSec: duration,
+      appointmentBooked: Boolean(visit),
+    }).catch((err) => console.error("[SELF-LEARN] Voice judge failed:", err.message));
+  }
+
   return {
     callId,
     leadId: call.lead_id,

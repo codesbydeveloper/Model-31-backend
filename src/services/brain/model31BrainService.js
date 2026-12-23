@@ -17,6 +17,12 @@ const {
   dollarsToSpanishSpoken,
   spanishVoiceFallback,
 } = require("../voiceSpanish");
+const { buildVoiceSystemPrompt } = require("./voicePromptLayer");
+const {
+  inferVehicleCondition,
+  buildTextChannelPrompt,
+} = require("./textChannelRules");
+const { fetchTopGoldenExamples } = require("./voiceSelfImprover");
 const {
   classifyBuyer,
   normalizeBuyerPath,
@@ -98,7 +104,8 @@ function formatMatchedInventory(matches, buyerPath, channel = "sms") {
       if (v.mileage != null && v.mileage !== "") {
         bits.push(`${Number(v.mileage).toLocaleString("en-US")} miles`);
       }
-      if (!isVoice && v.stockNumber) bits.push(`stock ${v.stockNumber}`);
+      if (!isVoice && v.stockNumber) bits.push(`Stock #${v.stockNumber}`);
+      if (!isVoice) bits.push(inferVehicleCondition(v));
       if (!isVoice && v.vin) bits.push(`VIN ${v.vin}`);
 
       const asking = Number(v.askingPrice);
@@ -300,6 +307,8 @@ async function callLlm({
   pinnedCar = "",
   isBrowseMode = false,
   language = "en",
+  voicePromptBlock = "",
+  goldenExamplesBlock = "",
 }) {
   const apiKey = String(process.env.OPENAI_API_KEY || "").trim();
   if (!apiKey) {
@@ -354,7 +363,15 @@ async function callLlm({
                     "Treat natural American affirmative replies — such as 'yes', 'yeah', 'yep', 'yup', 'you bet', 'you betcha', 'for sure', 'sure', 'sure thing', 'sure is', 'that's right', 'that's it', 'correct', 'uh-huh', 'mm-hmm', 'you got it', 'sounds good', 'works for me', 'no problem', or 'go ahead' — as a confirmed YES. Never re-ask once the caller confirms. " +
                     "When stating a price, say it naturally like '$24,500 plus tax and dealer fees' while strictly obeying the asking and floor price rules. " +
                     "Use only the matched inventory facts. Never invent a car, trim, or price. No lists, links, or emoji. Do not mention AI. "
-                : "Write a natural SMS reply in plain text. Do not mention AI. ") +
+                : buildTextChannelPrompt({
+                    channel,
+                    isReengagement: strategy?.name === "silent_old_lead_reengagement",
+                    buyerPath: pathLabel,
+                  })) +
+              (String(channel).toLowerCase() === "voice" && voicePromptBlock
+                ? `\n\n${voicePromptBlock}`
+                : "") +
+              (goldenExamplesBlock ? `\n\n${goldenExamplesBlock}` : "") +
               "\n\n" +
               (behavioralPromptBlock || ""),
           },
@@ -409,16 +426,20 @@ async function processConversationalTurn({
   vehicleInterest = "",
   maxReplyLen = 320,
   channel = "sms",
+  callerContext = {},
 } = {}) {
   const text = String(lastUserMessage || "").trim();
   const name = dealershipName || "this dealership";
+  const isVoiceChannel = String(channel || "").toLowerCase() === "voice";
 
   let existingPath = "REGULAR";
   let interest = String(vehicleInterest || "").trim();
+  let leadForVoice = null;
   if (leadId) {
     try {
       const lead = await Lead.findById(leadId);
       if (lead) {
+        leadForVoice = lead;
         existingPath = normalizeBuyerPath(lead.buyerTier || lead.buyer_tier);
         if (!interest) interest = String(lead.vehicle || "").trim();
       }
@@ -512,6 +533,59 @@ async function processConversationalTurn({
         language: preferredLanguage,
       });
 
+  // Step 1 Voice rulebook: caller memory (phone, name, appointment, current car).
+  let voicePromptBlock = "";
+  if (isVoiceChannel) {
+    let dealerTimezone = String(callerContext.timezone || "").trim();
+    if (!dealerTimezone && dealershipId) {
+      try {
+        const [tzRows] = await pool.query(
+          `SELECT timezone FROM dealerships WHERE id = ? LIMIT 1`,
+          [dealershipId]
+        );
+        dealerTimezone = String(tzRows[0]?.timezone || "").trim();
+      } catch {
+        dealerTimezone = "";
+      }
+    }
+    let existingAppointment = callerContext.existingAppointment ?? null;
+    if (existingAppointment == null && leadId) {
+      try {
+        const [apptRows] = await pool.query(
+          `SELECT appointment_date, appointment_time, appointment_starts_at, status, vehicle
+           FROM appointments
+           WHERE lead_id = ?
+           ORDER BY COALESCE(appointment_starts_at, created_at) DESC
+           LIMIT 1`,
+          [leadId]
+        );
+        const appt = apptRows[0];
+        if (appt) {
+          existingAppointment = {
+            date: appt.appointment_date,
+            time: appt.appointment_time,
+            startsAt: appt.appointment_starts_at,
+            status: appt.status,
+            vehicle: appt.vehicle,
+          };
+        }
+      } catch {
+        existingAppointment = null;
+      }
+    }
+    voicePromptBlock = buildVoiceSystemPrompt({
+      dealerName: name,
+      callerPhone: callerContext.callerPhone || leadForVoice?.customerPhone || "",
+      callerName: callerContext.callerName ?? leadForVoice?.customerName ?? "",
+      existingAppointment,
+      activeVehicle: callerContext.activeVehicle || promptMatches[0] || interest || null,
+      timeZone: dealerTimezone || "America/New_York",
+      language: preferredLanguage,
+    });
+  }
+
+  const goldenExamplesBlock = await fetchTopGoldenExamples(dealershipId, channel);
+
   const llm = await callLlm({
     dealershipName: name,
     inventoryBlock,
@@ -526,6 +600,8 @@ async function processConversationalTurn({
     pinnedCar: isSinglePinned ? (inventory.pinnedLabel || promptMatches[0]?.vehicle || "") : "",
     isBrowseMode: inventory.source === "browse",
     language: preferredLanguage,
+    voicePromptBlock,
+    goldenExamplesBlock,
   });
 
   const replyCap = Math.max(120, Number(maxReplyLen) || 320);
@@ -567,6 +643,12 @@ async function processConversationalTurn({
     } else if (firstSentence) {
       generated = firstSentence.trim().slice(0, 160);
     }
+  }
+
+  // Step 3/6: Guarantee "reply HERE" check-in instruction on confirmed SMS/Email bookings.
+  if (!isVoiceChannel && sales?.booked && !/reply\s+here/i.test(generated)) {
+    const { appendHereArrivalLock } = require("../hereArrivalLock");
+    generated = appendHereArrivalLock(generated);
   }
 
   if (persistBuyerPath && leadId) {
@@ -612,6 +694,7 @@ async function processConversationalTurn({
     reengagementType: isReengagement ? reengagementType : null,
     isServiceToSales: Boolean(isServiceToSales),
     usedFallback,
+    voiceRulebookUsed: Boolean(voicePromptBlock),
     llmReason: llm.reason,
     historyCount: history.length,
     inventoryMatches: inventory.matches,
