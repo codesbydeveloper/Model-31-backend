@@ -642,6 +642,16 @@ async function startCall({ callId, dealershipId, from, to, carrier, now } = {}) 
     [id, dealer.id, lead.id, fromNumber || null, toNumber || null, String(carrier || "").trim() || null]
   );
 
+  const {
+    getCachedVoiceGoldenExamples,
+    getCachedCarrierSpeechHints,
+  } = require("./brain/voice31DayLearner");
+  // Load approved golden examples + carrier speech hints once at call start (zero DB queries mid-call).
+  await Promise.all([
+    getCachedVoiceGoldenExamples(dealer.id).catch(() => ""),
+    getCachedCarrierSpeechHints(dealer.id).catch(() => ""),
+  ]);
+
   const when = now instanceof Date ? now : new Date();
   const ringPhones = staffRingPhones(dealer);
   // Test mode: AI answers. Live staff / closer numbers are stored but not rung.

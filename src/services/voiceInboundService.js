@@ -327,17 +327,22 @@ async function requireCarrierSignature(req, dealer, carrier, extraUrls) {
   return requireTwilioSignature(req, dealer, extraUrls);
 }
 
+const dealerHintVehiclesCache = new Map();
+
 async function loadDealerHintVehicles(dealershipId) {
   if (!dealershipId) return [];
+  const key = String(dealershipId);
+  if (dealerHintVehiclesCache.has(key)) return dealerHintVehiclesCache.get(key);
   try {
     const [rows] = await pool.query(
-      `SELECT DISTINCT make, model
+      `SELECT DISTINCT make, model, trim
        FROM merchandising_vehicles
        WHERE dealership_id = ? AND status = 'LIVE'
        LIMIT 100`,
       [dealershipId]
     );
-    return rows;
+    dealerHintVehiclesCache.set(key, rows || []);
+    return rows || [];
   } catch (err) {
     console.error("[VOICE] speech hints load failed:", err.message);
     return [];
@@ -348,7 +353,20 @@ function hintsForAction(vehicles, action) {
   const base = buildSpeechHints(vehicles, { language: action?.language || "en" });
   const { DEFAULT_CARRIER_HINTS } = require("./brain/voiceSelfImprover");
   const seen = new Set(base.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
-  const extra = DEFAULT_CARRIER_HINTS.filter((h) => !seen.has(h.toLowerCase()));
+  const extra = [];
+  for (const v of vehicles || []) {
+    const trim = String(v?.trim || "").trim();
+    if (trim && !seen.has(trim.toLowerCase())) {
+      seen.add(trim.toLowerCase());
+      extra.push(trim);
+    }
+  }
+  for (const h of DEFAULT_CARRIER_HINTS) {
+    if (!seen.has(h.toLowerCase())) {
+      seen.add(h.toLowerCase());
+      extra.push(h);
+    }
+  }
   return [base, ...extra].filter(Boolean).join(", ");
 }
 

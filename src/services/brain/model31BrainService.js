@@ -23,6 +23,7 @@ const {
   buildTextChannelPrompt,
 } = require("./textChannelRules");
 const { fetchTopGoldenExamples } = require("./voiceSelfImprover");
+const { getCachedVoiceGoldenExamples } = require("./voice31DayLearner");
 const {
   classifyBuyer,
   normalizeBuyerPath,
@@ -583,7 +584,10 @@ async function processConversationalTurn({
     });
   }
 
-  const goldenExamplesBlock = await fetchTopGoldenExamples(dealershipId, channel);
+  // Voice reads approved examples from in-memory cache warmed at call start (zero DB queries mid-call).
+  const goldenExamplesBlock = isVoiceChannel
+    ? await getCachedVoiceGoldenExamples(dealershipId)
+    : await fetchTopGoldenExamples(dealershipId, channel);
 
   const llm = await callLlm({
     dealershipName: name,

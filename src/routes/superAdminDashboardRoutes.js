@@ -47,4 +47,12 @@ router.get(
   ctrl.rescueFingerprint
 );
 
+/* Self-Learning: Flagged Calls & Golden Examples */
+router.get("/flagged-calls", ctrl.listFlaggedCalls);
+router.patch("/flagged-calls/:id/reviewed", ctrl.markFlaggedCallReviewed);
+router.get("/golden-examples", ctrl.listGoldenExamples);
+router.patch("/golden-examples/:id/approve", ctrl.approveGoldenExample);
+router.delete("/golden-examples/:id", ctrl.deleteGoldenExample);
+router.post("/golden-examples/run-now", ctrl.runVoiceLearningNow);
+
 module.exports = router;

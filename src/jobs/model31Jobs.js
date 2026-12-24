@@ -99,11 +99,17 @@ async function startModel31Jobs() {
     });
   }, APPT_TICK_MS);
 
-  // STEP 10: 31-day tally calibration (~3:00 AM, only after 30+ leads)
+  // STEP 10: 31-day tally calibration + 31-day voice learner (~3:00 AM daily check)
   setInterval(() => {
     runTallyCalibrationTick().catch((err) => {
       console.error("[TALLY-LEARNER] failed:", err.message);
     });
+    if (new Date().getHours() === 3) {
+      const { run31DayVoiceCalibration } = require("../services/brain/voice31DayLearner");
+      run31DayVoiceCalibration({ force: false }).catch((err) => {
+        console.error("[VOICE-31DAY-LEARNER] failed:", err.message);
+      });
+    }
   }, HOUR_MS);
 
   // Vanished VIN billing worker — every 6 hours (72h pending → bill / 14d → unbilled)

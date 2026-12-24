@@ -1,4 +1,5 @@
 const svc = require("../services/superAdminDashboardService");
+const learningSvc = require("../services/superAdminLearningService");
 const { success } = require("../utils/response");
 const AppError = require("../utils/AppError");
 
@@ -207,6 +208,59 @@ async function rescueFingerprint(req, res, next) {
   }
 }
 
+async function listFlaggedCalls(req, res, next) {
+  try {
+    return success(res, await learningSvc.listFlaggedCalls(req.query));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function markFlaggedCallReviewed(req, res, next) {
+  try {
+    const reviewed = req.body?.reviewed !== undefined ? Boolean(req.body.reviewed) : true;
+    return success(res, await learningSvc.markFlaggedCallReviewed(req.params.id, reviewed));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listGoldenExamples(req, res, next) {
+  try {
+    return success(res, await learningSvc.listGoldenExamples(req.query));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function approveGoldenExample(req, res, next) {
+  try {
+    const approved = req.body?.approved !== undefined ? Boolean(req.body.approved) : true;
+    return success(res, await learningSvc.setGoldenExampleApproved(req.params.id, approved));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function deleteGoldenExample(req, res, next) {
+  try {
+    return success(res, await learningSvc.deleteGoldenExample(req.params.id));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function runVoiceLearningNow(req, res, next) {
+  try {
+    return success(
+      res,
+      await learningSvc.runVoiceLearningNow({ dealershipId: req.body?.dealershipId || null })
+    );
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   kpis,
   getNuclearMode,
@@ -231,4 +285,10 @@ module.exports = {
   underwaterRescue,
   rescueActivity,
   rescueFingerprint,
+  listFlaggedCalls,
+  markFlaggedCallReviewed,
+  listGoldenExamples,
+  approveGoldenExample,
+  deleteGoldenExample,
+  runVoiceLearningNow,
 };

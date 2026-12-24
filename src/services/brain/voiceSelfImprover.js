@@ -79,6 +79,7 @@ async function fetchTopGoldenExamples(dealershipId, channel = "voice") {
       `SELECT snippet_text
        FROM golden_conversation_examples
        WHERE dealership_id = ?
+         AND approved = 1
          AND (channel = ? OR verified_sold = 1)
        ORDER BY verified_sold DESC, quality_score DESC, created_at DESC
        LIMIT 3`,
