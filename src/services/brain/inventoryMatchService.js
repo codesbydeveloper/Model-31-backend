@@ -68,13 +68,34 @@ const STOP_WORDS = new Set([
   "thank",
 ]);
 
+/** "F-150" / "f 150" / "CX-5" / "CR-V" → "f150" / "cx5" / "crv" so model codes stay one token. */
+function joinModelCodes(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/\b([a-z]{1,3})-(\d{1,4})\b/g, "$1$2")
+    .replace(/\b(f|cx|rav|rx|nx|gx)\s(\d{1,3})\b/g, "$1$2")
+    .replace(/\b([a-z]{2})-([a-z])\b/g, "$1$2");
+}
+
 function tokenize(text) {
-  return (
-    String(text || "")
-      .toLowerCase()
-      .match(/[a-z0-9]{2,}/g)
-      ?.filter((t) => !STOP_WORDS.has(t)) || []
-  );
+  return joinModelCodes(text).match(/[a-z0-9]{2,}/g)?.filter((t) => !STOP_WORDS.has(t)) || [];
+}
+
+function compact(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function escapeRe(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Word-level hit: numbers must match a whole word ("150" never matches "1500");
+ * letters may match the start of a word ("silv" → "silverado").
+ */
+function wordHit(hay, token) {
+  const tail = /^\d+$/.test(token) ? "(?![a-z0-9])" : "";
+  return new RegExp(`(?:^|[^a-z0-9])${escapeRe(token)}${tail}`).test(hay);
 }
 
 function searchableVehicle(row) {
@@ -82,6 +103,7 @@ function searchableVehicle(row) {
     row.year,
     row.make,
     row.model,
+    compact(row.model),
     row.trim,
     row.color,
     row.stock_number,
@@ -93,17 +115,24 @@ function searchableVehicle(row) {
     .toLowerCase();
 }
 
+function modelHit(model, token) {
+  if (!model) return false;
+  const words = model.match(/[a-z0-9]{2,}/g) || [];
+  if (words.includes(token) || compact(model) === token) return true;
+  return token.length >= 4 && /^[a-z]+$/.test(token) && wordHit(model, token);
+}
+
 function scoreVehicle(row, tokens) {
   if (!tokens.length) return 0;
   const hay = searchableVehicle(row);
   let score = 0;
   for (const token of tokens) {
-    if (hay.includes(token)) score += token.length >= 4 ? 2 : 1;
+    if (wordHit(hay, token)) score += token.length >= 4 ? 2 : 1;
   }
   const make = String(row.make || "").toLowerCase();
   const model = String(row.model || "").toLowerCase();
   if (make && tokens.includes(make)) score += 3;
-  if (model && tokens.some((t) => model.includes(t) || t.includes(model))) score += 4;
+  if (tokens.some((t) => modelHit(model, t))) score += 4;
   return score;
 }
 
@@ -112,15 +141,10 @@ function namesVehicle(row, tokens) {
   if (!tokens.length) return 0;
   const make = String(row.make || "").toLowerCase();
   const model = String(row.model || "").toLowerCase();
-  const modelWords = model.match(/[a-z0-9]{2,}/g) || [];
   const stock = String(row.stock_number || "").toLowerCase();
   const vin = String(row.vin || "").toLowerCase();
   const exact = tokens.some(
-    (t) =>
-      modelWords.includes(t) ||
-      (model && t.length >= 3 && model.includes(t)) ||
-      (stock && t === stock) ||
-      (vin && t === vin)
+    (t) => modelHit(model, t) || (stock && t === stock) || (vin && t === vin)
   );
   if (exact) return 2;
   return make && tokens.includes(make) ? 1 : 0;

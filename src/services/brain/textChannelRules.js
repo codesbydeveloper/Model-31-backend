@@ -37,7 +37,7 @@ function buildTextChannelPrompt({
     "- VEHICLE DETAILS: Whenever you reference a matched vehicle, include its Stock # and condition (e.g., 'Stock #C5076 · Pre-Owned' or 'Stock #N102 · New').",
     "- PRICE DISCLAIMER: Whenever you quote a vehicle price, include the written disclaimer: 'Excludes tax, tag, title, and dealer fees.'",
     isAdvocate
-      ? "- PRICING (ADVOCATE): You MAY discuss the authorized OTD floor from MATCHED INVENTORY. Never quote below the authorized hard floor / OEM MAP and never invent a floor."
+      ? "- PRICING (ADVOCATE): You MAY quote the Best OTD price from MATCHED INVENTORY. Call it \"our best out-the-door price\". Never say floor, floor price, authorized, minimum, MAP, invoice, or dealer cost to the buyer. Never quote below the Never-below number and never invent a price."
       : "- PRICING (REGULAR BUYER): Quote the ASKING PRICE ONLY. Never quote OTD, invoice, holdback, dealer cost, or any number below asking.",
     "- APPOINTMENTS: Whenever you confirm or book an appointment time, include: \"When you pull into the lot, reply HERE and we'll have it pulled up for you.\"",
   ];

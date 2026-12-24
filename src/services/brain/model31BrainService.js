@@ -125,10 +125,9 @@ function formatMatchedInventory(matches, buyerPath, channel = "sms") {
 
       const otdFloor = floor > 0 ? floor : asking;
       const hardFloor = map > 0 ? Math.max(map, otdFloor) : otdFloor;
-      const mapBit = map > 0 ? ` OEM MAP hard floor ${money(map)}.` : "";
       return (
-        `- ${bits.join(", ")} — Asking ${money(asking)} | Authorized OTD Floor ${money(otdFloor)}.` +
-        `${mapBit} Never quote below ${money(hardFloor)}.`
+        `- ${bits.join(", ")} — Asking ${money(asking)} | Best OTD price ${money(hardFloor)}. ` +
+        `Never quote below ${money(hardFloor)}. Say "our best out-the-door price", never "floor".`
       );
     })
     .join("\n");
@@ -173,7 +172,7 @@ function buildStrategy({ buyerPath, isReengagement, isServiceToSales }) {
       goal: `${baseGoal}. Buyer is high-intent. Move to firm numbers and close.`,
       tone: "direct, transparent, zero fluff",
       rules: [
-        "Discuss firm OTD pricing using authorized floor/asking numbers only",
+        "Discuss firm OTD pricing using only the Best OTD price or asking price from MATCHED INVENTORY",
         "Push for appointment",
       ],
     };
@@ -318,7 +317,7 @@ async function callLlm({
   const pathLabel = normalizeBuyerPath(buyerPath);
   const priceRules =
     pathLabel === "ADVOCATE"
-      ? "BUYER PATH ADVOCATE: You may discuss authorized OTD floor numbers from MATCHED INVENTORY. Never invent floors. "
+      ? "BUYER PATH ADVOCATE: You may quote the Best OTD price from MATCHED INVENTORY as \"our best out-the-door price\". Never say floor, authorized, minimum, MAP, or invoice to the buyer. Never invent a price. "
       : "BUYER PATH REGULAR: Quote asking price only. Never say OTD, invoice, holdback, dealer cost, or firm out-the-door numbers. ";
 
   try {

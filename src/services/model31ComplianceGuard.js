@@ -501,6 +501,22 @@ function enforceNoTradeInValue(text) {
   return { text: next, tradeValueRemoved: true };
 }
 
+const BEST_OTD = "our best out-the-door price";
+const INTERNAL_PRICE_TERMS = [
+  /\b(?:(?:the|an|a|our)\s+)?authori[sz]ed\s+(?:otd|out[\s-]the[\s-]door)\s+(?:hard\s+)?floor(?:\s+price)?\b/gi,
+  /\b(?:(?:the|an|a|our)\s+)?(?:otd|out[\s-]the[\s-]door)\s+(?:hard\s+)?floor(?:\s+price)?\b/gi,
+  /\b(?:(?:the|an|a|our)\s+)?authori[sz]ed\s+(?:hard\s+)?floor(?:\s+price)?\b/gi,
+  /\b(?:(?:the|an|a|our)\s+)?authori[sz]ed\s+(?:otd|out[\s-]the[\s-]door)\s+price\b/gi,
+  /\b(?:(?:the|an|a|our)\s+)?(?:hard\s+)?floor\s+price\b/gi,
+];
+
+/** Buyers never hear internal terms like "authorized OTD floor" — only "our best out-the-door price". */
+function scrubInternalPriceTerms(text) {
+  let next = String(text || "");
+  for (const re of INTERNAL_PRICE_TERMS) next = next.replace(re, BEST_OTD);
+  return next.replace(/(^|[.!?]\s+)our best out-the-door price/g, "$1Our best out-the-door price");
+}
+
 /**
  * Main entry: harden an AI reply before send.
  */
@@ -515,7 +531,7 @@ async function guardAiReply({
   channel = "sms",
 } = {}) {
   const isVoice = String(channel || "").toLowerCase() === "voice";
-  const tradeChecked = enforceNoTradeInValue(String(text || "").trim());
+  const tradeChecked = enforceNoTradeInValue(scrubInternalPriceTerms(String(text || "").trim()));
   const original = tradeChecked.text;
   if (!original) {
     return {
@@ -607,6 +623,7 @@ module.exports = {
   nonSalePriceKind,
   quotesTradeInValue,
   enforceNoTradeInValue,
+  scrubInternalPriceTerms,
   ensureStockAndCondition,
   appendOemDisclaimer,
   appendStopOptOut,
