@@ -583,6 +583,38 @@ async function setHumanTakeover(dealershipId, leadId, body = {}) {
 /**
  * Step 13: manager toggle REGULAR ↔ ADVOCATE (badge changes on inbox).
  */
+async function setLeadLanguagePreference(dealershipId, leadId, body = {}) {
+  const lead = await assertLeadInDealership(leadId, dealershipId);
+  const raw =
+    body.language !== undefined
+      ? body.language
+      : body.preferredLanguage !== undefined
+        ? body.preferredLanguage
+        : body.preferred_language;
+
+  let nextLang = "en";
+  if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
+    const clean = String(raw).trim().toLowerCase();
+    if (clean === "en" || clean === "english" || clean === "en-us") {
+      nextLang = "en";
+    } else if (clean === "es" || clean === "spanish" || clean === "español" || clean === "espanol" || clean === "es-us") {
+      nextLang = "es";
+    } else {
+      throw new AppError("Language must be 'en' or 'es'", 400);
+    }
+  }
+
+  const { setLeadLanguage } = require("./languageService");
+  await setLeadLanguage(lead.id, nextLang);
+
+  return {
+    leadId: lead.id,
+    dealershipId,
+    preferredLanguage: nextLang,
+    preferred_language: nextLang,
+  };
+}
+
 async function setBuyerTier(dealershipId, leadId, body = {}, actor = null) {
   const lead = await assertLeadInDealership(leadId, dealershipId);
 
@@ -1002,6 +1034,7 @@ module.exports = {
   getConversation,
   setHumanTakeover,
   setBuyerTier,
+  setLeadLanguagePreference,
   sendMessage,
   listSalespeople,
   listBillboardReps,

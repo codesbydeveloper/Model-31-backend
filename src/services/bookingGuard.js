@@ -25,7 +25,7 @@ const ES_BOOKED_CLAIM_RE =
   /(?:^|[^\p{L}])((su|tu) (cita|visita|prueba de manejo) (ya )?(est[aá]|qued[oó]|fue) (confirmad[ao]|agendad[ao]|reservad[ao]|programad[ao]|apartad[ao]|list[ao])|(le|te) (he |hemos )?(agend[eé]|agendamos|reserv[eé]|reservamos|confirm[eé]|confirmamos|apart[eé]|apartamos)|ya (est[aá]|qued[oó]) (agendad[ao]|reservad[ao]|confirmad[ao]))/iu;
 
 function claimsBooked(text) {
-  const src = String(text || "");
+  const src = String(text || "").replace(/[’‘ʼ]/g, "'");
   return BOOKED_CLAIM_RE.test(src) || ES_BOOKED_CLAIM_RE.test(src);
 }
 

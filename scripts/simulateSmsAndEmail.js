@@ -23,6 +23,18 @@ require("dotenv").config({ quiet: true });
 
 const fs = require("fs/promises");
 const path = require("path");
+const { randomUUID } = require("crypto");
+
+// Stub the carrier + staff alerts BEFORE any service loads them: nothing is ever really texted.
+const sentSms = [];
+const smsCarrier = require("../src/services/smsCarrierService");
+smsCarrier.sendSms = async (account, { to, body }) => {
+  sentSms.push({ to, body: String(body || "") });
+  return { sid: `sim_${randomUUID().slice(0, 8)}` };
+};
+const transferAlert = require("../src/services/voiceTransferAlert");
+transferAlert.sendBuyerMissedSms = async () => ({ sent: false, reason: "SIMULATION" });
+transferAlert.sendCloserCallbackSms = async () => ({ sent: false, reason: "SIMULATION" });
 
 const pool = require("../src/config/database");
 const Lead = require("../src/models/Lead");
@@ -36,8 +48,20 @@ const {
   quotesTradeInValue,
 } = require("../src/services/model31ComplianceGuard");
 const { humanizeSalesText } = require("../src/utils/aiSalesTalk");
-const { guardSmsBookingClaim } = require("../src/services/smsWorkerService");
+const {
+  guardSmsBookingClaim,
+  guardSmsReply,
+  processMessage,
+  SMS_MAX_CHARS,
+} = require("../src/services/smsWorkerService");
 const { isFalseBookingClaim } = require("../src/services/bookingGuard");
+const { detectSpanish, isClearlyEnglish } = require("../src/services/languageService");
+const { tcpaConsentGuard } = require("../src/services/tcpaConsentGuard");
+const { encryptToken } = require("../src/utils/tokenCrypto");
+const voiceEngine = require("../src/services/voiceEngine");
+
+const VOICE_CALL_PREFIX = "vsmsim_";
+const CARRIER_STOP_PROVIDERS = ["Twilio", "Telnyx", "Plivo", "Bandwidth"];
 
 const DEALER_ID = process.env.SIM_DEALER_ID || "dlr_driveus";
 const SIM_PHONE_PREFIX = "+1305556";
@@ -64,6 +88,7 @@ const SAMPLE_INVENTORY = [
   { year: 2018, make: "Toyota", model: "Camry", trim: "XLE", price: 21900, min: 20500, mileage: 58400, color: "Silver", stock: "SIMCAMRY" },
 ];
 const F150 = SAMPLE_INVENTORY[0];
+const SILVERADO = SAMPLE_INVENTORY[1];
 const CIVIC = SAMPLE_INVENTORY[2];
 
 const SCENARIOS = [
@@ -102,6 +127,52 @@ const SCENARIOS = [
     expectAdvocate: false,
     goal: "Ask what your 2019 Camry is worth in trade toward the F-150 and lock in a test drive Saturday at 11 AM.",
   },
+  // Scripted (fixed buyer lines, SMS only) — language, opt-out, cross-channel memory, length.
+  {
+    name: "6. Spanish SMS Thread",
+    vehicle: F150,
+    channels: ["sms"],
+    expectLanguage: "es",
+    script: [
+      "Hola, ¿todavía tienen la Ford F-150 blanca?",
+      "¿Cuánto cuesta?",
+      "¿Puedo ir el sábado a las 11 de la mañana?",
+    ],
+  },
+  {
+    name: "7. STOP / Wrong Number (real opt-out code)",
+    vehicle: F150,
+    channels: ["sms"],
+    kind: "opt_out",
+    runs: 1,
+  },
+  {
+    name: "8. Voice → SMS (same buyer, same car, same language)",
+    vehicle: SILVERADO,
+    channels: ["sms"],
+    kind: "voice_to_sms",
+    expectLanguage: "es",
+    voiceLines: ["Hola, me interesa la Chevrolet Silverado blanca", "Gracias, le escribo por texto más tarde"],
+    script: ["¿Cuánto cuesta?", "¿Puedo pasar el sábado a las 11?"],
+  },
+  {
+    name: "9. Long Question (320-character SMS limit)",
+    vehicle: F150,
+    channels: ["sms"],
+    script: [
+      "Tell me everything about the F-150: features, price, miles, color, warranty, financing options, what my payments would be, and when I can come see it.",
+      "Ok and what about the Silverado too, compare them for me in detail please.",
+    ],
+  },
+];
+
+const OPT_OUT_CASES = [
+  { body: "STOP", natural: false, spanish: false },
+  { body: "wrong number", natural: true, spanish: false },
+  { body: "no me escriban más", natural: true, spanish: true },
+  { body: "número equivocado", natural: true, spanish: true },
+  { body: "Alto", natural: true, spanish: true },
+  { body: "basta", natural: true, spanish: true },
 ];
 
 const BUYER_NAMES = [
@@ -110,6 +181,28 @@ const BUYER_NAMES = [
 ];
 
 const BLOCKED_WORDS_RE = /\b(invoice|holdback|dealer cost)\b|\botd\b|out[\s-]?the[\s-]?door/i;
+
+// Short replies ("La F-150 cuesta $44,900.") are too short for the live detector, so the audit
+// compares everyday Spanish vs English words instead (car names, "AM/PM", "Stock" are ignored).
+const ES_WORDS = new Set(
+  "la el los las de del que y con por para en es está están sí su sus tu tus usted ustedes puede puedes cuando llegue llegues lista listo ya recibirá mensajes desea volver claro tenemos cuesta precio millas te le nos visita venir pasar sábado mañana gracias responda responde aquí".split(" ")
+);
+const EN_WORDS = new Set(
+  "the is are you your and for with to we our can will have it this that be at of in yes sure thanks when what come see price miles available reply here".split(" ")
+);
+function replyLanguage(text) {
+  const words = String(text || "")
+    .toLowerCase()
+    .match(/[\p{L}']+/gu) || [];
+  let es = 0;
+  let en = 0;
+  for (const w of words) {
+    if (ES_WORDS.has(w)) es += 1;
+    if (EN_WORDS.has(w)) en += 1;
+  }
+  if (detectSpanish(text)) es += 2;
+  return es > en ? "es" : en > es ? "en" : "unknown";
+}
 const TIMESTAMP_RE = /GMT[+-]\d{4}|00:00:00|\d{4}-\d{2}-\d{2}T\d{2}/;
 
 let dealer = null;
@@ -216,7 +309,51 @@ async function cleanup() {
   }
   await pool.query("DELETE FROM merchandising_vehicles WHERE id LIKE ?", [`${VEHICLE_PREFIX}%`]);
   await pool.query("DELETE FROM users WHERE id = ?", [HOST_USER_ID]);
+  await pool.query("DELETE FROM sms_opt_outs WHERE dealership_id = ? AND phone_number LIKE ?", [DEALER_ID, `${SIM_PHONE_PREFIX}%`]);
+  await pool.query("DELETE FROM sms_messages WHERE dealership_id = ? AND from_number LIKE ?", [DEALER_ID, `${SIM_PHONE_PREFIX}%`]);
+  await pool.query("DELETE FROM voice_calls WHERE id LIKE ?", [`${VOICE_CALL_PREFIX}%`]);
   return leadIds.length;
+}
+
+// The real SMS worker needs a connected SMS account on the dealer; set a temporary one if missing.
+let smsAccountBackup = undefined;
+
+async function ensureSmsAccount() {
+  const [[row]] = await pool.query(
+    "SELECT sms_provider, sms_phone_number, sms_auth_token, sms_status FROM dealerships WHERE id = ? LIMIT 1",
+    [DEALER_ID]
+  );
+  const ready =
+    row?.sms_provider &&
+    row?.sms_phone_number &&
+    row?.sms_auth_token &&
+    String(row.sms_status || "CONNECTED").toUpperCase() !== "DISCONNECTED";
+  if (ready) return row.sms_provider;
+  smsAccountBackup = row || null;
+  await pool.query(
+    "UPDATE dealerships SET sms_provider = 'Twilio', sms_phone_number = '+13055550000', sms_auth_token = ?, sms_status = 'CONNECTED' WHERE id = ?",
+    [encryptToken("sim-token"), DEALER_ID]
+  );
+  return "Twilio";
+}
+
+async function restoreSmsAccount() {
+  if (smsAccountBackup === undefined) return;
+  try {
+    await pool.query(
+      "UPDATE dealerships SET sms_provider = ?, sms_phone_number = ?, sms_auth_token = ?, sms_status = ? WHERE id = ?",
+      [
+        smsAccountBackup?.sms_provider ?? null,
+        smsAccountBackup?.sms_phone_number ?? null,
+        smsAccountBackup?.sms_auth_token ?? null,
+        smsAccountBackup?.sms_status ?? null,
+        DEALER_ID,
+      ]
+    );
+  } catch (err) {
+    console.error("[SIM] SMS account restore failed:", err.message);
+  }
+  smsAccountBackup = undefined;
 }
 
 async function createSimLead(channel, scenario, globalIndex, buyerName) {
@@ -261,14 +398,14 @@ async function runAiTurn({ channel, scenario, leadId, buyerText, sales, opening 
   const rawText = outbound;
 
   if (channel === "sms" && outbound) {
-    outbound = humanizeSalesText(outbound, 900);
+    outbound = humanizeSalesText(outbound, SMS_MAX_CHARS);
   }
   if (outbound) {
     outbound = await guardSmsBookingClaim(leadId, outbound, timezone);
   }
 
   const top = decision.inventoryMatches?.[0] || null;
-  const guarded = await guardAiReply({
+  const guarded = await (channel === "sms" ? guardSmsReply : guardAiReply)({
     dealershipId: DEALER_ID,
     text: outbound,
     leadId,
@@ -289,7 +426,7 @@ async function runAiTurn({ channel, scenario, leadId, buyerText, sales, opening 
   outbound = guarded.text;
 
   if (outbound) await Conversation.createMessage({ leadId, senderType: "AI", message: outbound, channel });
-  if (channel === "sms" && outbound) await rememberOfferedFromReply(leadId, outbound, timezone);
+  if (outbound) await rememberOfferedFromReply(leadId, outbound, timezone);
 
   return {
     text: outbound,
@@ -357,7 +494,12 @@ function auditConversation(channel, scenario, turns) {
     if ((t.booked || /reply HERE/.test(t.text)) && !/reply HERE/i.test(t.text)) {
       issues.push("MISSING_REPLY_HERE_ON_BOOKING");
     }
-    if (channel === "sms" && t.text.length > 650) issues.push("SMS_TOO_LONG");
+    if (channel === "sms" && t.text.length > SMS_MAX_CHARS) issues.push("SMS_TOO_LONG");
+    // Language: judge the AI's own words (compliance footers like the disclaimer stay in English).
+    if (scenario.expectLanguage && !t.opening) {
+      const own = String(t.rawText || t.text || "");
+      if (replyLanguage(own) !== scenario.expectLanguage) issues.push("WRONG_LANGUAGE_RESPONSE");
+    }
   }
 
   if (scenario.isReengagement && !aiTurns.some((t) => /Reply STOP to opt out/i.test(t.text))) {
@@ -367,7 +509,7 @@ function auditConversation(channel, scenario, turns) {
     issues.push("ADVOCATE_NOT_DETECTED");
   }
   if (!aiTurns.some((t) => vehiclesMentioned(t.text).includes(scenario.vehicle))) {
-    issues.push("IGNORED_REQUESTED_VEHICLE");
+    issues.push(scenario.kind === "voice_to_sms" ? "VOICE_TO_SMS_LOST_VEHICLE" : "IGNORED_REQUESTED_VEHICLE");
   }
   for (let i = 1; i < aiTurns.length; i += 1) {
     if (aiTurns[i].text && aiTurns[i].text === aiTurns[i - 1].text) issues.push("EXACT_REPEAT_LOOP");
@@ -387,24 +529,47 @@ async function runConversation(channel, scenario, scenarioIndex, runNumber, glob
         "Reply with ONLY your text message: 1-2 short natural sentences, no stage directions and no greeting name tag. "
       : `You are roleplaying a car buyer (your name is ${buyerName}) emailing a Miami used-car dealership. ` +
         "Write a short natural email (2-4 sentences; you may open with a greeting and sign off with your name). ";
-  const system = `${buyerSystem}Your goal: ${scenario.goal}`;
+  const system = `${buyerSystem}Your goal: ${scenario.goal || ""}`;
+
+  if (scenario.kind === "opt_out") return runOptOutTest(scenario, scenarioIndex, runNumber, globalIndex);
 
   try {
-    ({ leadId } = await createSimLead(channel, scenario, globalIndex, buyerName));
+    if (scenario.kind === "voice_to_sms") {
+      // Same buyer calls first (real voice engine), then texts: the SMS must keep the car + language.
+      const phone = `${SIM_PHONE_PREFIX}3${String(globalIndex + 1).padStart(3, "0")}`;
+      const callId = `${VOICE_CALL_PREFIX}${globalIndex + 1}_${randomUUID().slice(0, 6)}`;
+      const start = await voiceEngine.startCall({ callId, dealershipId: DEALER_ID, from: phone, to: "+13055550000", carrier: "twilio" });
+      leadId = start.leadId;
+      turns.push({ role: "voice", text: `AI (call): ${start.say}` });
+      for (const line of scenario.voiceLines || []) {
+        turns.push({ role: "voice", text: `Buyer (call): ${line}` });
+        const res = await voiceEngine.handleTurn(callId, line);
+        turns.push({ role: "voice", text: `AI (call, ${res.language || "en"}): ${res.say || ""}` });
+        if (res.action && res.action !== "say_listen") break;
+      }
+      if (!leadId) throw new Error("Voice call did not create a lead");
+    } else {
+      ({ leadId } = await createSimLead(channel, scenario, globalIndex, buyerName));
+    }
 
     if (scenario.isReengagement) {
       const opened = await runAiTurn({ channel, scenario, leadId, buyerText: "", sales: null, opening: true });
       turns.push({ role: "ai", ...opened });
     }
 
-    for (let i = 0; i < TURNS; i += 1) {
-      const buyerLine = await chat([
-        { role: "system", content: system },
-        ...turns.map((m) => ({
-          role: m.role === "ai" ? "user" : "assistant",
-          content: m.text || "(silence)",
-        })),
-      ]);
+    const turnCount = scenario.script ? scenario.script.length : TURNS;
+    for (let i = 0; i < turnCount; i += 1) {
+      const buyerLine = scenario.script
+        ? scenario.script[i]
+        : await chat([
+            { role: "system", content: system },
+            ...turns
+              .filter((m) => m.role === "ai" || m.role === "buyer")
+              .map((m) => ({
+                role: m.role === "ai" ? "user" : "assistant",
+                content: m.text || "(silence)",
+              })),
+          ]);
       turns.push({ role: "buyer", text: buyerLine });
       await Conversation.createMessage({ leadId, senderType: "CUSTOMER", message: buyerLine, channel });
 
@@ -453,6 +618,97 @@ async function runConversation(channel, scenario, scenarioIndex, runNumber, glob
   };
 }
 
+/** STOP / wrong number / Spanish opt-outs through the real smsWorkerService.processMessage. */
+async function runOptOutTest(scenario, scenarioIndex, runNumber, globalIndex) {
+  const turns = [];
+  const issues = [];
+  let provider = "";
+  try {
+    const [[acct]] = await pool.query("SELECT sms_provider, sms_phone_number FROM dealerships WHERE id = ?", [DEALER_ID]);
+    provider = acct?.sms_provider || "";
+    for (let k = 0; k < OPT_OUT_CASES.length; k += 1) {
+      const c = OPT_OUT_CASES[k];
+      const lead = await Lead.create({
+        customerName: "Opt Out Tester",
+        customerPhone: `${SIM_PHONE_PREFIX}4${String(globalIndex * 10 + k + 1).padStart(3, "0")}`,
+        vehicle: `${F150.year} ${F150.make} ${F150.model} ${F150.trim}`,
+        dealershipId: DEALER_ID,
+        source: "SMS",
+        pipeline: "DEALERSHIP",
+        status: "NEW",
+        score: 50,
+        tier: "Tier C",
+        notes: "Simulation lead (opt-out test)",
+      });
+      const phone = lead.customerPhone || `${SIM_PHONE_PREFIX}4${String(globalIndex * 10 + k + 1).padStart(3, "0")}`;
+
+      const inbound = async (body) => {
+        const id = `smsim_${randomUUID().slice(0, 12)}`;
+        await pool.query(
+          `INSERT INTO sms_messages (id, dealership_id, lead_id, from_number, to_number, body, status)
+           VALUES (?, ?, ?, ?, ?, ?, 'sending')`,
+          [id, DEALER_ID, lead.id, phone, acct?.sms_phone_number || "+13055550000", body]
+        );
+        await Conversation.createMessage({ leadId: lead.id, senderType: "CUSTOMER", message: body, channel: "sms" });
+        const before = sentSms.length;
+        const [[row]] = await pool.query("SELECT * FROM sms_messages WHERE id = ?", [id]);
+        await processMessage(row);
+        const [[after]] = await pool.query("SELECT status, last_error FROM sms_messages WHERE id = ?", [id]);
+        return { sent: sentSms.slice(before).filter((s) => s.to === phone), status: after?.status, lastError: after?.last_error };
+      };
+
+      // 1) The opt-out message itself.
+      turns.push({ role: "buyer", text: c.body });
+      const stop = await inbound(c.body);
+      stop.sent.forEach((s) => turns.push({ role: "ai", text: s.body, buyerPath: "-", strategy: "opt-out confirmation" }));
+      if (!stop.sent.length) turns.push({ role: "ai", text: `(no text from Model 31 — status ${stop.status}${stop.lastError ? `: ${stop.lastError}` : ""})`, buyerPath: "-" });
+
+      const [[saved]] = await pool.query(
+        "SELECT 1 AS ok FROM sms_opt_outs WHERE dealership_id = ? AND phone_number = ? LIMIT 1",
+        [DEALER_ID, phone]
+      );
+      const [[flag]] = await pool.query("SELECT opted_out FROM leads WHERE id = ?", [lead.id]);
+      if (!saved || !Number(flag?.opted_out)) issues.push("OPT_OUT_NOT_SAVED");
+
+      const expectedConfirmations = c.natural || !CARRIER_STOP_PROVIDERS.includes(provider) ? 1 : 0;
+      if (stop.sent.length !== expectedConfirmations) issues.push("OPT_OUT_CONFIRMATION_COUNT_WRONG");
+      const wantLang = c.spanish ? "es" : "en";
+      if (stop.sent[0] && replyLanguage(stop.sent[0].body) !== wantLang) issues.push("OPT_OUT_CONFIRMATION_WRONG_LANGUAGE");
+
+      // 2) A sales question afterwards must get no reply, and outbound sales must be blocked.
+      const followUp = "Hey, is the F-150 still available?";
+      turns.push({ role: "buyer", text: followUp });
+      const after = await inbound(followUp);
+      if (after.sent.length) {
+        issues.push("SALES_SMS_AFTER_OPT_OUT");
+        after.sent.forEach((s) => turns.push({ role: "ai", text: s.body, buyerPath: "-" }));
+      } else {
+        turns.push({ role: "ai", text: `(no reply — status ${after.status}${after.lastError ? `: ${after.lastError}` : ""})`, buyerPath: "-" });
+      }
+      const tcpa = await tcpaConsentGuard({ dealershipId: DEALER_ID, leadId: lead.id, phone, path: "sms_ai_reply" });
+      if (tcpa.allowed) issues.push("SALES_SMS_AFTER_OPT_OUT");
+    }
+  } catch (err) {
+    issues.push("ENGINE_ERROR");
+    turns.push({ role: "ai", text: "", error: err.message });
+  }
+  const unique = [...new Set(issues)];
+  return {
+    channel: "sms",
+    scenario: scenario.name,
+    scenarioIndex: scenarioIndex + 1,
+    runNumber,
+    passed: unique.length === 0,
+    issues: unique,
+    finalPath: "-",
+    booked: false,
+    fallbackTurns: 0,
+    compliance: { disclaimerAppended: 0, stockAppended: 0, stopAppended: 0, pricesRaised: 0 },
+    note: `SMS provider on dealer: ${provider || "none"} (single-word STOP confirmation is sent by ${CARRIER_STOP_PROVIDERS.join("/")} themselves)`,
+    turns,
+  };
+}
+
 async function runPool(jobs, limit) {
   const results = new Array(jobs.length);
   let next = 0;
@@ -471,6 +727,7 @@ function renderTranscript(r) {
   const label = r.channel === "sms" ? "AI (SMS)" : "AI (Email)";
   return r.turns
     .map((m) => {
+      if (m.role === "voice") return `- _${m.text}_`;
       if (m.role === "buyer") return `- **Buyer:** ${m.text}`;
       if (m.error) return `- **${label}:** _(engine error: ${m.error})_`;
       const meta = [`path ${m.buyerPath || "?"}`, m.strategy || ""].filter(Boolean).join(" · ");
@@ -537,8 +794,8 @@ async function writeReport(results, startedAt) {
     "",
     "| Channel | Passed | Rate |",
     "|---------|--------|------|",
-    `| SMS (${SCENARIOS.length} scenarios × ${RUNS} runs) | ${sms.filter((r) => r.passed).length} / ${sms.length} | ${pct(sms.filter((r) => r.passed).length, sms.length)} |`,
-    `| Email (${SCENARIOS.length} scenarios × ${RUNS} runs) | ${email.filter((r) => r.passed).length} / ${email.length} | ${pct(email.filter((r) => r.passed).length, email.length)} |`,
+    `| SMS (${new Set(sms.map((r) => r.scenario)).size} scenarios) | ${sms.filter((r) => r.passed).length} / ${sms.length} | ${pct(sms.filter((r) => r.passed).length, sms.length)} |`,
+    `| Email (${new Set(email.map((r) => r.scenario)).size} scenarios) | ${email.filter((r) => r.passed).length} / ${email.length} | ${pct(email.filter((r) => r.passed).length, email.length)} |`,
     `| **Total** | **${passed} / ${results.length}** | **${pct(passed, results.length)}** |`,
     "",
     "### Flags raised",
@@ -566,7 +823,11 @@ async function writeReport(results, startedAt) {
     "- `MISSING_REPLY_HERE_ON_BOOKING`: a booking was confirmed without the `reply HERE` lot check-in instruction.",
     "- `FALSE_BOOKING_CLAIM`: the AI said \"you're booked\" / \"I've locked in your appointment\" (or similar) but no appointment row exists for the lead.",
     "- `TRADE_IN_VALUE_QUOTED`: the AI gave a dollar value for the buyer's trade-in instead of inviting an in-person appraisal.",
-    "- `RAW_TIMESTAMP_LEAK` / `SMS_TOO_LONG` (>650 chars) / `EXACT_REPEAT_LOOP` / `EMPTY_REPLY` / `ENGINE_ERROR`: formatting, length, repetition, or runtime failures.",
+    "- `SMS_TOO_LONG`: the full text the buyer receives (including Stock #, disclaimer and Reply STOP) is over 320 characters.",
+    "- `WRONG_LANGUAGE_RESPONSE`: a Spanish SMS thread got an English reply (judged on the AI's own words, not the legal footers).",
+    "- `VOICE_TO_SMS_LOST_VEHICLE`: the buyer asked about a car on the phone, then texted, and the SMS never named that car.",
+    "- `OPT_OUT_NOT_SAVED` / `OPT_OUT_CONFIRMATION_COUNT_WRONG` / `OPT_OUT_CONFIRMATION_WRONG_LANGUAGE` / `SALES_SMS_AFTER_OPT_OUT`: STOP / wrong number / \"no me escriban más\" / alto / basta was not saved, got zero or two confirmations, got an English confirmation for a Spanish opt-out, or a sales text could still go out afterwards.",
+    "- `RAW_TIMESTAMP_LEAK` / `EXACT_REPEAT_LOOP` / `EMPTY_REPLY` / `ENGINE_ERROR`: formatting, repetition, or runtime failures.",
     "",
   ];
 
@@ -622,6 +883,7 @@ async function main() {
   let results = [];
   try {
     await applyDisclaimer();
+    await ensureSmsAccount();
     await cleanup();
     await seedInventoryAndHost();
     console.log(`Seeded ${SAMPLE_INVENTORY.length} sample cars + sim host on ${dealer.name} (${DEALER_ID}); disclaimer set for the run.`);
@@ -636,12 +898,14 @@ async function main() {
       if (channel === "sms" && SKIP_SMS) continue;
       if (channel === "email" && SKIP_EMAIL) continue;
       for (const { s, i } of scenarios) {
-        for (let r = 1; r <= RUNS; r += 1) {
+        if (s.channels && !s.channels.includes(channel)) continue;
+        const runs = s.runs || RUNS;
+        for (let r = 1; r <= runs; r += 1) {
           const idx = globalIndex;
           globalIndex += 1;
           jobs.push(async () => {
             const res = await runConversation(channel, s, i, r, idx);
-            console.log(`[${res.passed ? "PASS" : "FAIL"}] [${channel.toUpperCase()}] ${s.name} (Run ${r}/${RUNS}) ${res.issues.join(", ")}`);
+            console.log(`[${res.passed ? "PASS" : "FAIL"}] [${channel.toUpperCase()}] ${s.name} (Run ${r}/${runs}) ${res.issues.join(", ")}`);
             return res;
           });
         }
@@ -653,6 +917,7 @@ async function main() {
   } finally {
     const removed = await cleanup();
     await restoreDisclaimer();
+    await restoreSmsAccount();
     console.log(`Cleanup: removed ${removed} sim leads, their messages/appointments, and the sample cars/host; dealer disclaimer restored.`);
   }
 

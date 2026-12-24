@@ -5,7 +5,7 @@ const { isQuietHours, nextOpenUtc, formatUtcSql } = require("../utils/dealerCloc
 const { sendSms } = require("./smsCarrierService");
 const { tcpaConsentGuard } = require("./tcpaConsentGuard");
 const { withFirstSmsIntro, markFirstSmsSent } = require("./firstSmsService");
-const { finishSalesReply } = require("../utils/aiSalesTalk");
+const { finishSalesReply, trimToLimit } = require("../utils/aiSalesTalk");
 const { prepareSmsSalesTurn, rememberOfferedFromReply } = require("./smsSalesFlow");
 const { handleHereArrival } = require("./smsHereService");
 const { handleManagerSold, parseSoldTarget } = require("./smsSoldCommandService");
@@ -35,10 +35,45 @@ const { isAiPaused } = require("./aiAuthorizationService");
 
 let running = false;
 
+const SMS_MAX_CHARS = 320;
+
+/**
+ * Compliance guard for a sales SMS (stock tag, disclaimer, price floor, Reply STOP), kept to
+ * 320 characters in total: if the footers push it over, the AI's own words are shortened.
+ */
+async function guardSmsReply({ text, maxChars = SMS_MAX_CHARS, ...guardOptions }) {
+  let core = String(text || "").trim();
+  let guarded = await guardAiReply({ ...guardOptions, text: core });
+  for (let attempt = 0; attempt < 3 && guarded.text.length > maxChars; attempt += 1) {
+    const overflow = guarded.text.length - maxChars;
+    const next = trimToLimit(core, core.length - overflow);
+    if (!next || next === core || next.length < 40) break;
+    core = next;
+    guarded = await guardAiReply({ ...guardOptions, text: core });
+  }
+  return guarded;
+}
+
+const CARRIER_STOP_WORDS = new Set(["STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"]);
+const NATURAL_OPT_OUT_PHRASE_RE =
+  /(?:^|[^\p{L}])(no\s+me\s+escrib(?:a|as|an)(?:\s+m[aá]s)?|n[uú]mero\s+equivocado|wrong\s+number)(?=$|[^\p{L}])/iu;
+const WHOLE_MSG_OPT_OUT_RE = /^[\s¡!¿?.,;:"'-]*(alto|basta)[\s¡!¿?.,;:"'-]*$/iu;
+
+function isCarrierStopKeyword(text) {
+  const word = String(text || "").trim().toUpperCase().replace(/[^A-Z]/g, "");
+  return CARRIER_STOP_WORDS.has(word);
+}
+
+function isNaturalOptOut(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return false;
+  return NATURAL_OPT_OUT_PHRASE_RE.test(raw) || WHOLE_MSG_OPT_OUT_RE.test(raw);
+}
+
 function keywordOf(text) {
   const raw = String(text || "").trim();
   const word = raw.toUpperCase().replace(/[^A-Z]/g, "");
-  if (["STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"].includes(word)) return "STOP";
+  if (isCarrierStopKeyword(raw) || isNaturalOptOut(raw)) return "STOP";
   if (parseInfoStock(raw) || extractStockFromText(raw)) return "INFO";
   if (isVipText(raw)) return "VIP";
   if (isFriendlyBillboardText(raw)) return "INFO";
@@ -192,11 +227,8 @@ async function sendAndRecord(
 ) {
   let outbound = String(text || "").trim();
   if (humanize) {
-    // Allow room for OEM disclaimer + stock tag after humanize.
-    outbound = await finishSalesReply(outbound, {
-      label: "SMS",
-      maxLen: applyPriceCompliance ? 900 : 320,
-    });
+    // 320 is the AI's own text; the compliance guard below appends the stock tag / disclaimer / STOP.
+    outbound = await finishSalesReply(outbound, { label: "SMS", maxLen: 320 });
   }
 
   if (message.lead_id && outbound) {
@@ -210,7 +242,7 @@ async function sendAndRecord(
   // STEP 4: MAP floor + price-quote disclaimer + stock/condition + STOP on re-engage.
   if (applyPriceCompliance && outbound) {
     try {
-      const guarded = await guardAiReply({
+      const guarded = await guardSmsReply({
         dealershipId: account.dealershipId,
         text: outbound,
         leadId: message.lead_id || null,
@@ -286,7 +318,11 @@ async function sendAndRecord(
 async function processOne() {
   const message = await claimNext();
   if (!message) return false;
+  return processMessage(message);
+}
 
+/** Handles one claimed inbound sms_messages row: keywords (STOP/HERE/SOLD...), then the Brain reply. */
+async function processMessage(message) {
   try {
     const account = await loadAccount(message.dealership_id);
     if (!account) {
@@ -398,21 +434,26 @@ async function processOne() {
 
     if (keyword === "STOP") {
       await optOut(account.dealershipId, message.from_number, message.lead_id);
-      // Twilio, Telnyx, Plivo, Bandwidth already send the STOP SMS.
-      // Only Sinch needs Model 31 to send it, or the customer gets no confirmation.
-      const carrierSendsStop = ["Twilio", "Telnyx", "Plivo", "Bandwidth"].includes(
-        account.providerType
-      );
+      // Carriers only auto-reply to standard single-word STOP keywords.
+      // Natural phrases ("wrong number", "no me escriban más", "alto", "basta") need our own confirmation.
+      const carrierSendsStop =
+        isCarrierStopKeyword(message.body) &&
+        ["Twilio", "Telnyx", "Plivo", "Bandwidth"].includes(account.providerType);
       if (carrierSendsStop) {
         await mark(message.id, "skipped", "Carrier sends STOP confirmation");
         return true;
       }
-      await sendAndRecord(
-        message,
-        account,
-        `You are unsubscribed from ${name} texts and will not be texted again. Reply START to opt back in.`,
-        { skipGuard: true }
-      );
+      const { detectSpanish, getLeadLanguage } = require("./languageService");
+      const isEs =
+        detectSpanish(message.body) ||
+        /no\s+me\s+escrib|n[uú]mero\s+equivocado|^[\s¡!¿?.,;:"'-]*(?:alto|basta)/iu.test(
+          String(message.body || "")
+        ) ||
+        (message.lead_id ? (await getLeadLanguage(message.lead_id)) === "es" : false);
+      const confirmText = isEs
+        ? `Listo, ya no recibirá mensajes de ${name}. Responda START si desea volver a recibirlos.`
+        : `You are unsubscribed from ${name} texts and will not be texted again. Reply START to opt back in.`;
+      await sendAndRecord(message, account, confirmText, { skipGuard: true });
       return true;
     }
 
@@ -749,4 +790,13 @@ async function processSmsQueue() {
   }
 }
 
-module.exports = { processSmsQueue, keywordOf, guardSmsBookingClaim };
+module.exports = {
+  processSmsQueue,
+  processMessage,
+  guardSmsReply,
+  SMS_MAX_CHARS,
+  keywordOf,
+  isCarrierStopKeyword,
+  isNaturalOptOut,
+  guardSmsBookingClaim,
+};

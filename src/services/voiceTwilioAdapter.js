@@ -94,6 +94,8 @@ const BASE_CAR_HINTS = [
   "Dodge", "Lexus", "Audi", "Tesla", "Acura", "Buick", "Cadillac", "Chrysler", "Volvo",
 ];
 
+const LANGUAGE_SWITCH_HINTS = ["English", "inglés", "ingles", "Spanish", "español", "espanol"];
+
 function buildSpeechHints(dealerVehicles = [], { language = "en" } = {}) {
   const seen = new Set();
   const list = [];
@@ -105,13 +107,12 @@ function buildSpeechHints(dealerVehicles = [], { language = "en" } = {}) {
     seen.add(key);
     list.push(clean);
   };
+  LANGUAGE_SWITCH_HINTS.forEach(add);
   if (isSpanishLang(language)) {
     SPANISH_CUBAN_HINTS.forEach(add);
     CONFIRM_HINTS.forEach(add);
   } else {
     CONFIRM_HINTS.forEach(add);
-    add("español");
-    add("espanol");
     SPANISH_CUBAN_HINTS.forEach(add);
   }
   BASE_CAR_HINTS.forEach(add);

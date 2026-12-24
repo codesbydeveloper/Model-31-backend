@@ -148,6 +148,19 @@ async function setHumanTakeover(req, res, next) {
   }
 }
 
+async function setLeadLanguage(req, res, next) {
+  try {
+    const data = await dealershipPortalService.setLeadLanguagePreference(
+      req.dealershipId,
+      req.params.leadId || req.params.id,
+      req.body || {}
+    );
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function setBuyerTier(req, res, next) {
   try {
     const data = await dealershipPortalService.setBuyerTier(
@@ -766,6 +779,7 @@ module.exports = {
   getConversation,
   setHumanTakeover,
   setBuyerTier,
+  setLeadLanguage,
   sendMessage,
   listSalespeople,
   listBillboardReps,

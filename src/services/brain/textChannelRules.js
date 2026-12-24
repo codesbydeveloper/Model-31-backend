@@ -33,6 +33,11 @@ function buildTextChannelPrompt({
     isEmail
       ? "EMAIL MODE: Write a clear, professional, plain-text dealership email reply. Do not mention AI."
       : "SMS MODE: Write a natural, concise plain-text SMS reply. Do not mention AI.",
+    ...(isEmail
+      ? []
+      : [
+          "- KEEP SMS SHORT: 1-2 short sentences and one question at a time. Your own words must stay under 220 characters (the Stock #, disclaimer and STOP line are added after you, and the whole text must fit in 320 characters). No lists, no greetings padding, no repeating what they said.",
+        ]),
     "TEXT CHANNEL RULES (STRICT — DO NOT APPLY VOICE-ONLY STRIPPING):",
     "- VEHICLE DETAILS: Whenever you reference a matched vehicle, include its Stock # and condition (e.g., 'Stock #C5076 · Pre-Owned' or 'Stock #N102 · New').",
     "- PRICE DISCLAIMER: Whenever you quote a vehicle price, include the written disclaimer: 'Excludes tax, tag, title, and dealer fees.'",

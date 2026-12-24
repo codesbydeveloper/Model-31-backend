@@ -7,6 +7,7 @@
 const {
   BASE_WEIGHTS,
   detectSignals,
+  withoutNegatedTradeIn,
 } = require("./feedbackLearner");
 
 const ADVOCATE_CONFIDENCE_THRESHOLD = 0.62;
@@ -93,8 +94,9 @@ function classifyBuyer(context = {}) {
       score += 0.42;
     }
   }
+  const mediumCorpus = withoutNegatedTradeIn(buyerCorpus);
   for (const pat of MEDIUM_SIGNALS) {
-    if (pat.test(buyerCorpus)) {
+    if (pat.test(mediumCorpus)) {
       matched.push(pat.source);
       score += 0.16;
     }

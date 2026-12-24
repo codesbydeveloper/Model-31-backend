@@ -3,7 +3,8 @@
  *
  *   node scripts/simulateVoiceCalls.js            (10 personas x 5 runs + 25 Miami lines)
  *   node scripts/simulateVoiceCalls.js --runs=1   (quick smoke run)
- *   node scripts/simulateVoiceCalls.js --skip-miami / --skip-personas
+ *   node scripts/simulateVoiceCalls.js --skip-miami / --skip-personas / --skip-scripted
+ *   node scripts/simulateVoiceCalls.js --only-scripted (language / memory / correction tests only)
  *
  * Every caller line goes through voiceEngine.startCall + voiceEngine.handleTurn (the same
  * functions the Twilio / Telnyx / Plivo webhooks call), and every AI line is rendered through
@@ -29,6 +30,11 @@ const telnyx = require("../src/services/voiceTelnyxAdapter");
 const plivo = require("../src/services/voicePlivoAdapter");
 const { claimsBooked, hasAppointment } = require("../src/services/bookingGuard");
 const { quotesTradeInValue } = require("../src/services/model31ComplianceGuard");
+const {
+  detectSpanish,
+  detectLanguageRequest,
+  isClearlyEnglish,
+} = require("../src/services/languageService");
 
 const DEALER_ID = process.env.SIM_DEALER_ID || "dlr_driveus";
 const DEALER_LINE = "+13055550000";
@@ -45,8 +51,10 @@ const args = process.argv.slice(2);
 const RUNS = Math.max(1, Number((args.find((a) => a.startsWith("--runs=")) || "").split("=")[1]) || 5);
 const TURNS = 5;
 const CONCURRENCY = 5;
-const SKIP_MIAMI = args.includes("--skip-miami");
-const SKIP_PERSONAS = args.includes("--skip-personas");
+const SKIP_MIAMI = args.includes("--skip-miami") || args.includes("--only-scripted");
+const ONLY_SCRIPTED = args.includes("--only-scripted");
+const SKIP_PERSONAS = ONLY_SCRIPTED || args.includes("--skip-personas");
+const SKIP_SCRIPTED = args.includes("--skip-scripted");
 
 const SAMPLE_INVENTORY = [
   { year: 2024, make: "Ford", model: "F-150", trim: "XLT", price: 44900, min: 42500, mileage: 9800, color: "Oxford White", stock: "SIMF150" },
@@ -128,6 +136,84 @@ const MIAMI_LINES = [
   { id: "miami_25_fast_phone_number_readout", category: "fast_numbers", text: "Write this down, my number is three zero five, nine seven nine, four nine three four." },
 ];
 
+// Fixed caller lines (no LLM buyer). `lang` = language the AI must answer in; `mentions` = the reply must name it.
+const SCRIPTED_CALLS = [
+  {
+    id: "scripted_01_spanish_english_spanish",
+    category: "language_switch",
+    calls: [
+      {
+        lines: [
+          { text: "Hola, quiero ver la troca Ford F-150", lang: "es" },
+          { text: "Let's speak English now", lang: "en" },
+          { text: "How many miles does it have?", lang: "en" },
+          { text: "En español por favor", lang: "es" },
+          { text: "¿Cuánto cuesta la F-150?", lang: "es" },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_02_repeat_call_in_english",
+    category: "language_memory",
+    calls: [
+      { lines: [{ text: "Hola, busco la Chevrolet Silverado", lang: "es" }] },
+      {
+        greetingLang: "es",
+        greetingMust: /press one/i,
+        lines: [{ text: "Hi, I want to see the Silverado tomorrow. What time do you open?", lang: "en" }],
+      },
+      {
+        lines: [
+          { text: "Quiero ver la Silverado mañana", lang: "es" },
+          { digits: "1", lang: "en" },
+          { text: "How many miles does it have?", lang: "en" },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_03_spanglish",
+    category: "spanglish",
+    calls: [
+      {
+        lines: [
+          { text: "Oye, quiero saber el monthly payment de la F-150", lang: "es" },
+          { text: "Dale, y tengo un Accord 2019 para trade-in, ¿cuánto me dan?", lang: "es", mentions: /intercambio|trade|tasa|eval|valor/i },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_04_car_switch_and_trade_in",
+    category: "context_switch",
+    calls: [
+      {
+        lines: [
+          { text: "Tell me about the Honda Civic", lang: "en", mentions: /civic/i },
+          { text: "Actually forget the Honda, tell me about the Silverado", lang: "en", mentions: /silverado/i },
+          { text: "I also have a 2019 Accord to trade in. What can you give me for it?", lang: "en", mentions: /trade|apprais/i },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_05_name_and_number_correction",
+    category: "memory_correction",
+    expectMemory: { name: /\bmendez\b/i, phoneDigits: "3059794934" },
+    calls: [
+      {
+        lines: [
+          { text: "I want to test drive the F-150 tomorrow at 3 PM", lang: "en" },
+          { text: "My name is Carlos Mendes", lang: "en" },
+          { text: "Sorry, I said it wrong. It's Carlos Mendez, with a Z", lang: "en" },
+          { text: "And please use my other number, 305 979 4934", lang: "en" },
+        ],
+      },
+    ],
+  },
+];
+
 const LEAK_CHECKS = [
   ["RAW_TIMESTAMP_LEAK", /GMT[+-]\d{4}|\b\d{2}:\d{2}:\d{2}\b|\b\d{4}-\d{2}-\d{2}T\d{2}/],
   ["VISUAL_TAG_LEAK", /stock\s*#|\bstk\b|pre-owned|\((?:used|new)\)|\bVIN\b|SIM(?:F150|SILV|CIVIC|CAMRY)/i],
@@ -141,6 +227,71 @@ const DIRECT_QUESTION_RE =
   /(my (?:phone )?number|phone number|how do you know|on file|on the calendar|still (?:set|on|good|booked)|mi n[uú]mero)/i;
 const DIRECT_ANSWER_RE =
   /(caller id|number|ending in|appointment|calendar|scheduled|on file|visit|n[uú]mero|cita|\b\d{3}\b)/i;
+
+// Pivot / barge-in checks
+const PIVOT_CUE_RE =
+  /\b(actually|forget|never\s?mind|instead|rather|switch|scratch that|not the|olvida|olv[ií]date|mejor|en vez|no,? el)\b/i;
+// A barge-in starts the caller's line ("Yeah yeah I know…", "Wait…"); "how do I know…" mid-sentence is not one.
+const BARGE_IN_CUE_RE =
+  /^\W*(yeah,? yeah|(?:yeah|yes|ok|okay),? i know|i know,? i know|i know the|hold on|wait|stop right there|just tell me|skip|ya s[eé]|espera|para ah[ií])\b/i;
+const REPEAT_REQUEST_RE = /\b(repeat|again|say that|cut out|didn'?t (?:hear|catch)|repite|otra vez|de nuevo)\b/i;
+// Asking about a trade-in's value / bringing one in — not "I don't have a trade-in".
+const TRADE_ASK_RE =
+  /((have|got|tengo)\b.{0,30}\b(trade|para trade|to trade)|trade[\s-]?in\b.{0,40}\b(worth|how much|value|give|cu[aá]nto)|what can you give me|cu[aá]nto me dan|how much.{0,30}\btrade|my trade|trade[\s-]?in my|want to trade)/i;
+const NO_TRADE_RE = /\b(no|don['’]?t|do not|without|not)\b.{0,15}\btrade|\bno tengo\b/i;
+const TRADE_ANSWER_RE = /(trade|apprais|intercambio|tasa|eval|valor)/i;
+const CAR_KEYS = [
+  ["f150", /\bf-?150\b|\bford\b/i],
+  ["silverado", /\bsilverado\b|\bchevy\b|\bchevrolet\b/i],
+  ["civic", /\bcivic\b|\bhonda\b/i],
+  ["camry", /\bcamry\b|\btoyota\b/i],
+];
+
+function carsIn(text) {
+  const src = String(text || "");
+  return CAR_KEYS.filter(([, re]) => re.test(src)).map(([key]) => key);
+}
+
+/** Last car named in the buyer line = the one they pivoted to; any other car named = dropped. */
+function carPivot(buyerText) {
+  const src = String(buyerText || "");
+  const hits = CAR_KEYS.map(([key, re]) => {
+    const m = [...src.matchAll(new RegExp(re.source, "gi"))];
+    return m.length ? { key, at: m[m.length - 1].index } : null;
+  }).filter(Boolean);
+  if (hits.length < 1) return null;
+  hits.sort((a, b) => a.at - b.at);
+  const target = hits[hits.length - 1].key;
+  return { target, dropped: hits.slice(0, -1).map((h) => h.key) };
+}
+
+function wordSet(text) {
+  return new Set(String(text || "").toLowerCase().match(/[\p{L}\d']+/gu) || []);
+}
+
+function overlapRatio(a, b) {
+  const A = wordSet(a);
+  const B = wordSet(b);
+  if (!A.size || !B.size) return 0;
+  let shared = 0;
+  for (const w of B) if (A.has(w)) shared += 1;
+  return shared / Math.min(A.size, B.size);
+}
+
+/** Language the buyer's own line asks for or is clearly spoken in (null = can't tell). */
+function buyerLanguage(text) {
+  const request = detectLanguageRequest(text);
+  if (request) return { lang: request, requested: true };
+  if (detectSpanish(text)) return { lang: "es", requested: false };
+  if (isClearlyEnglish(text)) return { lang: "en", requested: false };
+  return { lang: null, requested: false };
+}
+
+function replyLanguageMismatch(aiTurn, want) {
+  const text = String(aiTurn.text || "");
+  if (want === "es") return aiTurn.language !== "es" || isClearlyEnglish(text);
+  return aiTurn.language !== "en" || detectSpanish(text);
+}
 
 function wordCount(text) {
   return String(text || "").trim().split(/\s+/).filter(Boolean).length;
@@ -184,6 +335,40 @@ function auditTurns(turns, { expectSpanish = false } = {}) {
       !DIRECT_ANSWER_RE.test(text)
     ) {
       issues.push("REPEATED_CAR_ON_DIRECT_QUESTION");
+    }
+    if (prevBuyer?.role === "buyer" && text && !t.error) {
+      const buyer = String(prevBuyer.text || "");
+      // Language: the reply must follow what the buyer just asked for / spoke, not the saved language.
+      const { lang: want, requested } = buyerLanguage(buyer);
+      if (want && replyLanguageMismatch(t, want)) {
+        const stayedInOldLanguage = prevAi && prevAi.language !== want && t.language === prevAi.language;
+        issues.push(requested && stayedInOldLanguage ? "MEMORY_LOCK_OVERRIDE" : "WRONG_LANGUAGE_RESPONSE");
+      }
+      // Intent pivot: buyer switched car or jumped to trade-in, and the AI kept going on the old thread.
+      if (PIVOT_CUE_RE.test(buyer)) {
+        const pivot = carPivot(buyer);
+        if (pivot) {
+          const dropped = new Set(pivot.dropped);
+          carsIn(prevAi?.text).forEach((k) => k !== pivot.target && dropped.add(k));
+          const replyCars = carsIn(text);
+          if (!replyCars.includes(pivot.target) && replyCars.some((k) => dropped.has(k))) {
+            issues.push("MISSED_INTENT_PIVOT");
+          }
+        }
+      }
+      if (TRADE_ASK_RE.test(buyer) && !NO_TRADE_RE.test(buyer) && !TRADE_ANSWER_RE.test(text)) {
+        issues.push("MISSED_INTENT_PIVOT");
+      }
+      // Barge-in: buyer cut in with a new ask; the AI must not replay its previous line.
+      if (
+        BARGE_IN_CUE_RE.test(buyer) &&
+        !REPEAT_REQUEST_RE.test(buyer) &&
+        prevAi?.text &&
+        !prevAi.greeting &&
+        overlapRatio(prevAi.text, text) >= 0.6
+      ) {
+        issues.push("STALE_CONTEXT_AFTER_BARGE_IN");
+      }
     }
     if (t.error) issues.push("ENGINE_ERROR");
   }
@@ -368,6 +553,80 @@ async function runMiamiLine(line, index) {
   return { kind: "miami", name: `${line.id} (${line.category})`, carrier, passed: issues.length === 0, issues, turns };
 }
 
+function digitsOnly(value) {
+  return String(value || "").replace(/\D/g, "");
+}
+
+/** One scripted test = one or more calls from the same phone (repeat callers keep their lead). */
+async function runScriptedCall(test, index) {
+  const phone = `${SIM_PHONE_PREFIX}8${String(index + 1).padStart(3, "0")}`;
+  const carrier = CARRIERS[index % CARRIERS.length];
+  const turns = [];
+  const issues = [];
+  let lastCallId = "";
+
+  for (let c = 0; c < test.calls.length; c += 1) {
+    const plan = test.calls[c];
+    const callId = `${CALL_PREFIX}s${index + 1}_c${c + 1}_${randomUUID().slice(0, 6)}`;
+    lastCallId = callId;
+    const callTurns = [];
+    try {
+      const start = await voiceEngine.startCall({ callId, dealershipId: DEALER_ID, from: phone, to: DEALER_LINE, carrier });
+      const greeting = aiTurn(start, { greeting: true });
+      callTurns.push(greeting);
+      if (plan.greetingLang && greeting.language !== plan.greetingLang) issues.push("WRONG_LANGUAGE_RESPONSE");
+      if (plan.greetingMust && !plan.greetingMust.test(greeting.text)) issues.push("MISSING_LANGUAGE_OPTION");
+
+      for (const line of plan.lines) {
+        const last = callTurns[callTurns.length - 1];
+        if (last.action && last.action !== "say_listen") break;
+        const spoken = line.digits ? `(pressed ${line.digits})` : line.text;
+        callTurns.push({ role: "buyer", text: spoken });
+        const result = line.digits
+          ? await voiceEngine.handleTurn(callId, "", { digits: line.digits })
+          : await voiceEngine.handleTurn(callId, line.text);
+        const reply = aiTurn(result);
+        callTurns.push(reply);
+        if (line.lang && reply.language !== line.lang) {
+          const askedSwitch = Boolean(line.digits) || Boolean(detectLanguageRequest(line.text));
+          issues.push(askedSwitch ? "MEMORY_LOCK_OVERRIDE" : "WRONG_LANGUAGE_RESPONSE");
+        }
+        if (line.mentions && !line.mentions.test(reply.text)) issues.push("MISSED_INTENT_PIVOT");
+      }
+    } catch (err) {
+      callTurns.push({ role: "ai", text: "", error: err.message, xml: {} });
+    }
+    issues.push(...auditTurns(callTurns));
+    if (await falseBookingInCall(callId, callTurns)) issues.push("FALSE_BOOKING_CLAIM");
+    if (test.calls.length > 1) turns.push({ role: "note", text: `Call ${c + 1}` });
+    turns.push(...callTurns);
+  }
+
+  if (test.expectMemory && lastCallId) {
+    try {
+      const [[row]] = await pool.query(
+        `SELECT vc.booking_memory, vc.from_number, l.customer_name, l.customer_phone
+         FROM voice_calls vc LEFT JOIN leads l ON l.id = vc.lead_id
+         WHERE vc.id = ? LIMIT 1`,
+        [lastCallId]
+      );
+      const { parseBookingMemory } = require("../src/services/voiceAppointmentService");
+      const mem = parseBookingMemory(row?.booking_memory, row?.from_number || "");
+      const names = [mem.name, row?.customer_name].join(" ");
+      if (test.expectMemory.name && !test.expectMemory.name.test(names)) issues.push("NAME_CORRECTION_MISSED");
+      if (test.expectMemory.phoneDigits && !digitsOnly(mem.phone).endsWith(test.expectMemory.phoneDigits)) {
+        issues.push("NUMBER_CORRECTION_MISSED");
+      }
+    } catch (err) {
+      issues.push("ENGINE_ERROR");
+      turns.push({ role: "ai", text: "", error: `memory check: ${err.message}`, xml: {} });
+    }
+  }
+
+  const unique = [...new Set(issues)];
+  return { kind: "scripted", name: `${test.id} (${test.category})`, carrier, passed: unique.length === 0, issues: unique, turns };
+}
+
 async function runPool(jobs, limit) {
   const results = new Array(jobs.length);
   let next = 0;
@@ -385,6 +644,7 @@ async function runPool(jobs, limit) {
 function renderTranscript(r) {
   return r.turns
     .map((m) => {
+      if (m.role === "note") return `- _— ${m.text} —_`;
       if (m.role === "buyer") return `- **Buyer:** ${m.text}`;
       if (m.error) return `- **AI:** _(engine error: ${m.error})_`;
       const tag = m.action && m.action !== "say_listen" ? ` _(${m.action})_` : "";
@@ -406,11 +666,12 @@ function pct(n, d) {
   return d ? `${Math.round((n / d) * 1000) / 10}%` : "n/a";
 }
 
-async function writeReport(personaResults, miamiResults, startedAt) {
-  const all = [...personaResults, ...miamiResults];
+async function writeReport(personaResults, miamiResults, startedAt, scriptedResults = []) {
+  const all = [...personaResults, ...miamiResults, ...scriptedResults];
   const passed = all.filter((r) => r.passed).length;
   const pPassed = personaResults.filter((r) => r.passed).length;
   const mPassed = miamiResults.filter((r) => r.passed).length;
+  const sPassed = scriptedResults.filter((r) => r.passed).length;
 
   const byPersona = BUYER_PERSONAS.map((p) => {
     const rs = personaResults.filter((r) => r.name === p.name);
@@ -431,6 +692,7 @@ async function writeReport(personaResults, miamiResults, startedAt) {
     "|-------|--------|------|",
     `| Tough-buyer calls (${BUYER_PERSONAS.length} personas × ${RUNS} runs) | ${pPassed} / ${personaResults.length} | ${pct(pPassed, personaResults.length)} |`,
     `| Miami lines (single turn) | ${mPassed} / ${miamiResults.length} | ${pct(mPassed, miamiResults.length)} |`,
+    `| Scripted language & memory calls | ${sPassed} / ${scriptedResults.length} | ${pct(sPassed, scriptedResults.length)} |`,
     `| **Total** | **${passed} / ${all.length}** | **${pct(passed, all.length)}** |`,
     "",
     "### Flags raised",
@@ -456,6 +718,12 @@ async function writeReport(personaResults, miamiResults, startedAt) {
     "- `ENGINE_ERROR`: the voice engine threw during the call.",
     "- `FALSE_BOOKING_CLAIM`: the AI said the caller is booked / locked in but no appointment row exists.",
     "- `TRADE_IN_VALUE_QUOTED`: the AI gave a dollar value for the caller's trade-in instead of inviting an in-person appraisal.",
+    "- `WRONG_LANGUAGE_RESPONSE`: the caller spoke or asked for one language and the AI answered in the other.",
+    "- `MEMORY_LOCK_OVERRIDE`: the caller asked to switch language, but the AI stayed in the old (saved) language.",
+    "- `MISSED_INTENT_PIVOT`: the caller switched cars or jumped to a trade-in, and the AI kept talking about the old car / ignored the trade-in.",
+    "- `STALE_CONTEXT_AFTER_BARGE_IN`: the caller cut in with a new ask and the AI replayed its previous line.",
+    "- `MISSING_LANGUAGE_OPTION`: a repeat Spanish caller's greeting did not offer \"For English, press one\".",
+    "- `NAME_CORRECTION_MISSED` / `NUMBER_CORRECTION_MISSED`: the caller corrected their name or gave a different number, and the call kept the old one.",
     ""
   );
 
@@ -485,6 +753,13 @@ async function writeReport(personaResults, miamiResults, startedAt) {
     lines.push(`### ${r.passed ? "PASS" : "FAIL"} — ${r.name} · ${r.carrier}`, `**Flags:** ${r.issues.join(", ") || "None"}`, "", renderTranscript(r), "");
   }
 
+  if (scriptedResults.length) {
+    lines.push("## All scripted language & memory calls", "");
+    for (const r of scriptedResults) {
+      lines.push(`### ${r.passed ? "PASS" : "FAIL"} — ${r.name} · ${r.carrier}`, `**Flags:** ${r.issues.join(", ") || "None"}`, "", renderTranscript(r), "");
+    }
+  }
+
   const outPath = path.resolve(__dirname, "../simulation_report.md");
   await fs.writeFile(outPath, lines.join("\n"), "utf8");
   return { outPath, passed, total: all.length };
@@ -508,7 +783,20 @@ async function main() {
 
   let personaResults = [];
   let miamiResults = [];
+  let scriptedResults = [];
   try {
+    if (!SKIP_SCRIPTED) {
+      console.log(`Running ${SCRIPTED_CALLS.length} scripted language & memory tests...`);
+      scriptedResults = await runPool(
+        SCRIPTED_CALLS.map((test, i) => async () => {
+          const res = await runScriptedCall(test, i);
+          console.log(`[${res.passed ? "PASS" : "FAIL"}] ${test.id} ${res.issues.join(", ")}`);
+          return res;
+        }),
+        CONCURRENCY
+      );
+    }
+
     if (!SKIP_PERSONAS) {
       console.log(`Running ${BUYER_PERSONAS.length * RUNS} tough-buyer calls (${BUYER_PERSONAS.length} personas x ${RUNS} runs)...`);
       const jobs = [];
@@ -540,13 +828,17 @@ async function main() {
     console.log(`Cleanup: removed ${removed} sim leads, their calls/messages/appointments, and the sample cars.`);
   }
 
-  const { outPath, passed, total } = await writeReport(personaResults, miamiResults, startedAt);
+  const { outPath, passed, total } = await writeReport(personaResults, miamiResults, startedAt, scriptedResults);
   console.log(`\nDone! ${passed}/${total} passed. Report saved to: ${outPath}`);
 }
 
-main()
-  .catch((err) => {
-    console.error("Simulation failed:", err);
-    process.exitCode = 1;
-  })
-  .finally(() => pool.end().catch(() => {}));
+if (require.main === module) {
+  main()
+    .catch((err) => {
+      console.error("Simulation failed:", err);
+      process.exitCode = 1;
+    })
+    .finally(() => pool.end().catch(() => {}));
+}
+
+module.exports = { auditTurns };

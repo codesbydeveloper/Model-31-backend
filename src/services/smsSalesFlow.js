@@ -352,7 +352,9 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
   }
 
   if (isAffirmative(text)) {
-    const offered = parseOfferedSlot(lead.timeline);
+    const named = extractRequestedSlot(text, timezone);
+    const offered =
+      parseOfferedSlot(lead.timeline) || (named?.withinHours ? { date: named.date, time: named.time } : null);
     const hostId = await findHost(dealershipId, lead.salespersonId);
     if (offered && hostId && !isRealName(lead.customerName)) {
       // Booking rule: never book without the buyer's full name.

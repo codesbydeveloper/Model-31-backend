@@ -174,6 +174,19 @@ const PIN_HOURS = 48;
 const SWITCH_OR_BROWSE_RE =
   /(?:^|[^\p{L}])(changed my mind|different car|different vehicle|something else|other cars|other vehicles|other options|what else|what do you have|besides|instead|otro\s+carro|otros\s+carros|otro\s+veh[ií]culo|qu[eé]\s+m[aá]s\s+tienen|qu[eé]\s+otros|adem[aá]s\s+de|cambi[eé]\s+de\s+opini[oó]n|otras\s+opciones|algo\s+m[aá]s|otra\s+cosa|qu[eé]\s+m[aá]s\s+hay)(?=$|[^\p{L}])/iu;
 
+// "Actually forget the Honda Civic, tell me about the Silverado" → the Civic part is dismissed, not requested.
+const DISMISS_RE =
+  /(?:^|[^\p{L}])(?:forget(?:\s+about)?|never\s?mind|not\s+the|instead\s+of|rather\s+than|olv[ií]da(?:te)?(?:\s+de)?|no\s+quiero)\s+([^,.;!?]*?)(?=\s*(?:[,.;!?]|(?:^|\s)(?:tell|show|what|how|give|and|but|i\s+want|let'?s|y|pero|quiero|mejor|dime|mu[eé]strame)(?=\s|$)|$))/giu;
+
+function splitDismissed(text) {
+  const dismissed = [];
+  const kept = String(text || "").replace(DISMISS_RE, (_, span) => {
+    dismissed.push(span);
+    return " ";
+  });
+  return { kept, dismissed: dismissed.join(" ") };
+}
+
 const CAR_MAKES = new Set([
   "acura", "audi", "bmw", "buick", "cadillac", "chevy", "chevrolet", "chrysler", "dodge",
   "ford", "genesis", "gmc", "honda", "hyundai", "infiniti", "jaguar", "jeep", "kia", "lexus",
@@ -332,7 +345,9 @@ async function matchInventory(
   { limit = 5, leadId = null, knownVehicle = "" } = {}
 ) {
   const rawMessage = String(buyerMessage || "").trim();
-  const tokens = tokenize(rawMessage);
+  const { kept, dismissed } = splitDismissed(rawMessage);
+  const tokens = tokenize(kept);
+  const dismissedTokens = tokenize(dismissed);
   const rows = await loadLiveInventory(dealershipId);
   const result = (picked, source, extra = {}) => ({
     matches: picked.slice(0, limit).map(mapVehicle),
@@ -344,8 +359,12 @@ async function matchInventory(
   });
   if (!rows.length) return result([], "none");
 
-  const isSwitchOrBrowse = SWITCH_OR_BROWSE_RE.test(rawMessage);
-  const ranked = rankRows(rows, tokens);
+  const prevPinned = await loadPinnedRow(dealershipId, leadId);
+  const isDismissed = (row) =>
+    dismissedTokens.length > 0 && namesVehicle(row, dismissedTokens) > 0 && namesVehicle(row, tokens) === 0;
+  const pinnedDismissed = Boolean(prevPinned && isDismissed(prevPinned));
+  const isSwitchOrBrowse = SWITCH_OR_BROWSE_RE.test(rawMessage) || pinnedDismissed;
+  const ranked = rankRows(rows, tokens).filter((x) => !isDismissed(x.row));
   let named = namedRows(ranked, tokens);
   const year = askedYear(tokens);
   if (year && named.length) {
@@ -354,7 +373,6 @@ async function matchInventory(
   }
 
   // If caller says "besides the Silverado" or "other cars", ignore a match that is ONLY the old pinned car.
-  const prevPinned = await loadPinnedRow(dealershipId, leadId);
   if (isSwitchOrBrowse && prevPinned && named.length) {
     named = named.filter((r) => r.id !== prevPinned.id);
   }
@@ -379,7 +397,7 @@ async function matchInventory(
   }
 
   // Case C: General follow-up -> keep pinned car
-  if (prevPinned) return result([prevPinned], "pinned");
+  if (prevPinned && !pinnedDismissed) return result([prevPinned], "pinned");
 
   const knownTokens = tokenize(knownVehicle);
   const known = namedRows(rankRows(rows, knownTokens), knownTokens);
@@ -395,6 +413,7 @@ async function matchInventory(
 module.exports = {
   PIN_HOURS,
   SWITCH_OR_BROWSE_RE,
+  splitDismissed,
   tokenize,
   namesVehicle,
   matchInventory,

@@ -82,6 +82,9 @@ router.patch("/conversations/:leadId/buyer-tier", ctrl.setBuyerTier);
 router.put("/conversations/:leadId/buyer-tier", ctrl.setBuyerTier);
 router.patch("/leads/:id/buyer-tier", ctrl.setBuyerTier);
 router.put("/leads/:id/buyer-tier", ctrl.setBuyerTier);
+router.patch("/leads/:id/language", ctrl.setLeadLanguage);
+router.patch("/conversations/:leadId/language", ctrl.setLeadLanguage);
+router.patch("/inbox/:leadId/language", ctrl.setLeadLanguage);
 router.patch("/inbox/:leadId/buyer-tier", ctrl.setBuyerTier);
 router.put("/inbox/:leadId/buyer-tier", ctrl.setBuyerTier);
 

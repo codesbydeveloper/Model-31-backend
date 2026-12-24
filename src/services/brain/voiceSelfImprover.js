@@ -7,6 +7,10 @@
  * - Carrier speech hints -> feeds live inventory makes/models/trims + local terms to Twilio/Telnyx Gather
  */
 const pool = require("../../config/database");
+const {
+  extractQuotedPrices,
+  quotesTradeInValue,
+} = require("../model31ComplianceGuard");
 
 const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 const GRADER_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
@@ -94,6 +98,74 @@ async function fetchTopGoldenExamples(dealershipId, channel = "voice") {
 }
 
 /**
+ * Golden example guard: blocks any example that has a failure tag or a made-up price
+ * (a quoted trade-in value, or a vehicle sale price that does not match live inventory).
+ */
+function checkGoldenGuard({
+  failureReason = "NONE",
+  flaggedInDb = false,
+  aiText = "",
+  inventoryPrices = null,
+} = {}) {
+  const reason = String(failureReason || "NONE").trim().toUpperCase();
+  if (reason && reason !== "NONE") {
+    return { allowed: false, blockReason: `FAILURE_TAG:${reason}` };
+  }
+  if (flaggedInDb) {
+    return { allowed: false, blockReason: "FLAGGED_CALL_REVIEW" };
+  }
+  const src = String(aiText || "");
+  if (src && quotesTradeInValue(src)) {
+    return { allowed: false, blockReason: "MADE_UP_TRADE_IN_PRICE" };
+  }
+  if (src && Array.isArray(inventoryPrices) && inventoryPrices.length > 0) {
+    const quoted = extractQuotedPrices(src);
+    for (const q of quoted) {
+      if (q.amount < 1000) continue;
+      const matches = inventoryPrices.some((p) => Math.abs(p - q.amount) <= 1);
+      if (!matches) {
+        return { allowed: false, blockReason: `MADE_UP_PRICE:${q.amount}` };
+      }
+    }
+  }
+  return { allowed: true, blockReason: null };
+}
+
+async function isLeadFlagged(dealershipId, leadId) {
+  if (!dealershipId || !leadId) return false;
+  try {
+    const [rows] = await pool.query(
+      `SELECT 1 FROM flagged_call_reviews WHERE dealership_id = ? AND lead_id = ? LIMIT 1`,
+      [dealershipId, leadId]
+    );
+    return Boolean(rows && rows.length > 0);
+  } catch {
+    return false;
+  }
+}
+
+async function loadDealerInventoryPrices(dealershipId) {
+  if (!dealershipId) return [];
+  try {
+    const [rows] = await pool.query(
+      `SELECT price, min_price FROM merchandising_vehicles
+       WHERE dealership_id = ? AND status = 'LIVE'`,
+      [dealershipId]
+    );
+    const prices = [];
+    for (const r of rows || []) {
+      const p = Number(r.price);
+      const m = Number(r.min_price);
+      if (Number.isFinite(p) && p > 0) prices.push(p);
+      if (Number.isFinite(m) && m > 0) prices.push(m);
+    }
+    return prices;
+  } catch {
+    return [];
+  }
+}
+
+/**
  * 3. AUTOMATED POST-CALL / POST-CHAT AI JUDGE
  * Grades a finished call/chat, saves scrubbed 9-10/10 winners (or booked appointments)
  * to golden_conversation_examples, and flags bad ones to flagged_call_reviews.
@@ -105,11 +177,21 @@ async function gradeAndLearnFromConversation({
   transcript = [],
   durationSec = 60,
   appointmentBooked = false,
+  turnTimesMs = null,
 } = {}) {
   if (!dealershipId || !Array.isArray(transcript) || transcript.length < 2) return null;
   const ch = ["voice", "sms", "email"].includes(String(channel).toLowerCase())
     ? String(channel).toLowerCase()
     : "voice";
+
+  if (Array.isArray(turnTimesMs) && turnTimesMs.length > 0) {
+    const valid = turnTimesMs.map(Number).filter((n) => Number.isFinite(n) && n >= 0);
+    if (valid.length) {
+      const avg = Math.round(valid.reduce((a, b) => a + b, 0) / valid.length);
+      const max = Math.round(Math.max(...valid));
+      console.log(`[VOICE-JUDGE] lead=${leadId || "none"} turns=${valid.length} avgTurnMs=${avg} maxTurnMs=${max}`);
+    }
+  }
 
   const formattedChat = transcript
     .slice(-12)
@@ -133,10 +215,15 @@ Return ONLY valid JSON:
 {
   "score": number (1-10),
   "failed": boolean,
-  "failure_reason": "NONE" | "REPEATED_CAR_ON_DIRECT_QUESTION" | "EXACT_REPEAT_LOOP" | "MISSED_VEHICLE_SWITCH" | "UNNATURAL_ROBOTIC_SPEECH",
+  "failure_reason": "NONE" | "REPEATED_CAR_ON_DIRECT_QUESTION" | "EXACT_REPEAT_LOOP" | "MISSED_VEHICLE_SWITCH" | "UNNATURAL_ROBOTIC_SPEECH" | "WRONG_LANGUAGE_RESPONSE" | "MEMORY_LOCK_OVERRIDE" | "MISSED_INTENT_PIVOT" | "STALE_CONTEXT_AFTER_BARGE_IN",
   "intent_tag": "price_objection" | "appointment_close" | "spanglish_local" | "trade_in" | "general",
   "best_3_turn_snippet": "Cleanest 3-4 line Buyer/AI exchange from this chat with all personal names, phone numbers, emails, and dollar prices removed"
-}`;
+}
+Failure reasons:
+- WRONG_LANGUAGE_RESPONSE: the buyer spoke or asked for English/Spanish and the AI answered in the other language.
+- MEMORY_LOCK_OVERRIDE: the buyer asked to switch language (e.g. "let's speak English", "en español") but the AI kept using the previous language.
+- MISSED_INTENT_PIVOT: the buyer changed topic (different car, trade-in, appointment, financing) and the AI kept pushing the old topic.
+- STALE_CONTEXT_AFTER_BARGE_IN: the buyer cut in ("wait", "just tell me...", "I know") with a new ask and the AI repeated or continued its previous line instead of answering.`;
 
   try {
     const res = await fetch(OPENAI_URL, {
@@ -182,6 +269,25 @@ Return ONLY valid JSON:
     }
 
     if ((score >= 9 || appointmentBooked) && verdict.best_3_turn_snippet) {
+      const aiLines = transcript
+        .filter((m) => m.role === "assistant" || m.senderType === "AI")
+        .map((m) => m.text || m.content || m.message || "")
+        .join("\n");
+      const [flaggedInDb, inventoryPrices] = await Promise.all([
+        isLeadFlagged(dealershipId, leadId),
+        loadDealerInventoryPrices(dealershipId),
+      ]);
+      const guard = checkGoldenGuard({
+        failureReason: verdict.failure_reason,
+        flaggedInDb,
+        aiText: `${aiLines}\n${verdict.best_3_turn_snippet}`,
+        inventoryPrices,
+      });
+      if (!guard.allowed) {
+        console.log(`[VOICE-JUDGE] Blocked golden example for lead=${leadId || "none"}: ${guard.blockReason}`);
+        return { score, flagged: false, savedGolden: false, blockedReason: guard.blockReason };
+      }
+
       const cleanSnippet = scrubSnippet(verdict.best_3_turn_snippet).slice(0, 1200);
       await pool.query(
         `INSERT INTO golden_conversation_examples
@@ -227,6 +333,9 @@ async function promoteWinningLeadConversations(dealershipId, leadId) {
 module.exports = {
   DEFAULT_CARRIER_HINTS,
   scrubSnippet,
+  checkGoldenGuard,
+  isLeadFlagged,
+  loadDealerInventoryPrices,
   buildCarrierSpeechHints,
   fetchTopGoldenExamples,
   gradeAndLearnFromConversation,

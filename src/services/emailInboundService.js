@@ -19,7 +19,7 @@ const { processServiceCheckIn } = require("./emailServiceCheckInService");
 const { markBuyerSold, markVehicleSold, optOutPhone } = require("./smsSoldCommandService");
 const { guardAiReply } = require("./model31ComplianceGuard");
 const { processConversationalTurn } = require("./brain/model31BrainService");
-const { prepareSmsSalesTurn } = require("./smsSalesFlow");
+const { prepareSmsSalesTurn, rememberOfferedFromReply } = require("./smsSalesFlow");
 const { inboundAddress } = require("./emailAiService");
 const {
   gateInboundEvent,
@@ -781,6 +781,12 @@ async function answerQuestion(dealer, mail, fields, options = {}) {
     text = await guardSmsBookingClaim(leadId, text, dealer.timezone || "America/New_York");
   } catch (err) {
     console.error("[EMAIL] Booking guard failed:", err.message);
+  }
+
+  try {
+    await rememberOfferedFromReply(leadId, text, dealer.timezone || "America/New_York");
+  } catch (err) {
+    console.error("[EMAIL] Offered time save failed:", err.message);
   }
 
   try {

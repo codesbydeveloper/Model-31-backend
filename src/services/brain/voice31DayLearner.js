@@ -11,7 +11,13 @@
  *   makes/models/trims + local terms for Twilio / Telnyx / Plivo <Gather hints="...">.
  */
 const pool = require("../../config/database");
-const { scrubSnippet, buildCarrierSpeechHints } = require("./voiceSelfImprover");
+const {
+  scrubSnippet,
+  buildCarrierSpeechHints,
+  checkGoldenGuard,
+  isLeadFlagged,
+  loadDealerInventoryPrices,
+} = require("./voiceSelfImprover");
 
 const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 const GRADER_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
@@ -267,9 +273,12 @@ async function run31DayVoiceCalibration({ force = false, dealershipId = null } =
     );
 
     let savedForDealer = 0;
+    const inventoryPrices = await loadDealerInventoryPrices(dealerId);
 
     for (const lead of leads || []) {
       if (savedForDealer >= 3) break;
+
+      if (await isLeadFlagged(dealerId, lead.lead_id)) continue;
 
       const [msgs] = await pool.query(
         `SELECT sender_type, message
@@ -281,12 +290,28 @@ async function run31DayVoiceCalibration({ force = false, dealershipId = null } =
       );
       if (!msgs || !msgs.length) continue;
 
+      const aiText = msgs
+        .filter((m) => m.sender_type !== "CUSTOMER")
+        .map((m) => m.message || "")
+        .join("\n");
+      const guard = checkGoldenGuard({ aiText, inventoryPrices });
+      if (!guard.allowed) {
+        console.log(`[voice31DayLearner] Skipped lead=${lead.lead_id}: ${guard.blockReason}`);
+        continue;
+      }
+
       const transcript = msgs
         .map((m) => `${m.sender_type === "CUSTOMER" ? "Buyer" : "AI"}: ${m.message}`)
         .join("\n");
 
       const rawSnippet = await extractCleanSpokenExchange(transcript);
       if (!rawSnippet) continue;
+
+      const snippetGuard = checkGoldenGuard({ aiText: rawSnippet, inventoryPrices });
+      if (!snippetGuard.allowed) {
+        console.log(`[voice31DayLearner] Skipped snippet for lead=${lead.lead_id}: ${snippetGuard.blockReason}`);
+        continue;
+      }
 
       const scrubbed = scrubExchange(rawSnippet, lead.customer_name);
       if (!scrubbed) continue;

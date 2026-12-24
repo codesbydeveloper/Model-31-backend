@@ -66,11 +66,43 @@ function formatInventoryList(rows) {
   return rows.map(formatInventoryLine).join("\n");
 }
 
+const HERE_SENTENCE_RE = /[^.!?]*\breply\s+(?:HERE|AQU[IÍ])\b[^.!?]*[.!?]?/i;
+const LONG_HERE_RE = /reply HERE so your exact text quote/i;
+const SHORT_HERE_LINE = "When you pull into the lot, reply HERE and we'll have it pulled up for you.";
+
+/**
+ * Cut to maxLen at the last full sentence (or word), never mid-word.
+ * A booking's "reply HERE" check-in line is never cut; the long version falls back to the short one if needed.
+ */
+function trimToLimit(text, maxLen = 320) {
+  const src = String(text || "").trim();
+  if (!(maxLen > 0) || src.length <= maxLen) return src;
+  const here = src.match(HERE_SENTENCE_RE);
+  if (here) {
+    const rest = src.replace(here[0], " ").replace(/\s{2,}/g, " ").trim();
+    let line = here[0].trim();
+    if (rest.length + line.length + 1 > maxLen && LONG_HERE_RE.test(line)) line = SHORT_HERE_LINE;
+    const room = maxLen - line.length - 1;
+    if (room >= 40) {
+      const kept = cutAtSentence(rest, room);
+      return kept ? `${kept} ${line}` : line;
+    }
+  }
+  return cutAtSentence(src, maxLen);
+}
+
+function cutAtSentence(src, maxLen) {
+  if (src.length <= maxLen) return src;
+  const head = src.slice(0, maxLen);
+  if (/[.!?]$/.test(head) && /\s/.test(src[maxLen] || "")) return head.trim();
+  const sentenceEnd = Math.max(head.lastIndexOf(". "), head.lastIndexOf("! "), head.lastIndexOf("? "));
+  if (sentenceEnd >= maxLen * 0.5) return head.slice(0, sentenceEnd + 1).trim();
+  const space = head.lastIndexOf(" ");
+  return (space > 0 ? head.slice(0, space) : head).replace(/[\s,;:\-–—]+$/, "").trim();
+}
+
 function humanizeSalesText(text, maxLen = 320) {
-  return String(text || "")
-    .replace(/\s*\[(?:Ref|Nr):\s*\d+\]\s*$/i, "")
-    .trim()
-    .slice(0, maxLen);
+  return trimToLimit(String(text || "").replace(/\s*\[(?:Ref|Nr):\s*\d+\]\s*$/i, ""), maxLen);
 }
 
 async function waitHumanDelay(label = "AI") {
@@ -91,6 +123,7 @@ module.exports = {
   SMS_SALES_PATH,
   formatInventoryLine,
   formatInventoryList,
+  trimToLimit,
   humanizeSalesText,
   waitHumanDelay,
   finishSalesReply,

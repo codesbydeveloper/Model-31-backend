@@ -30,12 +30,87 @@ const STRONG_ES_RE =
 const SPANISH_PUNCT_RE = /[¿¡ñÑ]/;
 
 /**
+ * Language names, including how es-US speech recognition mishears "English"
+ * ("inglés", "ingles", "inglish", "énglish").
+ */
+const EN_NAME_RE = /(?:^|[^\p{L}])(english|engl[ií]sh|[eé]nglish|inglish|ingl[eé]s|ingl[eé]sh)(?=$|[^\p{L}])/giu;
+const ES_NAME_RE = /(?:^|[^\p{L}])(spanish|espa[nñ]ol)(?=$|[^\p{L}])/giu;
+
+/** "I don't speak Spanish", "no hablo inglés", "not English" — negation right before the language name. */
+const NEGATION_BEFORE_RE =
+  /(?:^|[^\p{L}])(no|not|don'?t|do\s+not|doesn'?t|can'?t|cannot|never|nunca|tampoco)(?:\s+[\p{L}']+){0,2}\s*$/iu;
+
+function languageMentions(src, re) {
+  const found = { said: false, negated: false };
+  re.lastIndex = 0;
+  let match;
+  while ((match = re.exec(src)) !== null) {
+    const start = match.index + match[0].indexOf(match[1]);
+    const before = src.slice(Math.max(0, start - 30), start);
+    if (NEGATION_BEFORE_RE.test(before)) found.negated = true;
+    else found.said = true;
+  }
+  return found;
+}
+
+/**
+ * Explicit language request on this turn, both ways.
+ * Returns "en" | "es" | null (null = no clear request, keep current language).
+ */
+function detectLanguageRequest(text) {
+  const src = String(text || "").trim();
+  if (!src) return null;
+  const en = languageMentions(src, EN_NAME_RE);
+  const es = languageMentions(src, ES_NAME_RE);
+  if (en.said && !es.said) return "en";
+  if (es.said && !en.said) return "es";
+  if (!en.said && !es.said) {
+    if (es.negated && !en.negated) return "en";
+    if (en.negated && !es.negated) return "es";
+  }
+  return null;
+}
+
+const ENGLISH_REQUEST_FILLER_RE =
+  /(?:^|[^\p{L}])(hola|oye|por\s+favor|please|ok|okay|sure|yes|s[ií]|let'?s|lets|now|only|instead|switch|change|go|continue|do|does|you|i|we|me|can|could|would|will|want|need|prefer|like|talk|speak|speaking|habla|hablas|hablan|hablar|hablemos|hable|podemos|puede|en|in|to|the|a|and|or|mejor|ahora|language|idioma|english|engl[ií]sh|[eé]nglish|inglish|ingl[eé]s|ingl[eé]sh)(?=$|[^\p{L}])/giu;
+
+/** True when the turn is only a request to switch to English (nothing else to answer). */
+function isEnglishLanguageRequest(text) {
+  const src = String(text || "").trim();
+  if (!src || detectLanguageRequest(src) !== "en") return false;
+  const rest = src.replace(ENGLISH_REQUEST_FILLER_RE, " ").replace(/[^\p{L}\p{N}]+/gu, "");
+  return rest.length === 0;
+}
+
+/** Common English words that rarely appear in Spanish speech (names and car models don't count). */
+const EN_FUNCTION_WORDS = new Set([
+  "i", "i'm", "im", "you", "you're", "the", "is", "are", "was", "what", "how", "can", "could",
+  "would", "do", "does", "did", "have", "has", "want", "need", "looking", "about", "for", "with",
+  "this", "that", "it", "it's", "my", "your", "please", "thanks", "thank", "today", "tomorrow",
+  "there", "here", "when", "where", "much", "will", "we", "they", "and", "but", "name", "just",
+]);
+
+/** True when a turn is clearly written/spoken in English (3+ English function words, no Spanish cues). */
+function isClearlyEnglish(text) {
+  const src = String(text || "").trim();
+  if (!src || detectSpanish(src)) return false;
+  const tokens = src.toLowerCase().match(/[a-z']+/g) || [];
+  if (tokens.length < 3) return false;
+  const hits = tokens.filter((t) => EN_FUNCTION_WORDS.has(t)).length;
+  return hits >= 3 && hits / tokens.length >= 0.4;
+}
+
+/**
  * True when the message is clearly Spanish (or asks for Spanish).
  * Single ambiguous words like "no", "si", "auto", "ok" return false.
+ * A request for English ("¿Habla inglés?", "I don't speak Spanish") is never Spanish.
  */
 function detectSpanish(text) {
   const src = String(text || "").trim();
   if (!src) return false;
+  const request = detectLanguageRequest(src);
+  if (request === "en") return false;
+  if (request === "es") return true;
   if (EXPLICIT_ES_RE.test(src)) return true;
   if (SPANISH_PUNCT_RE.test(src) && src.length >= 4) return true;
   if (STRONG_ES_RE.test(src)) return true;
@@ -70,15 +145,28 @@ async function setLeadLanguage(leadId, lang) {
 }
 
 /**
- * Detect Spanish from an incoming SMS, email, or voice turn and persist on the lead.
+ * Detect the language of an incoming SMS, email, or voice turn and persist it on the lead.
+ * Works both ways: an explicit request wins ("let's speak English" / "en español"),
+ * then Spanish cues, then a clearly-English turn switches a saved "es" back to "en".
+ * The saved language is only a starting hint — it never locks the buyer in.
  * Returns the lead's effective language ("en" | "es").
  */
 async function detectAndSaveLeadLanguage(leadId, text) {
+  const request = detectLanguageRequest(text);
+  if (request) {
+    if (leadId) await setLeadLanguage(leadId, request);
+    return request;
+  }
   if (detectSpanish(text) || isSpanishLanguageRequest(text)) {
     if (leadId) await setLeadLanguage(leadId, "es");
     return "es";
   }
-  return getLeadLanguage(leadId);
+  const saved = await getLeadLanguage(leadId);
+  if (saved === "es" && isClearlyEnglish(text)) {
+    if (leadId) await setLeadLanguage(leadId, "en");
+    return "en";
+  }
+  return saved;
 }
 
 /**
@@ -89,7 +177,7 @@ async function detectAndSaveLeadLanguage(leadId, text) {
 function isSpanishLanguageRequest(text) {
   const src = String(text || "").trim();
   if (!src) return false;
-  if (!/(español|espanol|spanish)/iu.test(src)) return false;
+  if (detectLanguageRequest(src) !== "es") return false;
   const rest = src.replace(SPANISH_REQUEST_FILLER_RE, " ").replace(/[^\p{L}\p{N}]+/gu, "");
   return rest.length === 0;
 }
@@ -108,6 +196,9 @@ function spanishCallerTag(lead) {
 module.exports = {
   normalizeLanguage,
   detectSpanish,
+  detectLanguageRequest,
+  isEnglishLanguageRequest,
+  isClearlyEnglish,
   isSpanishLanguageRequest,
   offersSpanishSpeaker,
   getLeadLanguage,

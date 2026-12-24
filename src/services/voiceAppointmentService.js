@@ -155,6 +155,9 @@ function cleanSpokenName(raw) {
   return titleWords(words.join(" "));
 }
 
+const NAME_CORRECTION_RE =
+  /(?:^|[^\p{L}])(sorry|said it wrong|i meant|actually|correction|no,? it'?s|it'?s spelled|spelled|with an? [a-z](?![\p{L}])|my name is|perd[oó]n|me equivoqu[eé]|quise decir|en realidad|se escribe|con (?:una? )?[a-z](?![\p{L}])|me llamo|mi nombre es)/iu;
+
 /** Name said on the call: "My name is Jane Doe", "Me llamo Juan", or a bare answer. */
 function extractSpokenName(text, { expectName = false } = {}) {
   const src = String(text || "").trim();
@@ -268,6 +271,18 @@ function collectBookingInfo(memory, text, timezone) {
     const cand = extractSpokenName(text, { expectName: true });
     if (cand && nameWords(cand).length >= 2) {
       memory.name = cand;
+      changed.name = true;
+    }
+  } else if (NAME_CORRECTION_RE.test(text)) {
+    // "Sorry, it's Carlos Mendez, with a Z" / "No, it's Mendez" / "Perdón, me llamo ..."
+    const cand = extractSpokenName(text);
+    if (cand && cand.toLowerCase() !== memory.name.toLowerCase()) {
+      const current = nameWords(memory.name);
+      const words = nameWords(cand);
+      memory.name =
+        words.length >= 2 || cand.toLowerCase() === current[0].toLowerCase()
+          ? cand
+          : [...current.slice(0, -1), cand].join(" ");
       changed.name = true;
     }
   }

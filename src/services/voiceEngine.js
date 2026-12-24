@@ -35,8 +35,9 @@ const { classifyConfirmation, buyerAgrees } = require("./bookingGuard");
 const {
   getLeadLanguage,
   setLeadLanguage,
-  detectSpanish,
   detectAndSaveLeadLanguage,
+  detectLanguageRequest,
+  isEnglishLanguageRequest,
   isSpanishLanguageRequest,
   offersSpanishSpeaker,
   spanishCallerTag,
@@ -48,7 +49,14 @@ const {
   missedBuyerSmsEs,
 } = require("./voiceSpanish");
 
-const ES_SWITCH_LINE = "¡Perfecto! Con gusto le atiendo en español. ¿En qué le puedo ayudar hoy?";
+// Florida recording disclosure (exact client wording).
+const FL_GREETING_EN =
+  "Hi, thanks for calling—just a quick heads-up that this call is recorded for quality and accuracy. We want to help you pick the best car for you—what are you looking for today?";
+const FL_GREETING_ES =
+  "Hola, gracias por llamar; le aviso que esta llamada se graba por calidad y precisión. Queremos ayudarle a elegir el mejor auto para usted—¿qué está buscando hoy?";
+const GREETING_MAX_WORDS = 60;
+const ES_SWITCH_LINE = FL_GREETING_ES;
+const EN_SWITCH_LINE = "Sure, let's continue in English. How can I help you today?";
 const {
   guardAiReply,
   effectiveQuoteFloor,
@@ -130,50 +138,43 @@ function staffRingPhones(dealer) {
   return phones.filter(Boolean);
 }
 
-function greetingFor(dealerName, context = {}, lang = "en") {
-  const name = String(dealerName || "the dealership").trim() || "the dealership";
-  const vehicle = String(context?.vehicle || "").trim();
-  const firstName = String(context?.firstName || "").trim();
-
-  if (lang === "es") {
-    const hi = firstName
-      ? `¡Gracias por llamar a ${name}, ${firstName}!`
-      : `¡Gracias por llamar a ${name}!`;
-    if (vehicle) {
-      return `${hi} Soy el asistente virtual y esta llamada puede ser grabada. ¿Llama por el ${vehicle}?`;
-    }
-    return `${hi} Soy el asistente virtual y esta llamada puede ser grabada. ¿En qué le puedo ayudar hoy?`;
-  }
-
-  let base;
-  if (vehicle) {
-    const channel = String(context?.lastChannel || "").toLowerCase();
-    const how =
-      channel === "email"
-        ? "you emailed us about"
-        : channel === "sms"
-          ? "you texted us about"
-          : "you asked us about";
-    const hi = firstName ? `Thanks for calling ${name}, ${firstName}!` : `Thanks for calling ${name}!`;
-    base = `${hi} This call may be recorded. Are you calling about the ${vehicle} ${how}?`;
-  } else {
-    base = `Thanks for calling ${name}! I'm the virtual assistant, and this call may be recorded. How can I help you?`;
-  }
-  return `${base} Para español, diga español o presione dos.`;
+function greetingFor(_dealerName, _context = {}, lang = "en") {
+  if (lang === "es") return `${FL_GREETING_ES} For English, press one or say English.`;
+  return `${FL_GREETING_EN} Para español, oprima 2 o diga español.`;
 }
 
-function speakForPhone(text, { maxSentences = 2, maxWords = 38 } = {}) {
-  let next = sanitizeVoiceOutput(text);
-  const sentences = next.split(/(?<=[.!?])\s+/).filter(Boolean);
-  if (maxSentences > 0) {
-    next = sentences.slice(0, maxSentences).join(" ").trim();
+// Spoken-number and price-lead-in words that must never end a cut-off line ("cuarenta y dos mil" ≠ $42,500).
+const NUMBER_TAIL_RE =
+  /^(?:\$?[\d,.]+k?|and|y|e|of|de|del|at|por|en|is|es|un|una|cuesta|dollars?|d[oó]lares|thousand|hundred|mil|mill[oó]n|millones|cien(?:to)?s?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|dieci\p{L}*|veinti?\p{L}*|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|doscient\p{L}*|trescient\p{L}*|cuatrocient\p{L}*|quinient\p{L}*|seiscient\p{L}*|setecient\p{L}*|ochocient\p{L}*|novecient\p{L}*)$/iu;
+
+function wordsOf(text) {
+  return String(text || "").split(/\s+/).filter(Boolean);
+}
+
+function speakForPhone(text, { maxSentences = 2, maxWords = 38, maxChars = 280 } = {}) {
+  const clean = sanitizeVoiceOutput(text);
+  let sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
+  if (maxSentences > 0) sentences = sentences.slice(0, maxSentences);
+  const fits = (s) =>
+    (!(maxWords > 0) || wordsOf(s).length <= maxWords) && (!(maxChars > 0) || s.length <= maxChars);
+
+  // Keep whole sentences only: never cut a sentence (or a price) in half when there's a shorter option.
+  let next = "";
+  for (const sentence of sentences) {
+    const candidate = next ? `${next} ${sentence}` : sentence;
+    if (!fits(candidate)) break;
+    next = candidate;
   }
-  const words = next.split(/\s+/).filter(Boolean);
-  if (maxWords > 0 && words.length > maxWords) {
-    next = `${words.slice(0, maxWords).join(" ").replace(/[,;:\-]+$/, "")}.`;
+  if (next) return next.trim();
+
+  // The first sentence alone is too long: cut words, then drop any dangling number / price lead-in.
+  let words = wordsOf(sentences[0] || clean);
+  if (maxWords > 0) words = words.slice(0, maxWords);
+  while (maxChars > 0 && words.length && words.join(" ").length > maxChars - 1) words.pop();
+  while (words.length > 1 && NUMBER_TAIL_RE.test(words[words.length - 1].replace(/[,;:.!?¿¡\-]+$/u, ""))) {
+    words.pop();
   }
-  if (next.length > 280) next = next.slice(0, 277).trim();
-  return next;
+  return `${words.join(" ").replace(/[,;:\-]+$/, "")}.`;
 }
 
 function buyerAskedPrices(text) {
@@ -564,55 +565,20 @@ async function spokenReply(dealer, leadId, text) {
   return hardenSpokenReply(dealer, found.lead, text, reply, top, lang);
 }
 
-async function loadCallerContext(leadId) {
-  if (!leadId) return { firstName: "", vehicle: "", lastChannel: "" };
-  try {
-    const [leadRows] = await pool.query(
-      `SELECT customer_name, vehicle,
-              CASE WHEN pinned_vehicle_at >= UTC_TIMESTAMP() - INTERVAL 48 HOUR THEN pinned_vehicle_label ELSE NULL END AS pinned_label
-       FROM leads
-       WHERE id = ?
-       LIMIT 1`,
-      [leadId]
-    );
-    const leadRow = leadRows[0];
-    if (!leadRow) return { firstName: "", vehicle: "", lastChannel: "" };
-    const vehicle = String(leadRow.pinned_label || leadRow.vehicle || "").trim();
-    const firstName = namedBuyer({ customerName: leadRow.customer_name });
-    const [msgRows] = await pool.query(
-      `SELECT channel
-       FROM conversation_messages
-       WHERE lead_id = ?
-         AND (channel IS NULL OR channel <> 'voice')
-       ORDER BY created_at DESC
-       LIMIT 5`,
-      [leadId]
-    );
-    let lastChannel = "";
-    if (msgRows.length) {
-      const ch = String(msgRows[0].channel || "").trim().toLowerCase();
-      lastChannel = ch === "email" ? "email" : "sms";
-    }
-    return { firstName, vehicle, lastChannel };
-  } catch (err) {
-    console.error("[VOICE] caller context load failed:", err.message);
-    return { firstName: "", vehicle: "", lastChannel: "" };
-  }
-}
-
 async function greetAi(call, dealer) {
-  const [context, lang] = await Promise.all([
-    loadCallerContext(call.lead_id),
-    getLeadLanguage(call.lead_id),
-  ]);
-  const greeting = speakForPhone(greetingFor(dealer.name, context, lang), { maxSentences: 0 });
+  const lang = await getLeadLanguage(call.lead_id);
+  const greeting = speakForPhone(greetingFor(dealer.name, {}, lang), {
+    maxSentences: 0,
+    maxWords: GREETING_MAX_WORDS,
+    maxChars: 0,
+  });
   await markCall(call.id, { status: "ai_active" });
   await saveTurn(call.lead_id, "AI", greeting);
   return {
     callId: call.id,
     leadId: call.lead_id,
     dealershipId: dealer.id,
-    ...actionSayListen(greeting, { language: lang, acceptDigits: lang !== "es" }),
+    ...actionSayListen(greeting, { language: lang, acceptDigits: true }),
   };
 }
 
@@ -960,15 +926,19 @@ async function hangUp(callId, say = HANGUP_LINE) {
   };
 }
 
-/** Every spoken / listening reply follows the lead's saved language (Twilio Gather + Say es-US / en-US). */
+/** Every spoken / listening reply follows the language saved on this turn (Twilio Gather + Say es-US / en-US). */
 async function handleTurn(callId, text, options = {}) {
+  const startedAt = Date.now();
   const result = await runTurn(callId, text, options);
-  if (result?.leadId && result.language !== "es") {
-    if ((await getLeadLanguage(result.leadId)) === "es") {
-      result.language = "es";
-      if (result.action === "say_listen") result.acceptDigits = false;
-    }
+  if (result?.leadId && (result.action === "say_listen" || result.action === "hangup")) {
+    result.language = (await getLeadLanguage(result.leadId)) === "es" ? "es" : "en";
   }
+  if (result?.action === "say_listen") result.acceptDigits = true;
+  const elapsedMs = Date.now() - startedAt;
+  if (result && typeof result === "object") result.turnMs = elapsedMs;
+  console.log(
+    `[VOICE] turn call=${callId} ${elapsedMs}ms lang=${result?.language || "en"} action=${result?.action || ""}`
+  );
   return result;
 }
 
@@ -985,32 +955,42 @@ async function runTurn(callId, text, { digits = "" } = {}) {
   const dtmf = String(digits || "").trim();
   const spoken = String(text || "").trim();
 
-  // Keypad "2" from the bilingual greeting switches immediately to Spanish
-  if (dtmf === "2" || (!dtmf && spoken === "2")) {
-    await setLeadLanguage(call.lead_id, "es");
-    await saveTurn(call.lead_id, "CUSTOMER", "2");
-    await saveTurn(call.lead_id, "AI", ES_SWITCH_LINE);
+  // Keypad works in both languages, on any turn: 1 = English, 2 = Spanish.
+  const key = dtmf || (/^[12]$/.test(spoken) ? spoken : "");
+  if (key === "1" || key === "2") {
+    const switchTo = key === "2" ? "es" : "en";
+    const line = switchTo === "es" ? ES_SWITCH_LINE : EN_SWITCH_LINE;
+    await setLeadLanguage(call.lead_id, switchTo);
+    await saveTurn(call.lead_id, "CUSTOMER", key);
+    await saveTurn(call.lead_id, "AI", line);
     return {
       callId,
       leadId: call.lead_id,
       dealershipId: call.dealership_id,
-      ...actionSayListen(ES_SWITCH_LINE, { language: "es" }),
+      ...actionSayListen(line, { language: switchTo, acceptDigits: true }),
     };
   }
 
   if (spoken) await saveTurn(call.lead_id, "CUSTOMER", spoken);
 
-  // Mid-call auto-switch: caller asks for Spanish or speaks Spanish.
+  // The saved language is only a hint: every turn can switch it, both ways.
   // Asking for a "Spanish speaker" means the AI talks Spanish — never a transfer.
-  if (spoken && (detectSpanish(spoken) || isSpanishLanguageRequest(spoken))) {
-    await setLeadLanguage(call.lead_id, "es");
-    if (isSpanishLanguageRequest(spoken)) {
-      await saveTurn(call.lead_id, "AI", ES_SWITCH_LINE);
+  if (spoken) {
+    const request = detectLanguageRequest(spoken);
+    await detectAndSaveLeadLanguage(call.lead_id, spoken);
+    const switchLine =
+      request === "en" && isEnglishLanguageRequest(spoken)
+        ? EN_SWITCH_LINE
+        : request === "es" && isSpanishLanguageRequest(spoken)
+          ? ES_SWITCH_LINE
+          : "";
+    if (switchLine) {
+      await saveTurn(call.lead_id, "AI", switchLine);
       return {
         callId,
         leadId: call.lead_id,
         dealershipId: call.dealership_id,
-        ...actionSayListen(ES_SWITCH_LINE, { language: "es" }),
+        ...actionSayListen(switchLine, { language: request, acceptDigits: true }),
       };
     }
   }

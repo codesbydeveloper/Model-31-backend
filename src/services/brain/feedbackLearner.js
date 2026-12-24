@@ -24,6 +24,14 @@ const SIGNAL_PATTERNS = {
     /\b(otd|out[\s-]?the[\s-]?door|best\s+(price|number)|bottom\s+line|firm\s+(price|number|otd)|invoice|holdback|lowest\s+you\s+can\s+go)\b/i,
 };
 
+// "I don't have a trade-in" / "no trade-in" is the opposite of a trade-in signal.
+const NEGATED_TRADE_IN_RE =
+  /\b(?:no|don['’]?t\s+have|do\s+not\s+have|won['’]?t\s+have|without|not\s+(?:doing|bringing|trading))\s+(?:a\s+|any\s+|my\s+)?(?:\w+\s+)?trade[\s-]?(?:in)?s?\b/gi;
+
+function withoutNegatedTradeIn(text) {
+  return String(text || "").replace(NEGATED_TRADE_IN_RE, " ");
+}
+
 const THIRTY_ONE_DAYS_MS = 31 * 24 * 60 * 60 * 1000;
 const MIN_LEADS_FOR_CALIBRATION = 30;
 const MIN_SIGNAL_LEADS = 5;
@@ -43,7 +51,7 @@ function detectSignals({
   buyerPath = "",
   appointmentBooked = false,
 } = {}) {
-  const corpus = String(text || "");
+  const corpus = withoutNegatedTradeIn(text);
   const found = new Set();
 
   for (const [name, pat] of Object.entries(SIGNAL_PATTERNS)) {
@@ -353,6 +361,7 @@ module.exports = {
   SIGNAL_NAMES,
   SIGNAL_PATTERNS,
   detectSignals,
+  withoutNegatedTradeIn,
   getDealerWeights,
   recordSignalTally,
   recordSoldWinTallies,

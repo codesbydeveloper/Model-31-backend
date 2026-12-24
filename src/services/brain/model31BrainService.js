@@ -7,7 +7,7 @@
  */
 const pool = require("../../config/database");
 const Lead = require("../../models/Lead");
-const { SMS_SALES_PATH } = require("../../utils/aiSalesTalk");
+const { SMS_SALES_PATH, trimToLimit } = require("../../utils/aiSalesTalk");
 const { salesPromptBlock } = require("../smsSalesFlow");
 const { matchInventory } = require("./inventoryMatchService");
 const { detectAndSaveLeadLanguage } = require("../languageService");
@@ -608,7 +608,7 @@ async function processConversationalTurn({
   });
 
   const replyCap = Math.max(120, Number(maxReplyLen) || 320);
-  let generated = llm.ok ? llm.content.slice(0, replyCap) : "";
+  let generated = llm.ok ? trimToLimit(llm.content, replyCap) : "";
   let usedFallback = false;
   if (!generated) {
     generated = fallback;
