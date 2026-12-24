@@ -22,7 +22,7 @@ const SHORT_NO_RE = /^(no|nope|nah|para\s+nada)[.!?]*$/iu;
 
 /** Spanish "booked" claims (no trailing \b: accented endings are non-word chars). */
 const ES_BOOKED_CLAIM_RE =
-  /(?:^|[^\p{L}])((su|tu) (cita|visita|prueba de manejo) (ya )?(est[aá]|qued[oó]|fue) (confirmad[ao]|agendad[ao]|reservad[ao]|programad[ao]|apartad[ao]|list[ao])|(le|te) (he |hemos )?(agend[eé]|agendamos|reserv[eé]|reservamos|confirm[eé]|confirmamos|apart[eé]|apartamos)|ya (est[aá]|qued[oó]) (agendad[ao]|reservad[ao]|confirmad[ao]))/iu;
+  /(?:^|[^\p{L}])((su|tu) (cita|visita|prueba de manejo) (ya )?(est[aá]|qued[oó]|fue) (confirmad[ao]|agendad[ao]|reservad[ao]|programad[ao]|apartad[ao]|list[ao])|(le|te) (he |hemos )?(agend[eé]|agendamos|reserv[eé]|reservamos|confirm[eé]|confirmamos|apart[eé]|apartamos)|ya (est[aá]|qued[oó]) (agendad[ao]|reservad[ao]|confirmad[ao])|(l[oae]s?|te) (espero|esperamos|estaremos esperando)|nos vemos (ma[nñ]ana|hoy|el|este|entonces|pronto)|(lo|la|le) tengo (anotad[ao]|apuntad[ao]|agendad[ao])|qued[oó] (agendad[ao]|reservad[ao]|confirmad[ao]|apartad[ao])|(est[aá]|queda) (agendad[ao]|reservad[ao]|confirmad[ao]|apartad[ao]) para (ti|usted)|(tu|su) cita (para|del?|el) [^.?!]{0,40}(est[aá]|queda|qued[oó]) (confirmad|agendad|reservad|apartad)[ao]|(podemos|puedo) confirmar (tu|su) cita(?![^.]*\?))/iu;
 
 function claimsBooked(text) {
   const src = String(text || "").replace(/[’‘ʼ]/g, "'");

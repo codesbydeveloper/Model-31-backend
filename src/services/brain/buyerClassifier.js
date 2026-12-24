@@ -28,6 +28,14 @@ const MEDIUM_SIGNALS = [
   /\b(trade[\s-]?in|what\s+can\s+you\s+give\s+me\s+for)\b/i,
 ];
 
+// The floor (best OTD) is only ever quoted to a buyer who asked for it or works through a broker.
+const BEST_PRICE_ASK_RE =
+  /(out[\s-]?the[\s-]?door|\botd\b|bottom[\s-]?line|best (?:price|number|deal|you can do|you can go)|lowest (?:price|number|you can (?:go|do))|how low can you go|firm (?:price|number|otd)|final price|caredge|car\s+edge|broker|my\s+negotiator|advocate|concierge|precio final|mejor precio|precio m[aá]s bajo|lo m[aá]s (?:bajo|que puede bajar)|lo menos que|[uú]ltimo precio|cu[aá]nto es lo menos)/i;
+
+function asksForBestPrice(text) {
+  return BEST_PRICE_ASK_RE.test(String(text || ""));
+}
+
 function normalizeBuyerPath(value) {
   const raw = String(value || "")
     .trim()
@@ -130,6 +138,8 @@ module.exports = {
   ADVOCATE_CONFIDENCE_THRESHOLD,
   STRONG_SIGNALS,
   MEDIUM_SIGNALS,
+  BEST_PRICE_ASK_RE,
+  asksForBestPrice,
   normalizeBuyerPath,
   classifyBuyer,
 };

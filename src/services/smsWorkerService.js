@@ -202,10 +202,20 @@ async function guardSmsBookingClaim(leadId, text, timezone) {
   const Lead = require("../models/Lead");
   const { isRealName } = require("./voiceAppointmentService");
   const { extractRequestedSlot } = require("./smsSalesFlow");
+  const { loadDealerHours } = require("./dealerHours");
   const lead = await Lead.findById(leadId);
-  const slot = extractRequestedSlot(text, timezone || "America/New_York");
+  const { hours } = await loadDealerHours(lead?.dealershipId);
+  const slot = extractRequestedSlot(text, timezone || "America/New_York", hours);
   const when = slot?.withinHours ? slot.label : "that time";
   console.log(`[SMS] Booking guard blocked a false "booked" reply for ${leadId}.`);
+  const { ES_BOOKED_CLAIM_RE } = require("./bookingGuard");
+  if (ES_BOOKED_CLAIM_RE.test(String(text || "").replace(/[’‘ʼ]/g, "'"))) {
+    const cuando = slot?.withinHours && slot.labelEs ? slot.labelEs : "esa hora";
+    if (!isRealName(lead?.customerName)) {
+      return `¡Perfecto! Antes de apartar ${cuando}, ¿me comparte su nombre completo?`;
+    }
+    return `Para confirmar, ¿le queda bien ${cuando}? Responda SÍ y se la aparto.`;
+  }
   if (!isRealName(lead?.customerName)) {
     return `Great! Before I lock in ${when}, can I get your full name?`;
   }

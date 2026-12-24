@@ -105,6 +105,32 @@ function isClearlyEnglish(text) {
  * Single ambiguous words like "no", "si", "auto", "ok" return false.
  * A request for English ("¿Habla inglés?", "I don't speak Spanish") is never Spanish.
  */
+/** English words that never occur in Spanish speech (used to spot "You bet, sí señor, that's my cell"). */
+const EN_ONLY_WORDS = new Set([
+  ...EN_FUNCTION_WORDS, "that's", "i'll", "i've", "don't", "can't", "won't", "let's", "of", "on", "at",
+  "to", "in", "bet", "cell", "number", "yeah", "yes", "okay", "see", "put", "down", "be", "get", "give",
+]);
+EN_ONLY_WORDS.delete("me");
+
+const ES_WORDS = new Set([
+  "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "que", "en", "es", "y", "por",
+  "para", "con", "sí", "si", "señor", "señora", "mi", "su", "yo", "usted", "me", "te", "lo", "le", "se",
+  "al", "pero", "muy", "más", "mas", "este", "esta", "eso", "esa", "hay", "ya", "bien", "qué", "que",
+  "cómo", "cuándo", "dónde", "tiene", "tienen", "quiero", "tengo", "puedo", "gracias", "hola", "oye",
+  "dale", "claro", "bueno", "mira", "pues", "ahora", "nada", "todo", "también", "porque", "está", "estoy",
+]);
+
+/**
+ * A short Spanish phrase inside an English sentence ("You bet, sí señor, that's my cell number")
+ * is still an English turn: English-only words outnumber the Spanish ones.
+ */
+function isMostlyEnglish(src) {
+  const tokens = String(src || "").toLowerCase().replace(/[’‘]/g, "'").match(/[\p{L}']+/gu) || [];
+  const en = tokens.filter((t) => EN_ONLY_WORDS.has(t)).length;
+  const es = tokens.filter((t) => ES_WORDS.has(t) || STRONG_ES_RE.test(` ${t} `)).length;
+  return en >= 3 && en > es;
+}
+
 function detectSpanish(text) {
   const src = String(text || "").trim();
   if (!src) return false;
@@ -112,6 +138,7 @@ function detectSpanish(text) {
   if (request === "en") return false;
   if (request === "es") return true;
   if (EXPLICIT_ES_RE.test(src)) return true;
+  if (isMostlyEnglish(src)) return false;
   if (SPANISH_PUNCT_RE.test(src) && src.length >= 4) return true;
   if (STRONG_ES_RE.test(src)) return true;
   return false;

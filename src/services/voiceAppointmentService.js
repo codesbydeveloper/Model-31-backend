@@ -18,8 +18,18 @@ const {
   extractRequestedSlot,
   findHost,
   listOpenSlots,
+  normalizeSpokenTime,
+  spanishLabelForSlot,
 } = require("./smsSalesFlow");
+const { hoursFromDealer } = require("./dealerHours");
 const { detectAndSaveLeadLanguage } = require("./languageService");
+
+/** Slot label in the caller's language ("Thursday at 10:00 AM" / "el jueves a las diez de la mañana"). */
+function slotSay(slot, lang = "en") {
+  if (!slot) return "";
+  if (lang !== "es") return slot.label;
+  return slot.labelEs || spanishLabelForSlot(slot) || slot.label;
+}
 
 const CANCEL_RE =
   /(?:^|[^\p{L}])(cancel|never ?mind|forget it|change my mind|stop booking|don'?t book|cancela|cancelar|olv[ií]dalo|no\s+agend)(?=$|[^\p{L}])/iu;
@@ -43,6 +53,8 @@ const NAME_STOP_WORDS = new Set([
   "agendar", "reservar", "prueba", "manejo", "si", "sí", "dale", "claro",
   "gracias", "hola", "nombre", "apellido", "completo", "bueno", "perfecto",
   "vale", "listo", "me", "llamo", "soy",
+  "actually", "really", "real", "sorry", "but", "with", "wait", "oops", "um", "uh", "oh",
+  "spelled", "realidad", "perdón", "perdon",
 ]);
 
 function wantsAppointment(text) {
@@ -52,7 +64,7 @@ function wantsAppointment(text) {
     /\b(appointment|test drive|come in|visit|book|schedule)\b/.test(blob) ||
     /(?:^|[^\p{L}])(cita|prueba\s+de\s+manejo|visitar|agendar|reservar|venir)(?=$|[^\p{L}])/iu.test(blob) ||
     (DAY_WORD_RE.test(blob) &&
-      /\b\d{1,2}(?::\d{2})?\s*(a\.?m\.?|p\.?m\.?)?\b/.test(blob))
+      /\b\d{1,2}(?::\d{2})?\s*(a\.?m\.?|p\.?m\.?)?\b/.test(normalizeSpokenTime(blob)))
   );
 }
 
@@ -95,6 +107,7 @@ function parseBookingMemory(raw, fromNumber = "") {
         time: String(parsed.slot.time),
         label: String(parsed.slot.label || `${parsed.slot.date} ${parsed.slot.time}`),
       };
+      if (parsed.slot.labelEs) memory.slot.labelEs = String(parsed.slot.labelEs);
     }
     if (typeof parsed.dayWord === "string") memory.dayWord = parsed.dayWord.trim().toLowerCase();
     if (parsed.awaiting === "lastName" || parsed.awaiting === "phoneConfirm") {
@@ -156,18 +169,40 @@ function cleanSpokenName(raw) {
 }
 
 const NAME_CORRECTION_RE =
-  /(?:^|[^\p{L}])(sorry|said it wrong|i meant|actually|correction|no,? it'?s|it'?s spelled|spelled|with an? [a-z](?![\p{L}])|my name is|perd[oó]n|me equivoqu[eé]|quise decir|en realidad|se escribe|con (?:una? )?[a-z](?![\p{L}])|me llamo|mi nombre es)/iu;
+  /(?:^|[^\p{L}])(sorry|said it wrong|i meant|actually|correction|no,? it'?s|it'?s spelled|spelled|with an? [a-z](?![\p{L}])|my (?:real |actual )?name is|real name|perd[oó]n|me equivoqu[eé]|quise decir|en realidad|se escribe|con (?:una? )?[a-z](?![\p{L}])|me llamo|mi nombre es|mi nombre real)/iu;
+
+/** "with a Z" / "con Z" spelling hint from a name correction, echoed back to the caller. */
+function spellingHint(text, lang = "en") {
+  const src = String(text || "");
+  const en = src.match(/(?:^|[^\p{L}])with (an?) ([a-z])(?![\p{L}])/iu);
+  if (en) return lang === "es" ? `con ${en[2].toUpperCase()}` : `with ${en[1].toLowerCase()} ${en[2].toUpperCase()}`;
+  const es = src.match(/(?:^|[^\p{L}])con (?:una? )?([a-z])(?![\p{L}])/iu);
+  if (es) return lang === "es" ? `con ${es[1].toUpperCase()}` : `with a ${es[1].toUpperCase()}`;
+  return "";
+}
 
 /** Name said on the call: "My name is Jane Doe", "Me llamo Juan", or a bare answer. */
 function extractSpokenName(text, { expectName = false } = {}) {
   const src = String(text || "").trim();
   if (!src) return "";
+  // A correction wins over the name it corrects ("Mickey Mouse, but it's actually Carlos Mendez").
+  const corrected = src.match(
+    /(?:^|[^\p{L}])(?:(?:it'?s|it is|name is|name'?s)\s+actually|actually,?\s+(?:it'?s|it is|i'?m|i am|my name is)|my (?:real|actual) name is|real name'?s|en realidad (?:me llamo|soy|es)|mi nombre real es)\s+([\p{L}][\p{L}' -]{1,40})/iu
+  );
+  if (corrected) {
+    const cleaned = cleanSpokenName(corrected[1]);
+    if (cleaned) return cleaned;
+  }
   const named = src.match(
     /(?:^|[^\p{L}])(?:my name is|name'?s|it'?s|this is|call me|i'?m|i am|me llamo|mi nombre es|soy)\s+([\p{L}][\p{L}' -]{1,40})/iu
   );
   if (named) {
     const firstWord = String(named[1] || "").trim().split(/\s+/)[0].toLowerCase();
-    if (!["looking", "interested", "calling", "want", "trying", "about", "here", "going", "busco"].includes(firstWord)) {
+    if (![
+      "looking", "interested", "calling", "want", "trying", "about", "here", "going", "busco",
+      "driving", "heading", "coming", "on", "just", "still", "not", "free", "available", "busy",
+      "ready", "good", "fine", "sure", "at", "in", "with", "outside", "almost", "leaving", "off",
+    ].includes(firstWord)) {
       const cleaned = cleanSpokenName(named[1]);
       if (cleaned) return cleaned;
     }
@@ -213,17 +248,19 @@ function dayPhrase(dayWord, lang = "en") {
  * Pull name / phone / slot out of one caller utterance into memory, and
  * interpret answers to the pending last-name / phone-confirm questions.
  */
-function collectBookingInfo(memory, text, timezone) {
-  const changed = { name: false, phone: false, slot: false, day: false, confirm: false, confirmNo: false };
+function collectBookingInfo(memory, text, timezone, hours = null) {
+  const changed = {
+    name: false, nameCorrected: false, phone: false, slot: false, day: false, confirm: false, confirmNo: false,
+  };
   const phoneBefore = memory.phone || "";
 
   let slotRaw = null;
   if (memory.dayWord && !detectDayWord(text)) {
-    slotRaw = extractRequestedSlot(`${memory.dayWord} ${text}`, timezone);
+    slotRaw = extractRequestedSlot(`${memory.dayWord} ${text}`, timezone, hours);
   }
-  if (!slotRaw) slotRaw = extractRequestedSlot(text, timezone);
+  if (!slotRaw) slotRaw = extractRequestedSlot(text, timezone, hours);
   if (slotRaw && slotRaw.withinHours) {
-    const next = { date: slotRaw.date, time: slotRaw.time, label: slotRaw.label };
+    const next = { date: slotRaw.date, time: slotRaw.time, label: slotRaw.label, labelEs: slotRaw.labelEs };
     if (!memory.slot || memory.slot.label !== next.label) {
       memory.slot = next;
       changed.slot = true;
@@ -266,6 +303,7 @@ function collectBookingInfo(memory, text, timezone) {
     if (name) {
       memory.name = name;
       changed.name = true;
+      if (NAME_CORRECTION_RE.test(text) && nameWords(name).length >= 2) changed.nameCorrected = true;
     }
   } else if (nameWords(memory.name).length === 1) {
     const cand = extractSpokenName(text, { expectName: true });
@@ -285,9 +323,12 @@ function collectBookingInfo(memory, text, timezone) {
           : [...current.slice(0, -1), cand].join(" ");
       changed.name = true;
     }
+    if (cand) changed.nameCorrected = true;
   }
 
-  if (memory.awaiting === "phoneConfirm" && !changed.confirm) {
+  // "Actually, it's Carlos Mendez" fixes the name — it is not a "no" to the number read-back.
+  const aboutNumber = /(?:^|[^\p{L}])(number|phone|cell|n[uú]mero|tel[eé]fono|celular)(?=$|[^\p{L}])/iu.test(String(text || ""));
+  if (memory.awaiting === "phoneConfirm" && !changed.confirm && !(changed.nameCorrected && !spokenPhone && !aboutNumber)) {
     const decision = classifyConfirmation(text);
     if (decision === "no") {
       memory.awaiting = null;
@@ -316,7 +357,7 @@ function phoneReadbackLine(memory, lang = "en") {
   const who = first ? `, ${first}` : "";
   const number = formatSpokenPhone(memory.phone);
   if (lang === "es") {
-    return `${memory.slot.label}${who}. ¿El ${number} es el mejor número para usted?`;
+    return `Perfecto${who}, ${slotSay(memory.slot, "es")}. ¿El ${number} es el mejor número para usted?`;
   }
   return `${memory.slot.label}${who}. Is ${number} the best number for you?`;
 }
@@ -329,12 +370,34 @@ function phoneReadbackLine(memory, lang = "en") {
  * Booking is only created once slot + stated full name + confirmed phone exist.
  */
 async function maybeBookVoiceAppointment(dealer, call, text) {
+  const ctx = { ack: "" };
+  const result = await bookingTurn(dealer, call, text, ctx);
+  if (result?.say && ctx.ack && !result.say.includes(ctx.name)) {
+    result.say = `${ctx.ack} ${result.say}`;
+  } else if (result && !result.say && ctx.ack) {
+    result.say = `${ctx.ack} ${ctx.es ? "¿En qué más le ayudo?" : "What else can I help with?"}`;
+  }
+  return result;
+}
+
+/** "Got it, Carlos Mendez with a Z." — the corrected name, said back in full. */
+function nameAckLine(name, text, lang = "en") {
+  const hint = spellingHint(text, lang);
+  return lang === "es"
+    ? `Entendido, ${name}${hint ? ` ${hint}` : ""}.`
+    : `Got it, ${name}${hint ? ` ${hint}` : ""}.`;
+}
+
+async function bookingTurn(dealer, call, text, ctx) {
   if (!dealer?.id || !call?.lead_id) return null;
   const stage = String(call.booking_stage || "");
   const timezone0 = dealer.timezone || "America/New_York";
+  const hours = hoursFromDealer(dealer);
   const acceptsOffer =
     stage === "offered" &&
-    (buyerAgrees(text) || Boolean(extractRequestedSlot(text, timezone0)));
+    (buyerAgrees(text) ||
+      Boolean(extractRequestedSlot(text, timezone0, hours)) ||
+      Boolean(extractSpokenName(text)));
   const inBooking = stage === "collecting" || acceptsOffer;
   if (!inBooking && !wantsAppointment(text)) return null;
 
@@ -379,26 +442,32 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
     };
   }
 
-  const { changed, slotRaw } = collectBookingInfo(memory, text, timezone);
+  const { changed, slotRaw } = collectBookingInfo(memory, text, timezone, hours);
   const collectedNew =
     changed.name || changed.phone || changed.slot || changed.day || changed.confirm;
 
   if (changed.name) await saveLeadName(lead, memory.name);
+  if (changed.nameCorrected && memory.name) {
+    ctx.ack = nameAckLine(memory.name, text, lang);
+    ctx.name = memory.name;
+    ctx.es = es;
+  }
 
   if (slotRaw && !slotRaw.withinHours) {
     memory.asked.slot = true;
+    const { describeHours } = require("./dealerHours");
     return {
       booked: false,
       say: es
-        ? `${slotRaw.label} está fuera del horario. ¿Qué otra hora le funciona?`
-        : `${slotRaw.label} is outside store hours. What other time works?`,
+        ? `${slotSay(slotRaw, "es")} estamos cerrados; nuestro horario es ${describeHours(hours, "es")}. ¿Qué otra hora le funciona?`
+        : `${slotRaw.label} is outside our hours (${describeHours(hours)}). What other time works?`,
       memory,
       stage: "collecting",
     };
   }
 
   if (memory.slot && (await Appointment.slotTaken(dealer.id, memory.slot.date, memory.slot.time))) {
-    const takenLabel = memory.slot.label;
+    const takenLabel = slotSay(memory.slot, lang);
     const dayNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
     memory.dayWord = dayNames[new Date(`${memory.slot.date}T12:00:00Z`).getUTCDay()] || "";
     memory.slot = null;
@@ -429,10 +498,10 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
         stage: "collecting",
       };
     }
-    const openSlots = await listOpenSlots(dealer.id, timezone, 3);
+    const openSlots = await listOpenSlots(dealer.id, timezone, 3, hours);
     const hint = openSlots[0]?.label
       ? es
-        ? ` Una hora libre es ${openSlots[0].label}.`
+        ? ` Tengo libre ${slotSay(openSlots[0], "es")}.`
         : ` One open time is ${openSlots[0].label}.`
       : "";
     const thanks = memory.name
@@ -460,7 +529,7 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
     return {
       booked: false,
       say: es
-        ? `Perfecto, ${memory.slot.label}. ¿Cuál es su nombre completo?`
+        ? `Perfecto, ${slotSay(memory.slot, "es")}. ¿Cuál es su nombre completo?`
         : `Perfect, ${memory.slot.label}. What's your full name?`,
       memory,
       stage: "collecting",
@@ -590,7 +659,7 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
   return {
     booked: true,
     say: es
-      ? `¡Listo${who}! Quedó agendada su cita para ${memory.slot.label}. Lo esperamos. Adiós.`
+      ? `¡Listo${who}! Quedó agendada su cita para ${slotSay(memory.slot, "es")}. Lo esperamos. Adiós.`
       : `You're all set for ${memory.slot.label}${who}! See you then.`,
     memory,
     stage: "booked",
@@ -598,19 +667,20 @@ async function maybeBookVoiceAppointment(dealer, call, text) {
 }
 
 const PROPOSAL_RE =
-  /\b(how about|would|does|do you want|want to|can you|could you|works? for you|come in|stop by|swing by|visit|test drive|see you)\b/i;
-const HOURS_TALK_RE = /\b(open|close[sd]?|hours)\b/i;
+  /\b(how about|would|does|do you want|want to|can you|could you|works? for you|come in|stop by|swing by|visit|test drive|see you)\b|(?:^|[^\p{L}])(le funciona|le queda|le parece|qu[eé] tal|quiere venir|puede venir|podr[ií]a venir|venga|pasar(?:se)?|visitarnos|prueba de manejo|manejarl[ao])(?=$|[^\p{L}])/iu;
+const HOURS_TALK_RE =
+  /\b(open|close[sd]?|hours)\b|(?:^|[^\p{L}])(abrimos|abren|cerramos|cierran|abiertos?|cerrados?|horario)(?=$|[^\p{L}])/iu;
 
 /** A time the AI itself proposed ("How about tomorrow at 10 AM for a test drive?"). */
-function proposedSlot(reply, timezone) {
+function proposedSlot(reply, timezone, hours = null) {
   const src = String(reply || "");
   if (!DAY_WORD_RE.test(src) || !PROPOSAL_RE.test(src) || HOURS_TALK_RE.test(src)) return null;
-  const slot = extractRequestedSlot(src, timezone);
+  const slot = extractRequestedSlot(src, timezone, hours);
   return slot && slot.withinHours ? slot : null;
 }
 
-function anySlotIn(reply, timezone) {
-  const slot = extractRequestedSlot(String(reply || ""), timezone);
+function anySlotIn(reply, timezone, hours = null) {
+  const slot = extractRequestedSlot(String(reply || ""), timezone, hours);
   return slot && slot.withinHours && DAY_WORD_RE.test(String(reply || "")) ? slot : null;
 }
 
@@ -625,13 +695,14 @@ function anySlotIn(reply, timezone) {
 async function guardVoiceReply(dealer, call, reply) {
   if (!dealer?.id || !call?.lead_id) return null;
   const timezone = dealer.timezone || "America/New_York";
+  const hours = hoursFromDealer(dealer);
   const lang = await detectAndSaveLeadLanguage(call.lead_id, "");
   const es = lang === "es";
   const memory = parseBookingMemory(call.booking_memory, call.from_number || "");
 
   if (claimsBooked(reply) && !(await Appointment.findByLead(call.lead_id))) {
-    const slot = anySlotIn(reply, timezone);
-    if (slot) memory.slot = { date: slot.date, time: slot.time, label: slot.label };
+    const slot = anySlotIn(reply, timezone, hours);
+    if (slot) memory.slot = { date: slot.date, time: slot.time, label: slot.label, labelEs: slot.labelEs };
     if (!memory.slot) {
       memory.asked.slot = true;
       return {
@@ -651,7 +722,7 @@ async function guardVoiceReply(dealer, call, reply) {
     if (next?.say) return { ...next, blocked: true };
     return {
       say: es
-        ? `Antes de confirmar ${memory.slot.label}, ¿cuál es su nombre completo?`
+        ? `Antes de confirmar ${slotSay(memory.slot, "es")}, ¿cuál es su nombre completo?`
         : `Before I lock in ${memory.slot.label}, what's your full name?`,
       memory,
       stage: "collecting",
@@ -659,9 +730,9 @@ async function guardVoiceReply(dealer, call, reply) {
     };
   }
 
-  const offer = proposedSlot(reply, timezone);
+  const offer = proposedSlot(reply, timezone, hours);
   if (offer && String(call.booking_stage || "") !== "collecting") {
-    memory.slot = { date: offer.date, time: offer.time, label: offer.label };
+    memory.slot = { date: offer.date, time: offer.time, label: offer.label, labelEs: offer.labelEs };
     return { say: reply, memory, stage: "offered", blocked: false };
   }
   if (String(call.booking_stage || "") === "offered") {

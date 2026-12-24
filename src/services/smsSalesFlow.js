@@ -2,6 +2,7 @@ const pool = require("../config/database");
 const Lead = require("../models/Lead");
 const Appointment = require("../models/Appointment");
 const { partsInZone } = require("../utils/dealerClock");
+const { loadDealerHours, dayWindow, slotWithinDealerHours, describeHours } = require("./dealerHours");
 
 const OPEN_HOUR = 8;
 const CLOSE_HOUR = 21;
@@ -35,15 +36,58 @@ function formatTime(hour, minute = 0) {
   return `${display}:${pad(minute)} ${ampm}`;
 }
 
-function isWithinHours(hour, minute = 0) {
+/** With dealer hours: that weekday's real open/close (closed days never allowed). Without: legacy 8 AM–9 PM. */
+function isWithinHours(hour, minute = 0, hours = null, weekdayIndex = null) {
+  if (hours && weekdayIndex != null) {
+    return slotWithinDealerHours(hours, weekdayIndex, hour, minute);
+  }
   if (hour < OPEN_HOUR) return false;
   if (hour > CLOSE_HOUR) return false;
   if (hour === CLOSE_HOUR && minute > 0) return false;
   return true;
 }
 
+const HOUR_WORDS = {
+  una: 1, uno: 1, one: 1, dos: 2, two: 2, tres: 3, three: 3, cuatro: 4, four: 4, cinco: 5, five: 5,
+  seis: 6, six: 6, siete: 7, seven: 7, ocho: 8, eight: 8, nueve: 9, nine: 9, diez: 10, ten: 10,
+  once: 11, eleven: 11, doce: 12, twelve: 12,
+};
+const MINUTE_WORDS = {
+  "y media": 30, "y cuarto": 15, "en punto": 0, "y quince": 15, "y treinta": 30,
+  thirty: 30, fifteen: 15, "forty-five": 45, "forty five": 45, "o'clock": 0,
+};
+const HOUR_WORD_RE = Object.keys(HOUR_WORDS).join("|");
+
+/**
+ * Spoken times → digits: "a las diez de la mañana" → "a las 10 am", "ten thirty in the evening" → "10:30 pm",
+ * "4 de la tarde" → "4 pm", "mediodía" / "noon" → "12 pm".
+ */
+function normalizeSpokenTime(text) {
+  let src = String(text || "");
+  src = src.replace(/\b(?:al\s+)?mediod[ií]a\b|\bnoon\b/gi, "12 pm");
+  const wordTime = new RegExp(
+    `\\b(?:(a\\s+las?|at)\\s+)?(${HOUR_WORD_RE})(?:\\s+(y media|y cuarto|y quince|y treinta|en punto|thirty|fifteen|forty[- ]five|o'clock))?(?=\\s+(?:de la (?:ma[nñ]ana|tarde|noche)|in the (?:morning|afternoon|evening)|tonight|a\\.?m\\.?|p\\.?m\\.?)\\b|\\s*$|[\\s,.!?])`,
+    "giu"
+  );
+  src = src.replace(wordTime, (match, lead, word, minutes, offset, whole) => {
+    if (!lead && !minutes) {
+      const after = whole.slice(offset + match.length);
+      if (!/^\s+(?:de la (?:ma[nñ]ana|tarde|noche)|in the (?:morning|afternoon|evening)|a\.?m\.?|p\.?m\.?)/iu.test(after)) {
+        return match;
+      }
+    }
+    const hour = HOUR_WORDS[String(word).toLowerCase()];
+    const mins = minutes ? MINUTE_WORDS[String(minutes).toLowerCase().replace(/\s+/g, " ")] ?? 0 : 0;
+    const clock = mins ? `${hour}:${pad(mins)}` : `${hour}`;
+    return `${lead ? `${lead} ` : ""}${clock}`;
+  });
+  return src
+    .replace(/\b(\d{1,2}(?::\d{2})?)\s+(?:de la ma[nñ]ana|in the morning)\b/giu, "$1 am")
+    .replace(/\b(\d{1,2}(?::\d{2})?)\s+(?:de la (?:tarde|noche)|in the (?:afternoon|evening)|tonight)\b/giu, "$1 pm");
+}
+
 function parseClock(raw) {
-  const match = String(raw || "").match(
+  const match = normalizeSpokenTime(raw).match(
     /\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\b/i
   );
   if (!match) return null;
@@ -65,15 +109,25 @@ function slotLabel(slot) {
   return `${slot.weekday} at ${slot.time} (${slot.date})`;
 }
 
-async function listOpenSlots(dealershipId, timeZone, limit = 8) {
+function suggestHoursFor(hours, weekdayIndex) {
+  const win = dayWindow(hours, weekdayIndex);
+  if (!win) return [];
+  const picks = SUGGEST_HOURS.filter((hour) => slotWithinDealerHours(hours, weekdayIndex, hour, 0));
+  if (picks.length) return picks;
+  const openHour = Math.ceil(win.open / 60);
+  return openHour * 60 < win.close ? [openHour] : [];
+}
+
+async function listOpenSlots(dealershipId, timeZone, limit = 8, hoursOverride = null) {
+  const hours = hoursOverride || (await loadDealerHours(dealershipId)).hours;
   const now = partsInZone(new Date(), timeZone);
   const slots = [];
   let year = now.year;
   let month = now.month;
   let day = now.day;
   for (let i = 0; i < 10 && slots.length < limit; i += 1) {
-    for (const hour of SUGGEST_HOURS) {
-      if (!isWithinHours(hour, 0)) continue;
+    const weekdayIndex = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    for (const hour of suggestHoursFor(hours, weekdayIndex)) {
       if (i === 0 && (hour < now.hour || (hour === now.hour && now.minute >= 0))) {
         continue;
       }
@@ -86,6 +140,7 @@ async function listOpenSlots(dealershipId, timeZone, limit = 8) {
         hour,
         weekday: weekdayName(year, month, day),
         label: `${weekdayName(year, month, day)} at ${time}`,
+        labelEs: spanishSlotLabel(weekdayIndex, hour, 0),
       });
       if (slots.length >= limit) break;
     }
@@ -102,11 +157,12 @@ function resolveDay(text, timeZone) {
   if (/\btoday\b/.test(raw) || /(?:^|[^\p{L}])hoy(?=$|[^\p{L}])/iu.test(raw)) {
     return { year: now.year, month: now.month, day: now.day };
   }
-  if (
-    /\btomorrow\b/.test(raw) ||
-    (/(?:^|[^\p{L}])ma[nñ]ana(?=$|[^\p{L}])/iu.test(raw) &&
-      !/(?:esta|la)\s+ma[nñ]ana/iu.test(raw))
-  ) {
+  // "de la mañana" / "esta mañana" are times of day; any other "mañana" means tomorrow.
+  const dayWords = raw.replace(/(?:(?:de|por|en)\s+)?(?:la|esta)\s+ma[nñ]ana/giu, " ");
+  if (/(?:^|[^\p{L}])pasado\s+ma[nñ]ana(?=$|[^\p{L}])|\bday after tomorrow\b/iu.test(dayWords)) {
+    return addDays(now.year, now.month, now.day, 2);
+  }
+  if (/\btomorrow\b/.test(raw) || /(?:^|[^\p{L}])ma[nñ]ana(?=$|[^\p{L}])/iu.test(dayWords)) {
     return addDays(now.year, now.month, now.day, 1);
   }
   const folded = raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -127,7 +183,7 @@ function resolveDay(text, timeZone) {
   return null;
 }
 
-function extractRequestedSlot(text, timeZone) {
+function extractRequestedSlot(text, timeZone, hours = null) {
   const clock = parseClock(text);
   if (!clock) return null;
   const day = resolveDay(text, timeZone) || partsInZone(new Date(), timeZone);
@@ -151,9 +207,36 @@ function extractRequestedSlot(text, timeZone) {
     minute: clock.minute,
     weekday,
     label: `${weekday} at ${clock.time}`,
+    labelEs: spanishSlotLabel(new Date(Date.UTC(year, month - 1, d)).getUTCDay(), clock.hour, clock.minute),
   };
-  slot.withinHours = isWithinHours(clock.hour, clock.minute);
+  slot.withinHours = isWithinHours(
+    clock.hour,
+    clock.minute,
+    hours,
+    hours ? new Date(Date.UTC(year, month - 1, d)).getUTCDay() : null
+  );
   return slot;
+}
+
+const ES_HOUR_NAMES = ["doce", "una", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", "once"];
+
+/** "el jueves a las diez de la mañana", "el sábado a la una y media de la tarde". */
+function spanishSlotLabel(weekdayIndex, hour, minute = 0) {
+  const h12 = hour % 12;
+  const article = h12 === 1 ? "a la" : "a las";
+  const mins = minute === 30 ? " y media" : minute === 15 ? " y cuarto" : minute ? ` y ${minute}` : "";
+  const part = hour < 12 ? "de la mañana" : hour < 19 ? "de la tarde" : "de la noche";
+  const dayName = ES_WEEKDAYS[weekdayIndex] || "";
+  return `${dayName ? `el ${dayName} ` : ""}${article} ${ES_HOUR_NAMES[h12]}${mins} ${part}`;
+}
+
+/** Spanish label for a { date: "YYYY-MM-DD", time: "10:00 AM" } slot. */
+function spanishLabelForSlot(slot) {
+  if (!slot?.date || !slot?.time) return "";
+  const [y, m, d] = String(slot.date).split("-").map(Number);
+  const clock = parseClock(slot.time);
+  if (!y || !clock) return "";
+  return spanishSlotLabel(new Date(Date.UTC(y, m - 1, d)).getUTCDay(), clock.hour, clock.minute);
 }
 
 function parseOfferedSlot(timeline) {
@@ -166,8 +249,8 @@ function parseOfferedSlot(timeline) {
   return { date: match[1], time: clock.time };
 }
 
-function parseSlotFromReply(text, timeZone) {
-  return extractRequestedSlot(text, timeZone);
+function parseSlotFromReply(text, timeZone, hours = null) {
+  return extractRequestedSlot(text, timeZone, hours);
 }
 
 const { buyerAgrees } = require("./bookingGuard");
@@ -249,7 +332,7 @@ async function lastAiAskedName(leadId) {
      LIMIT 1`,
     [leadId]
   );
-  return /full name/i.test(String(rows[0]?.message || ""));
+  return /full name|your name|nombre/i.test(String(rows[0]?.message || ""));
 }
 
 async function bookOfferedSlot({ dealershipId, timezone, lead, leadId, offered, hostId, patch }) {
@@ -286,8 +369,9 @@ async function bookOfferedSlot({ dealershipId, timezone, lead, leadId, offered, 
 }
 
 async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
-  const hours = `Open 8:00 AM to 9:00 PM dealer time (${timezone || "America/New_York"}). Closed before 8:00 AM and from 9:00 PM.`;
-  const openSlots = leadId ? await listOpenSlots(dealershipId, timezone) : [];
+  const dealerHours = (await loadDealerHours(dealershipId)).hours;
+  const hours = `${describeHours(dealerHours)} (dealer time, ${timezone || "America/New_York"}).`;
+  const openSlots = leadId ? await listOpenSlots(dealershipId, timezone, 8, dealerHours) : [];
   if (!leadId) {
     return { hours, openSlots, offered: null, booked: false };
   }
@@ -352,7 +436,7 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
   }
 
   if (isAffirmative(text)) {
-    const named = extractRequestedSlot(text, timezone);
+    const named = extractRequestedSlot(text, timezone, dealerHours);
     const offered =
       parseOfferedSlot(lead.timeline) || (named?.withinHours ? { date: named.date, time: named.time } : null);
     const hostId = await findHost(dealershipId, lead.salespersonId);
@@ -391,13 +475,49 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
     }
   }
 
-  const requested = extractRequestedSlot(text, timezone);
+  const requested = extractRequestedSlot(text, timezone, dealerHours);
   let closedRequest = null;
   if (requested && !isAffirmative(text)) {
     if (!requested.withinHours) {
       closedRequest = requested;
     } else {
       patch.timeline = `${requested.date} ${requested.time}`;
+      // Buyer proposed an open day + time ("¿Puedo ir el sábado a las 11?"): same gates as agreeing to one.
+      const declines = /\b(can'?t|cannot|won'?t|not|no puedo|no podr[eé]|no me queda)\b/i.test(text);
+      const hostId = declines ? null : await findHost(dealershipId, lead.salespersonId);
+      if (hostId) {
+        lead = await Lead.updateSalesFacts(leadId, patch);
+        const proposed = { date: requested.date, time: requested.time };
+        if (!isRealName(lead.customerName)) {
+          return {
+            hours,
+            openSlots,
+            tradeIn: lead.tradeIn || "",
+            budget: lead.budget || "",
+            vehicle: lead.vehicle || "",
+            offered: { ...proposed, label: `${proposed.date} at ${proposed.time}` },
+            needsName: true,
+            booked: false,
+          };
+        }
+        const done = await bookOfferedSlot({
+          dealershipId, timezone, lead, leadId, offered: proposed, hostId, patch: {},
+        });
+        lead = done.lead;
+        return {
+          hours,
+          openSlots,
+          tradeIn: lead.tradeIn || "",
+          budget: lead.budget || "",
+          vehicle: lead.vehicle || "",
+          offered: {
+            date: done.appointment.date,
+            time: done.appointment.time,
+            label: `${proposed.date} at ${proposed.time}`,
+          },
+          booked: true,
+        };
+      }
     }
   }
 
@@ -423,9 +543,14 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
   };
 }
 
-async function rememberOfferedFromReply(leadId, reply, timeZone) {
+async function rememberOfferedFromReply(leadId, reply, timeZone, hours = null) {
   if (!leadId || !reply) return;
-  const slot = parseSlotFromReply(reply, timeZone);
+  let dealerHours = hours;
+  if (!dealerHours) {
+    const [rows] = await pool.query(`SELECT dealership_id FROM leads WHERE id = ? LIMIT 1`, [leadId]);
+    dealerHours = (await loadDealerHours(rows[0]?.dealership_id)).hours;
+  }
+  const slot = parseSlotFromReply(reply, timeZone, dealerHours);
   if (!slot || !slot.withinHours) return;
   await Lead.updateSalesFacts(leadId, {
     timeline: `${slot.date} ${slot.time}`,
@@ -437,7 +562,7 @@ function salesPromptBlock(sales) {
   const lines = [
     `Store hours: ${sales.hours}`,
     "Pick a visit time with your own judgment. Any time during open hours is allowed. Do not always say Saturday at 11 AM. That was only an example.",
-    "Do not offer a time before 8:00 AM or from 9:00 PM onward.",
+    "Only state or offer times inside these store hours. Never offer a closed day or a time outside them, and never invent other opening or closing times.",
   ];
   if (sales.openSlots?.length) {
     lines.push(
@@ -454,7 +579,7 @@ function salesPromptBlock(sales) {
   }
   if (sales.needsName && sales.offered) {
     lines.push(
-      `The customer agreed to ${sales.offered.label}, but it is NOT booked yet. Do not say they are booked, set, or scheduled. Ask for their full name so you can lock it in.`
+      `The customer agreed to ${sales.offered.label}, but it is NOT booked yet. Do not say they are booked, set, reserved, or scheduled (in any language). Ask for their full name so you can lock it in, in the customer's language (Spanish: "¿Me comparte su nombre completo para apartar la cita?").`
     );
   } else if (sales.booked && sales.offered) {
     const { HERE_ARRIVAL_BRAIN_RULE, HERE_ARRIVAL_LOCK_TEXT } = require("./hereArrivalLock");
@@ -479,5 +604,9 @@ module.exports = {
   slotLabel,
   listOpenSlots,
   extractRequestedSlot,
+  normalizeSpokenTime,
+  spanishSlotLabel,
+  spanishLabelForSlot,
+  isWithinHours,
   findHost,
 };

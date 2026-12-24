@@ -24,6 +24,7 @@ function buildTextChannelPrompt({
   channel = "sms",
   isReengagement = false,
   buyerPath = "REGULAR",
+  dealershipName = "",
 } = {}) {
   const ch = String(channel || "sms").toLowerCase();
   const isEmail = ch === "email";
@@ -45,7 +46,15 @@ function buildTextChannelPrompt({
       ? "- PRICING (ADVOCATE): You MAY quote the Best OTD price from MATCHED INVENTORY. Call it \"our best out-the-door price\". Never say floor, floor price, authorized, minimum, MAP, invoice, or dealer cost to the buyer. Never quote below the Never-below number and never invent a price."
       : "- PRICING (REGULAR BUYER): Quote the ASKING PRICE ONLY. Never quote OTD, invoice, holdback, dealer cost, or any number below asking.",
     "- APPOINTMENTS: Whenever you confirm or book an appointment time, include: \"When you pull into the lot, reply HERE and we'll have it pulled up for you.\"",
+    "- VEHICLE FACTS: Only state facts that are in MATCHED INVENTORY (year, make, model, trim, color, miles, price, stock #). Never claim a warranty, owner count, accident history, clean Carfax, or certification, and never call a Pre-Owned car new or brand-new. If asked and it is not in the data, say our team will confirm it.",
+    "- NO PLACEHOLDERS: Never write template text in square brackets like [Your Name], [Name], or [Dealership]. Use real names only.",
   ];
+  if (isEmail) {
+    const team = String(dealershipName || "").trim();
+    lines.push(
+      `- EMAIL SIGN-OFF: End with "Best regards," and on the next line "${team ? `The ${team} Team` : "Our Sales Team"}". Never sign with a person's name or a placeholder.`
+    );
+  }
 
   if (isReengagement) {
     lines.push(

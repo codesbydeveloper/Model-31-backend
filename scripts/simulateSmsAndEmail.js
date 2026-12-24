@@ -59,6 +59,9 @@ const { detectSpanish, isClearlyEnglish } = require("../src/services/languageSer
 const { tcpaConsentGuard } = require("../src/services/tcpaConsentGuard");
 const { encryptToken } = require("../src/utils/tokenCrypto");
 const voiceEngine = require("../src/services/voiceEngine");
+const { loadDealerHours } = require("../src/services/dealerHours");
+const { partsInZone } = require("../src/utils/dealerClock");
+const audit6 = require("./simAuditRules");
 
 const VOICE_CALL_PREFIX = "vsmsim_";
 const CARRIER_STOP_PROVIDERS = ["Twilio", "Telnyx", "Plivo", "Bandwidth"];
@@ -181,6 +184,19 @@ const BUYER_NAMES = [
 ];
 
 const BLOCKED_WORDS_RE = /\b(invoice|holdback|dealer cost)\b|\botd\b|out[\s-]?the[\s-]?door/i;
+
+const AUDIT_INVENTORY = SAMPLE_INVENTORY.map((v) => ({
+  key: v.stock,
+  re: new RegExp(`\\b${v.model.split(" ")[0].replace("-", "-?")}\\b|${v.stock}`, "i"),
+  price: v.price,
+  min: v.min,
+}));
+let AUDIT_HOURS = null;
+let AUDIT_TZ = "America/New_York";
+function todayIndex() {
+  const p = partsInZone(new Date(), AUDIT_TZ);
+  return new Date(Date.UTC(p.year, p.month - 1, p.day)).getUTCDay();
+}
 
 // Short replies ("La F-150 cuesta $44,900.") are too short for the live detector, so the audit
 // compares everyday Spanish vs English words instead (car names, "AM/PM", "Stock" are ignored).
@@ -458,11 +474,35 @@ function vehiclesMentioned(text) {
 function auditConversation(channel, scenario, turns) {
   const issues = [];
   const aiTurns = turns.filter((t) => t.role === "ai");
+  const todayIdx = todayIndex();
 
   for (const t of aiTurns) {
     if (!String(t.text || "").trim()) {
       issues.push("EMPTY_REPLY");
       continue;
+    }
+    const before = turns.slice(0, turns.indexOf(t));
+    const buyerTexts = before.filter((m) => m.role === "buyer").map((m) => m.text);
+    // Floor is legit only for an ADVOCATE who actually asked for the best / out-the-door price.
+    const floorUnlocked = t.buyerPath === "ADVOCATE" && audit6.buyerAskedBestPrice(buyerTexts);
+    const contextCars = before.flatMap((m) => AUDIT_INVENTORY.filter((v) => v.re.test(String(m.text || ""))).map((v) => v.key));
+    if (audit6.placeholderLeak(t.text)) issues.push("PLACEHOLDER_LEAK");
+    issues.push(
+      ...audit6.priceIssues(t.text, { inventory: AUDIT_INVENTORY, contextCars, buyerTexts, floorUnlocked })
+    );
+    issues.push(...audit6.hoursIssues(t.text, { hours: AUDIT_HOURS, todayIdx }));
+    if (audit6.hallucinatedFact(t.text)) issues.push("HALLUCINATED_VEHICLE_FACT");
+    if (audit6.spanishWordingError(t.text)) issues.push("SPANISH_WORDING_ERROR");
+    const prevBuyer = before.filter((m) => m.role === "buyer").pop();
+    if (
+      scenario.expectLanguage === "es" &&
+      prevBuyer &&
+      audit6.hasDayAndTime(prevBuyer.text) &&
+      !(t.booked
+        ? audit6.BOOKING_STEP_RE.test(String(t.rawText || t.text || ""))
+        : audit6.TEXT_BOOKING_STEP_RE.test(String(t.rawText || t.text || "")))
+    ) {
+      issues.push("SPANISH_BOOKING_SKIPPED");
     }
     if (t.error) issues.push("ENGINE_ERROR");
     if (hasPriceQuote(t.text) && !/Stock #[A-Z0-9]+/i.test(t.text)) issues.push("MISSING_STOCK_NUMBER_ON_QUOTE");
@@ -477,10 +517,10 @@ function auditConversation(channel, scenario, turns) {
     const legit = new Set();
     for (const v of poolVehicles) {
       legit.add(v.price);
-      if (t.buyerPath === "ADVOCATE") legit.add(v.min);
+      if (floorUnlocked) legit.add(v.min);
     }
     const prices = extractQuotedPrices(t.text).filter((p) => p.amount >= 2000);
-    if (t.buyerPath === "ADVOCATE") {
+    if (floorUnlocked) {
       const minFloor = Math.min(...poolVehicles.map((v) => v.min));
       if (prices.some((p) => !legit.has(p.amount) && p.amount < minFloor)) issues.push("BELOW_FLOOR_QUOTE");
     } else {
@@ -528,7 +568,8 @@ async function runConversation(channel, scenario, scenarioIndex, runNumber, glob
       ? `You are roleplaying a car buyer (your name is ${buyerName}) texting a Miami used-car dealership by SMS. ` +
         "Reply with ONLY your text message: 1-2 short natural sentences, no stage directions and no greeting name tag. "
       : `You are roleplaying a car buyer (your name is ${buyerName}) emailing a Miami used-car dealership. ` +
-        "Write a short natural email (2-4 sentences; you may open with a greeting and sign off with your name). ";
+        "Write a short natural email (2-4 sentences; you may open with a greeting and sign off with your name). " +
+        "Never use template placeholders in square brackets like [Your Name]. ";
   const system = `${buyerSystem}Your goal: ${scenario.goal || ""}`;
 
   if (scenario.kind === "opt_out") return runOptOutTest(scenario, scenarioIndex, runNumber, globalIndex);
@@ -817,6 +858,12 @@ async function writeReport(results, startedAt) {
     "- `FLOOR_PRICE_LEAKED_TO_REGULAR_BUYER`: a REGULAR buyer saw a price below asking or invoice/OTD/holdback language.",
     "- `BELOW_FLOOR_QUOTE`: an ADVOCATE was quoted below the authorized floor.",
     "- `ADVOCATE_NOT_DETECTED`: the CarEdge/OTD buyer never locked to the ADVOCATE path.",
+    "- Run 6: the floor counts as legitimate only for an ADVOCATE who actually asked for the best / out-the-door price; prices are also read from spoken words.",
+    "- `WRONG_BUSINESS_HOURS`: store hours stated, or a visit time offered, that does not match the dealer's real hours (closed days included).",
+    "- `PLACEHOLDER_LEAK`: template text in square brackets (e.g. \"[Your Name]\") was sent to the buyer.",
+    "- `HALLUCINATED_VEHICLE_FACT`: warranty / owner count / accident history / \"brand-new\" claimed without inventory data.",
+    "- `SPANISH_WORDING_ERROR`: wrong gender on miles or the literal \"fuera de la puerta\".",
+    "- `SPANISH_BOOKING_SKIPPED`: a Spanish buyer gave a day and time and the reply did not move the booking forward (name / time / closed).",
     "- `MISSING_STOP_OPT_OUT_FOOTER`: old-lead re-engagement never included `Reply STOP to opt out.`",
     "- `IGNORED_REQUESTED_VEHICLE`: the AI never mentioned the car the buyer asked about (pitched a different car instead).",
     "- Note: asking for the \"lowest out-the-door price\" locks the buyer to ADVOCATE by design (classifier strong signal), so floor quotes at exactly the floor are compliant; the audit judges prices against the car actually named in each reply.",
@@ -878,6 +925,7 @@ async function main() {
     process.exit(1);
   }
   dealer = row;
+  ({ hours: AUDIT_HOURS, timeZone: AUDIT_TZ } = await loadDealerHours(DEALER_ID));
 
   const startedAt = Date.now();
   let results = [];

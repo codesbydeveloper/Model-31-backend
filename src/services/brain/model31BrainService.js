@@ -13,8 +13,6 @@ const { matchInventory } = require("./inventoryMatchService");
 const { detectAndSaveLeadLanguage } = require("../languageService");
 const {
   SPANISH_VOICE_RULES,
-  speakPricesInSpanish,
-  dollarsToSpanishSpoken,
   spanishVoiceFallback,
 } = require("../voiceSpanish");
 const { buildVoiceSystemPrompt } = require("./voicePromptLayer");
@@ -27,8 +25,11 @@ const { getCachedVoiceGoldenExamples } = require("./voice31DayLearner");
 const {
   classifyBuyer,
   normalizeBuyerPath,
+  asksForBestPrice,
   ADVOCATE_CONFIDENCE_THRESHOLD,
 } = require("./buyerClassifier");
+const { removePlaceholders } = require("../../utils/placeholderGuard");
+const { loadDealerHours, describeHours } = require("../dealerHours");
 const { classifyConversationStage } = require("./classifyConversationStage");
 const { buildBehavioralSalesDirective } = require("./behavioralSalesEngine");
 const { recordTurnOutcome } = require("./outcomeFeedbackService");
@@ -260,7 +261,7 @@ function buildFallbackReply({
         : Number(top.askingPrice);
       if (isEs) {
         if (priceNum > 0) {
-          priceBit = ` en ${dollarsToSpanishSpoken(priceNum)}, más impuestos y cargos del dealer`;
+          priceBit = ` en ${money(priceNum)}, más impuestos y cargos del dealer`;
         }
         return spanishVoiceFallback({ label, priceBit });
       }
@@ -367,6 +368,7 @@ async function callLlm({
                     channel,
                     isReengagement: strategy?.name === "silent_old_lead_reengagement",
                     buyerPath: pathLabel,
+                    dealershipName,
                   })) +
               (String(channel).toLowerCase() === "voice" && voicePromptBlock
                 ? `\n\n${voicePromptBlock}`
@@ -466,6 +468,14 @@ async function processConversationalTurn({
     weights: tallyWeights || undefined,
   });
   const buyerPath = classification.buyerPath;
+  // The floor (best OTD) is quoted only to an ADVOCATE who actually asked for the best / out-the-door price.
+  // Every other buyer — including an ADVOCATE who only mentioned trade-in or payments — hears the asking price.
+  const buyerCorpus = [
+    ...history.filter((h) => h.role === "user").map((h) => h.content),
+    text,
+  ].join("\n");
+  const floorUnlocked = buyerPath === "ADVOCATE" && asksForBestPrice(buyerCorpus);
+  const pricePath = floorUnlocked ? "ADVOCATE" : "REGULAR";
 
   // STEP 10: count newly seen signals (once per lead) — wins counted on Mark Sold
   if (dealershipId && Array.isArray(classification.tallySignals) && classification.tallySignals.length) {
@@ -510,13 +520,13 @@ async function processConversationalTurn({
   });
 
   const strategy = buildStrategy({
-    buyerPath,
+    buyerPath: pricePath,
     isReengagement,
     isServiceToSales: Boolean(isServiceToSales),
   });
   const isSinglePinned = ["pinned", "named"].includes(inventory.source) && inventory.matches.length > 0;
   const promptMatches = isSinglePinned ? [inventory.matches[0]] : inventory.matches;
-  const inventoryBlock = formatMatchedInventory(promptMatches, buyerPath, channel);
+  const inventoryBlock = formatMatchedInventory(promptMatches, pricePath, channel);
   const historyBlock = formatHistoryForPrompt(history);
   const fallback = isServiceToSales
     ? `Hi! While your ${interest || "vehicle"} is in for service, want a free trade-in appraisal while you wait? Reply YES or STOP.`
@@ -526,7 +536,7 @@ async function processConversationalTurn({
         matchedByToken: inventory.matchedByToken,
         sales,
         text,
-        buyerPath,
+        buyerPath: pricePath,
         isReengagement,
         vehicleInterest: interest,
         channel,
@@ -581,6 +591,9 @@ async function processConversationalTurn({
       activeVehicle: callerContext.activeVehicle || promptMatches[0] || interest || null,
       timeZone: dealerTimezone || "America/New_York",
       language: preferredLanguage,
+      storeHours:
+        callerContext.storeHours ||
+        describeHours((await loadDealerHours(dealershipId)).hours, preferredLanguage),
     });
   }
 
@@ -596,7 +609,7 @@ async function processConversationalTurn({
     sales,
     text,
     strategy,
-    buyerPath,
+    buyerPath: pricePath,
     vehicleInterest: interest,
     behavioralPromptBlock: behavioral.promptBlock,
     channel,
@@ -617,12 +630,11 @@ async function processConversationalTurn({
       console.error("[BRAIN] LLM failed, using fallback:", llm.reason);
     }
   }
-  if (String(channel).toLowerCase() === "voice" && preferredLanguage === "es") {
-    generated = speakPricesInSpanish(generated);
-  }
+  // Voice prices stay as "$42,500" here so the price-floor guard can check them; Spanish words come after the guard.
+  generated = removePlaceholders(generated, { dealerName: name });
 
-  // Pillar 2: scrub blocked pricing language for REGULAR
-  if (buyerPath !== "ADVOCATE") {
+  // Pillar 2: scrub blocked pricing language unless the floor is unlocked
+  if (pricePath !== "ADVOCATE") {
     generated = scrubPricingLanguage(generated);
   }
 
@@ -684,6 +696,8 @@ async function processConversationalTurn({
     generatedResponse: generated,
     buyerPath,
     buyer_path: buyerPath,
+    floorUnlocked,
+    pricePath,
     classificationConfidence: classification.confidence,
     matchedSignals: classification.matchedSignals,
     advocateLocked: classification.locked || existingPath === "ADVOCATE",

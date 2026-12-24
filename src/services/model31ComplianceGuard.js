@@ -252,12 +252,15 @@ function appendStopOptOut(text, { isReengagement = false } = {}) {
 /** Voice: say "plus tax and dealer fees" after the first cash price, once. */
 function ensureSpokenFees(text) {
   const body = String(text || "").trim();
-  if (!body || /\btax\b/i.test(body)) return { text: body, feesAdded: false };
+  if (!body || /\btax\b|impuestos/i.test(body)) return { text: body, feesAdded: false };
   const first = extractQuotedPrices(body)[0];
   if (!first) return { text: body, feesAdded: false };
   const end = first.index + first.length;
+  const spanish = /[ñáéíóú¿¡]|\b(el|la|los|las|tiene|est[aá]|cuesta|precio|usted|tenemos|con|en)\b/i.test(body) &&
+    !/\b(the|is|has|with|at|we|you)\b/i.test(body);
+  const fees = spanish ? ", más impuestos y cargos del dealer" : " plus tax and dealer fees";
   return {
-    text: `${body.slice(0, end)} plus tax and dealer fees${body.slice(end)}`,
+    text: `${body.slice(0, end)}${fees}${body.slice(end)}`,
     feesAdded: true,
   };
 }
@@ -514,7 +517,56 @@ const INTERNAL_PRICE_TERMS = [
 function scrubInternalPriceTerms(text) {
   let next = String(text || "");
   for (const re of INTERNAL_PRICE_TERMS) next = next.replace(re, BEST_OTD);
+  // Spanish: "out-the-door price" is "precio final", never a literal "fuera de la puerta".
+  next = next
+    .replace(/\bprecio\s+(?:total\s+)?(?:de\s+)?(?:salida\s+)?fuera\s+de\s+la\s+puerta\b/gi, "precio final")
+    .replace(/\bfuera\s+de\s+la\s+puerta\b/gi, "final");
   return next.replace(/(^|[.!?]\s+)our best out-the-door price/g, "$1Our best out-the-door price");
+}
+
+// Inventory rows carry year/make/model/trim/miles/color/price only — no warranty, owner or accident history.
+const NEW_CLAIM_RE =
+  /\b(brand[\s-]?new|never been (?:owned|driven|titled|registered)|no (?:previous|prior) owners?|(?:hasn'?t|has not|never) had (?:any )?(?:previous |prior )?owners?|zero (?:previous )?owners|nuev[oa] de paquete|cero millas|sin due[nñ]os anteriores|nunca ha tenido due[nñ]os?)/i;
+const UNSUPPORTED_FACT_RE =
+  /\b(warrant(?:y|ies)|garant[ií]as?|one[\s-]owner|single[\s-]owner|\d+\s+(?:previous\s+|prior\s+)?owners?|(?:one|two|three)\s+(?:previous|prior)\s+owners?|clean\s+(?:carfax|title|history|record)|accident[\s-]free|no accidents?|never been in an accident|certified pre-?owned|\bcpo\b|un solo due[nñ]o|sin accidentes|carfax limpio|historial limpio)/i;
+const FACT_HEDGE_RE =
+  /\b(confirm|check|verify|look into|look that up|don'?t have|do not have|not sure|can'?t say|team will|confirmar|confirma|verificar|revisar|no tengo|no estoy seguro|nuestro equipo)\b/i;
+const FACT_CONFIRM_EN = "Our team will confirm that detail for you.";
+const FACT_CONFIRM_ES = "Nuestro equipo le confirma ese detalle.";
+
+function isPreOwned(vehicle) {
+  if (!vehicle) return true;
+  const condition = String(vehicle.condition || "").trim().toLowerCase();
+  if (condition) return condition !== "new";
+  const miles = Number(vehicle.mileage);
+  return !(Number.isFinite(miles) && miles <= 500);
+}
+
+/** Replace any vehicle "fact" that is not in the inventory data with "our team will confirm". */
+function enforceVehicleFacts(text, vehicle) {
+  const src = String(text || "");
+  if (!src) return { text: src, factsRemoved: 0 };
+  const preOwned = isPreOwned(vehicle);
+  let removed = 0;
+  let confirmed = false;
+  const parts = src.split(/(?<=[.!?])\s+/);
+  const out = [];
+  for (const sentence of parts) {
+    const claim =
+      !/\?\s*$/.test(sentence) &&
+      !FACT_HEDGE_RE.test(sentence) &&
+      (UNSUPPORTED_FACT_RE.test(sentence) || (preOwned && NEW_CLAIM_RE.test(sentence)));
+    if (!claim) {
+      out.push(sentence);
+      continue;
+    }
+    removed += 1;
+    if (confirmed) continue;
+    confirmed = true;
+    const es = /[ñáéíóú¿¡]|\b(el|la|los|las|tiene|est[aá]|nuestro|usted)\b/i.test(sentence);
+    out.push(es ? FACT_CONFIRM_ES : FACT_CONFIRM_EN);
+  }
+  return { text: removed ? out.join(" ") : src, factsRemoved: removed };
 }
 
 /**
@@ -565,10 +617,13 @@ async function guardAiReply({
       });
   const floor = effectiveQuoteFloor(vehicle || {});
 
-  const pinnedChecked = pinnedRow ? enforcePinnedCarPrice(original, vehicle) : { text: original, adjusted: false };
+  const factsChecked = enforceVehicleFacts(original, vehicle);
+  const pinnedChecked = pinnedRow
+    ? enforcePinnedCarPrice(factsChecked.text, vehicle)
+    : { text: factsChecked.text, adjusted: false };
   const priced = enforceNeverBelowFloor(pinnedChecked.text, floor);
   priced.adjusted = Boolean(
-    priced.adjusted || pinnedChecked.adjusted || tradeChecked.tradeValueRemoved
+    priced.adjusted || pinnedChecked.adjusted || tradeChecked.tradeValueRemoved || factsChecked.factsRemoved
   );
 
   if (isVoice) {
@@ -624,6 +679,7 @@ module.exports = {
   quotesTradeInValue,
   enforceNoTradeInValue,
   scrubInternalPriceTerms,
+  enforceVehicleFacts,
   ensureStockAndCondition,
   appendOemDisclaimer,
   appendStopOptOut,

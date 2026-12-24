@@ -5,8 +5,10 @@ const { pushCrmAdfHandoff } = require("./crmAdfService");
 const {
   listOpenSlots,
   extractRequestedSlot,
+  isWithinHours,
   findHost,
 } = require("./smsSalesFlow");
+const { loadDealerHours, describeHours } = require("./dealerHours");
 
 function wantsAppointment(mail, fields = {}) {
   if (String(fields.appointment || "").trim()) return true;
@@ -39,20 +41,21 @@ function parseClockLabel(raw) {
   return { hour, minute, time };
 }
 
-function parseAiSlot(raw) {
+function parseAiSlot(raw, hours) {
   const text = String(raw || "").trim();
   if (!text) return null;
   const match = text.match(/(\d{4}-\d{2}-\d{2}).{0,16}?(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)/i);
   if (!match) return null;
   const clock = parseClockLabel(match[2]);
   if (!clock) return null;
+  const [y, m, d] = match[1].split("-").map(Number);
   return {
     date: match[1],
     time: clock.time,
     hour: clock.hour,
     minute: clock.minute,
     label: `${match[1]} at ${clock.time}`,
-    withinHours: clock.hour >= 8 && (clock.hour < 21 || (clock.hour === 21 && clock.minute === 0)),
+    withinHours: isWithinHours(clock.hour, clock.minute, hours, new Date(Date.UTC(y, m - 1, d)).getUTCDay()),
   };
 }
 
@@ -64,10 +67,11 @@ async function bookEmailAppointment({
   askModel,
 }) {
   const timezone = dealer.timezone || "America/New_York";
-  const openSlots = await listOpenSlots(dealer.id, timezone, 8);
+  const { hours } = await loadDealerHours(dealer.id);
+  const openSlots = await listOpenSlots(dealer.id, timezone, 8, hours);
   const requested =
-    extractRequestedSlot(`${fields.appointment || ""} ${mail.text || ""} ${mail.subject || ""}`, timezone) ||
-    parseAiSlot(fields.appointment);
+    extractRequestedSlot(`${fields.appointment || ""} ${mail.text || ""} ${mail.subject || ""}`, timezone, hours) ||
+    parseAiSlot(fields.appointment, hours);
 
   const existing = leadId ? await Appointment.findByLead(leadId) : null;
   if (existing) {
@@ -100,7 +104,7 @@ async function bookEmailAppointment({
       outsideHours: true,
       requested,
       alternatives: openSlots,
-      prompt: `Customer asked for ${requested.label}, which is outside store hours (8:00 AM to 9:00 PM). Do not book it. Offer one of these open times instead: ${openSlots.map((s) => s.label).join("; ") || "none right now"}.`,
+      prompt: `Customer asked for ${requested.label}, which is outside store hours (${describeHours(hours)}). Do not book it. Offer one of these open times instead: ${openSlots.map((s) => s.label).join("; ") || "none right now"}.`,
     };
   }
 

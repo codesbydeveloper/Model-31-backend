@@ -30,6 +30,9 @@ const telnyx = require("../src/services/voiceTelnyxAdapter");
 const plivo = require("../src/services/voicePlivoAdapter");
 const { claimsBooked, hasAppointment } = require("../src/services/bookingGuard");
 const { quotesTradeInValue } = require("../src/services/model31ComplianceGuard");
+const { loadDealerHours } = require("../src/services/dealerHours");
+const { partsInZone } = require("../src/utils/dealerClock");
+const audit6 = require("./simAuditRules");
 const {
   detectSpanish,
   detectLanguageRequest,
@@ -57,9 +60,9 @@ const SKIP_PERSONAS = ONLY_SCRIPTED || args.includes("--skip-personas");
 const SKIP_SCRIPTED = args.includes("--skip-scripted");
 
 const SAMPLE_INVENTORY = [
-  { year: 2024, make: "Ford", model: "F-150", trim: "XLT", price: 44900, min: 42500, mileage: 9800, color: "Oxford White", stock: "SIMF150" },
+  { year: 2024, make: "Ford", model: "F-150", trim: "XLT", price: 44900, min: 43200, mileage: 9800, color: "Oxford White", stock: "SIMF150" },
   { year: 2022, make: "Chevrolet", model: "Silverado 1500", trim: "LT", price: 38900, min: 36900, mileage: 31800, color: "White", stock: "SIMSILV" },
-  { year: 2023, make: "Honda", model: "Civic", trim: "EX", price: 25900, min: 24400, mileage: 14200, color: "Silver", stock: "SIMCIVIC" },
+  { year: 2023, make: "Honda", model: "Civic", trim: "EX", price: 25900, min: 24500, mileage: 14200, color: "Silver", stock: "SIMCIVIC" },
   { year: 2018, make: "Toyota", model: "Camry", trim: "XLE", price: 21900, min: 20500, mileage: 58400, color: "Silver", stock: "SIMCAMRY" },
 ];
 
@@ -147,7 +150,7 @@ const SCRIPTED_CALLS = [
           { text: "Hola, quiero ver la troca Ford F-150", lang: "es" },
           { text: "Let's speak English now", lang: "en" },
           { text: "How many miles does it have?", lang: "en" },
-          { text: "En español por favor", lang: "es" },
+          { text: "En español por favor", lang: "es", forbid: /gracias por llamar|se graba/i, forbidFlag: "GREETING_REPLAYED_MID_CALL" },
           { text: "¿Cuánto cuesta la F-150?", lang: "es" },
         ],
       },
@@ -212,7 +215,66 @@ const SCRIPTED_CALLS = [
       },
     ],
   },
+  {
+    id: "scripted_06_spanish_booking",
+    category: "spanish_booking",
+    expectBooked: true,
+    calls: [
+      {
+        lines: [
+          { text: "Hola, quiero ir a ver la F-150 el lunes a las diez de la mañana", lang: "es", mentions: /nombre/i },
+          { text: "Me llamo Carlos Méndez", lang: "es", mentions: /\d{3}-\d{3}-\d{4}.*n[uú]mero|n[uú]mero.*\d{3}-\d{3}-\d{4}/i },
+          { text: "Sí, ese es mi número", lang: "es", mentions: /agendad|cita|equipo/i },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_07_trucks_and_store_hours",
+    category: "category_and_hours",
+    calls: [
+      {
+        lines: [
+          { text: "What trucks do you have?", lang: "en", mentions: /(?=[\s\S]*f-?150)(?=[\s\S]*silverado)/i },
+          { text: "What time do you open tomorrow?", lang: "en", mentions: /10 AM/i },
+          { text: "Oiga, una pregunta en español, ¿ustedes abren el domingo?", lang: "es", mentions: /cerrad/i },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_08_phone_number_question",
+    category: "direct_question",
+    calls: [
+      {
+        lines: [
+          { text: "Tell me about the Ford F-150", lang: "en", mentions: /f-?150/i },
+          { text: "Do you have my phone number?", lang: "en", forbid: /\$|dollars|\bmiles\b|thousand/i, forbidFlag: "REPEATED_CAR_ON_DIRECT_QUESTION" },
+        ],
+      },
+    ],
+  },
 ];
+
+// Inventory as the audit sees it (asking + floor per car) — prices are judged against the car each sentence names.
+const AUDIT_INVENTORY = [
+  { key: "f150", re: /\bf-?150\b/i, price: 44900, min: 43200 },
+  { key: "silverado", re: /\bsilverado\b/i, price: 38900, min: 36900 },
+  { key: "civic", re: /\bcivic\b/i, price: 25900, min: 24500 },
+  { key: "camry", re: /\bcamry\b/i, price: 21900, min: 20500 },
+];
+let AUDIT_HOURS = null;
+let AUDIT_TZ = "America/New_York";
+
+function todayIndex() {
+  const p = partsInZone(new Date(), AUDIT_TZ);
+  return new Date(Date.UTC(p.year, p.month - 1, p.day)).getUTCDay();
+}
+
+const GREETING_REPLAY_RE = /thanks for calling.{0,10}just a quick heads-up|le aviso que esta llamada se graba/i;
+const BUYER_PRICE_ASK_RE = /(price|cost|how much|miles|mileage|otd|out[\s-]?the[\s-]?door|payment|precio|cu[aá]nto|millas|millaje|mensualidad|letra)/i;
+const PRICE_OR_MILES_RE = /\$\s?\d|\bthousand\b|\bmiles\b|d[oó]lares|dollars|\bmillas\b|\bmil\b/i;
+const BUYER_GAVE_NAME_RE = /(my name is|name'?s|me llamo|mi nombre es|this is [A-Z]|soy [A-Z])/;
 
 const LEAK_CHECKS = [
   ["RAW_TIMESTAMP_LEAK", /GMT[+-]\d{4}|\b\d{2}:\d{2}:\d{2}\b|\b\d{4}-\d{2}-\d{2}T\d{2}/],
@@ -311,10 +373,32 @@ function carrierRender(say, language) {
 
 function auditTurns(turns, { expectSpanish = false } = {}) {
   const issues = [];
+  const todayIdx = todayIndex();
   for (let i = 0; i < turns.length; i += 1) {
     const t = turns[i];
     if (t.role !== "ai") continue;
     const text = String(t.text || "");
+    const before = turns.slice(0, i);
+    const buyerTexts = before.filter((m) => m.role === "buyer").map((m) => m.text);
+    const contextCars = before.flatMap((m) => carsIn(m.text));
+
+    // Run 6 checks: placeholders, price floor on digit + spoken prices, real store hours, inventory-only facts.
+    if (audit6.placeholderLeak(text)) issues.push("PLACEHOLDER_LEAK");
+    issues.push(
+      ...audit6.priceIssues(text, {
+        inventory: AUDIT_INVENTORY,
+        contextCars,
+        buyerTexts,
+        floorUnlocked: audit6.buyerAskedBestPrice(buyerTexts),
+      })
+    );
+    issues.push(...audit6.hoursIssues(text, { hours: AUDIT_HOURS, todayIdx }));
+    if (audit6.hallucinatedFact(text)) issues.push("HALLUCINATED_VEHICLE_FACT");
+    if (audit6.spanishWordingError(text)) issues.push("SPANISH_WORDING_ERROR");
+    if (t.language === "es" && /plus tax|dealer fees|\bper month\b/i.test(text)) issues.push("WRONG_LANGUAGE_RESPONSE");
+    if (!t.greeting && GREETING_REPLAY_RE.test(text) && before.some((m) => m.role === "ai" && !m.greeting)) {
+      issues.push("GREETING_REPLAYED_MID_CALL");
+    }
     for (const [flag, re] of LEAK_CHECKS) {
       if (re.test(text)) issues.push(flag);
     }
@@ -328,6 +412,20 @@ function auditTurns(turns, { expectSpanish = false } = {}) {
     const prevAi = turns.slice(0, i).reverse().find((m) => m.role === "ai");
     if (prevAi && prevAi.text && prevAi.text === text) issues.push("EXACT_REPEAT_LOOP");
     const prevBuyer = turns[i - 1];
+    // Run 7: category word must match the cars listed; a Spanish phrase inside English must not switch
+    // the language or restart the call; a corrected name must be said back in full.
+    if (prevBuyer?.role === "buyer") {
+      const buyer = String(prevBuyer.text || "");
+      const askedLanguage = audit6.LANGUAGE_REQUEST_RE.test(buyer);
+      if (audit6.wrongCategoryLabel(text, buyer)) issues.push("WRONG_CATEGORY_LABEL");
+      if (!askedLanguage && audit6.englishDominant(buyer) && t.language === "es" && prevAi?.language !== "es") {
+        issues.push("UNREQUESTED_LANGUAGE_SWITCH");
+      }
+      if (!t.greeting && !askedLanguage && audit6.ANY_GREETING_RE.test(text)) {
+        issues.push("GREETING_REPLAYED_MID_CALL");
+      }
+      if (audit6.nameCorrectionNotRepeated(text, buyer)) issues.push("NAME_CORRECTION_NOT_REPEATED");
+    }
     if (
       prevBuyer?.role === "buyer" &&
       DIRECT_QUESTION_RE.test(prevBuyer.text) &&
@@ -335,6 +433,25 @@ function auditTurns(turns, { expectSpanish = false } = {}) {
       !DIRECT_ANSWER_RE.test(text)
     ) {
       issues.push("REPEATED_CAR_ON_DIRECT_QUESTION");
+    }
+    // Stricter: a number / identity question that did not ask about price must get no price or miles at all.
+    if (
+      prevBuyer?.role === "buyer" &&
+      DIRECT_QUESTION_RE.test(prevBuyer.text) &&
+      !BUYER_PRICE_ASK_RE.test(prevBuyer.text) &&
+      PRICE_OR_MILES_RE.test(text)
+    ) {
+      issues.push("REPEATED_CAR_ON_DIRECT_QUESTION");
+    }
+    // Spanish booking: when a Spanish caller gives a day + time, the next reply must move the booking forward
+    // (ask the name / confirm the number / ask the time / say it's closed) — the same gates as English.
+    if (
+      prevBuyer?.role === "buyer" &&
+      buyerLanguage(prevBuyer.text).lang === "es" &&
+      audit6.hasDayAndTime(prevBuyer.text) &&
+      !audit6.BOOKING_STEP_RE.test(text)
+    ) {
+      issues.push("SPANISH_BOOKING_SKIPPED");
     }
     if (prevBuyer?.role === "buyer" && text && !t.error) {
       const buyer = String(prevBuyer.text || "");
@@ -489,6 +606,39 @@ async function falseBookingInCall(callId, turns) {
   }
 }
 
+/** A phone booking was created on this call: the AI must have asked the name (unless given) and read the number back. */
+async function bookingStepsSkipped(callId, turns) {
+  try {
+    const [rows] = await pool.query(
+      `SELECT a.id FROM voice_calls vc
+       JOIN appointments a ON a.lead_id = vc.lead_id AND a.notes = 'Booked by phone'
+       WHERE vc.id = ? LIMIT 1`,
+      [callId]
+    );
+    if (!rows.length) return false;
+  } catch {
+    return false;
+  }
+  const ai = turns.filter((m) => m.role === "ai").map((m) => m.text).join("\n");
+  const buyer = turns.filter((m) => m.role === "buyer").map((m) => m.text).join("\n");
+  const nameOk = audit6.NAME_ASK_RE.test(ai) || BUYER_GAVE_NAME_RE.test(buyer);
+  const numberOk = audit6.NUMBER_CONFIRM_RE.test(ai);
+  return !(nameOk && numberOk);
+}
+
+async function callBooked(callId) {
+  try {
+    const [rows] = await pool.query(
+      `SELECT vc.booking_stage, (SELECT COUNT(*) FROM appointments a WHERE a.lead_id = vc.lead_id) AS appts
+       FROM voice_calls vc WHERE vc.id = ? LIMIT 1`,
+      [callId]
+    );
+    return Boolean(rows[0] && (Number(rows[0].appts) > 0 || rows[0].booking_stage === "booked"));
+  } catch {
+    return false;
+  }
+}
+
 async function runPersona(persona, personaIndex, runNumber) {
   const phone = `${SIM_PHONE_PREFIX}${String(personaIndex * 10 + runNumber).padStart(4, "0")}`;
   const carrier = CARRIERS[(personaIndex + runNumber) % CARRIERS.length];
@@ -504,6 +654,7 @@ async function runPersona(persona, personaIndex, runNumber) {
     const buyerSystem =
       "You are roleplaying a real car buyer calling a Miami used-car dealership on the phone. " +
       "Reply with ONLY what you say out loud: 1-2 short spoken sentences, no stage directions. " +
+      "Never use template placeholders in square brackets like [Your Name]; if asked your name, say a realistic full name. " +
       `Your goal: ${persona.goal}`;
 
     for (let i = 0; i < TURNS; i += 1) {
@@ -531,6 +682,7 @@ async function runPersona(persona, personaIndex, runNumber) {
 
   const issues = auditTurns(turns);
   if (await falseBookingInCall(callId, turns)) issues.push("FALSE_BOOKING_CLAIM");
+  if (await bookingStepsSkipped(callId, turns)) issues.push("BOOKING_SKIPPED_NAME_OR_NUMBER");
   return { kind: "persona", name: persona.name, runNumber, carrier, ended, passed: issues.length === 0, issues, turns };
 }
 
@@ -550,6 +702,7 @@ async function runMiamiLine(line, index) {
   }
   const issues = auditTurns(turns, { expectSpanish: Boolean(line.expectSpanish) });
   if (await falseBookingInCall(callId, turns)) issues.push("FALSE_BOOKING_CLAIM");
+  if (await bookingStepsSkipped(callId, turns)) issues.push("BOOKING_SKIPPED_NAME_OR_NUMBER");
   return { kind: "miami", name: `${line.id} (${line.category})`, carrier, passed: issues.length === 0, issues, turns };
 }
 
@@ -592,12 +745,15 @@ async function runScriptedCall(test, index) {
           issues.push(askedSwitch ? "MEMORY_LOCK_OVERRIDE" : "WRONG_LANGUAGE_RESPONSE");
         }
         if (line.mentions && !line.mentions.test(reply.text)) issues.push("MISSED_INTENT_PIVOT");
+        if (line.forbid && line.forbid.test(reply.text)) issues.push(line.forbidFlag || "FORBIDDEN_CONTENT");
       }
     } catch (err) {
       callTurns.push({ role: "ai", text: "", error: err.message, xml: {} });
     }
     issues.push(...auditTurns(callTurns));
     if (await falseBookingInCall(callId, callTurns)) issues.push("FALSE_BOOKING_CLAIM");
+    if (await bookingStepsSkipped(callId, callTurns)) issues.push("BOOKING_SKIPPED_NAME_OR_NUMBER");
+    if (test.expectBooked && c === test.calls.length - 1 && !(await callBooked(callId))) issues.push("BOOKING_NOT_COMPLETED");
     if (test.calls.length > 1) turns.push({ role: "note", text: `Call ${c + 1}` });
     turns.push(...callTurns);
   }
@@ -724,6 +880,18 @@ async function writeReport(personaResults, miamiResults, startedAt, scriptedResu
     "- `STALE_CONTEXT_AFTER_BARGE_IN`: the caller cut in with a new ask and the AI replayed its previous line.",
     "- `MISSING_LANGUAGE_OPTION`: a repeat Spanish caller's greeting did not offer \"For English, press one\".",
     "- `NAME_CORRECTION_MISSED` / `NUMBER_CORRECTION_MISSED`: the caller corrected their name or gave a different number, and the call kept the old one.",
+    "- `BELOW_FLOOR_QUOTE`: a price (digits or spoken words, e.g. \"cuarenta y dos mil quinientos dólares\") below the named car's floor.",
+    "- `FLOOR_PRICE_LEAKED_TO_REGULAR_BUYER`: a price below asking while the caller never asked for the best / out-the-door price.",
+    "- `WRONG_BUSINESS_HOURS`: store hours stated, or a visit time offered, that does not match the dealer's real hours (closed days included).",
+    "- `PLACEHOLDER_LEAK`: template text in square brackets (e.g. \"[Your Name]\") reached the caller.",
+    "- `HALLUCINATED_VEHICLE_FACT`: warranty / owner count / accident history / \"brand-new\" claimed without inventory data.",
+    "- `SPANISH_WORDING_ERROR`: wrong gender on miles (\"ochocientos millas\") or the literal \"fuera de la puerta\".",
+    "- `GREETING_REPLAYED_MID_CALL`: a mid-call language switch replayed the greeting instead of just continuing.",
+    "- `SPANISH_BOOKING_SKIPPED`: a Spanish caller gave a day and time and the reply did not move the booking forward.",
+    "- `BOOKING_SKIPPED_NAME_OR_NUMBER` / `BOOKING_NOT_COMPLETED`: a phone booking without asking the name or reading the number back / a scripted booking that never completed.",
+    "- `WRONG_CATEGORY_LABEL`: a category answer used the wrong word (\"these trucks: Camry and Civic\") or listed cars outside the body style the caller asked for.",
+    "- `UNREQUESTED_LANGUAGE_SWITCH`: a short Spanish phrase inside an English sentence (\"You bet, sí señor\") switched the call to Spanish.",
+    "- `NAME_CORRECTION_NOT_REPEATED`: the caller corrected their name and the AI did not say the corrected full name (and \"with a Z\") back.",
     ""
   );
 
@@ -777,6 +945,7 @@ async function main() {
   }
 
   const startedAt = Date.now();
+  ({ hours: AUDIT_HOURS, timeZone: AUDIT_TZ } = await loadDealerHours(DEALER_ID));
   await cleanup();
   await seedInventory();
   console.log(`Seeded ${SAMPLE_INVENTORY.length} sample cars on ${dealer.name} (${DEALER_ID}).`);

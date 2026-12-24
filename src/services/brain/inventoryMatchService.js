@@ -203,6 +203,110 @@ const CAR_MODELS = new Set([
   "jetta", "tiguan", "cx5", "mazda3", "sierra",
 ]);
 
+// Body style by model (inventory rows have no category column). Ram is all trucks.
+const CATEGORY_MODELS = {
+  truck: [
+    "f150", "f250", "f350", "silverado", "sierra", "tacoma", "tundra", "ranger", "colorado", "canyon",
+    "frontier", "titan", "ridgeline", "gladiator", "maverick", "santa cruz", "1500", "2500", "3500",
+  ],
+  suv: [
+    "crv", "hrv", "pilot", "passport", "rav4", "highlander", "4runner", "sequoia", "land cruiser",
+    "explorer", "escape", "edge", "expedition", "bronco", "equinox", "tahoe", "suburban", "traverse",
+    "trailblazer", "blazer", "trax", "rogue", "pathfinder", "murano", "kicks", "armada", "tucson",
+    "santa fe", "palisade", "kona", "venue", "sorento", "sportage", "telluride", "seltos", "soul",
+    "wrangler", "cherokee", "compass", "renegade", "durango", "outback", "forester", "crosstrek",
+    "ascent", "tiguan", "atlas", "taos", "cx5", "cx30", "cx50", "cx9", "cx90", "rdx", "mdx", "x1",
+    "x3", "x5", "x7", "q3", "q5", "q7", "nx", "rx", "gx", "ux", "yukon", "terrain", "acadia",
+    "enclave", "encore", "envision", "escalade", "navigator", "aviator", "nautilus", "corsair",
+    "xc40", "xc60", "xc90", "model y", "model x", "glc", "gle", "gla", "glb", "macan", "cayenne",
+    "outlander", "eclipse cross", "qx50", "qx60", "qx80", "gv70", "gv80", "xt4", "xt5", "xt6",
+  ],
+  sedan: [
+    "accord", "civic", "camry", "corolla", "avalon", "altima", "sentra", "maxima", "versa", "malibu",
+    "impala", "elantra", "sonata", "optima", "k5", "forte", "rio", "jetta", "passat", "arteon",
+    "mazda3", "mazda6", "impreza", "legacy", "wrx", "charger", "challenger", "300", "model 3",
+    "model s", "es", "is", "ls", "tlx", "ilx", "a3", "a4", "a6", "3 series", "5 series", "c class",
+    "e class", "g70", "g80", "ct4", "ct5", "s60", "s90", "mirage", "insight", "mustang",
+  ],
+  van: ["odyssey", "sienna", "pacifica", "carnival", "transit", "sprinter", "express", "promaster", "voyager"],
+};
+
+const CATEGORY_INFO = {
+  truck: { key: "truck", en: "trucks", es: "trocas", esThese: "estas" },
+  suv: { key: "suv", en: "SUVs", es: "SUVs", esThese: "estas" },
+  sedan: { key: "sedan", en: "sedans", es: "sedanes", esThese: "estos" },
+  van: { key: "van", en: "vans", es: "vans", esThese: "estas" },
+};
+
+const CATEGORY_ASK = [
+  ["truck", /(?:^|[^\p{L}])(trucks?|pick[\s-]?ups?|trocas?|camionetas?\s+pick[\s-]?up)(?=$|[^\p{L}])/iu],
+  ["suv", /(?:^|[^\p{L}])(suvs?|crossovers?|guaguas?|todoterrenos?)(?=$|[^\p{L}])/iu],
+  ["sedan", /(?:^|[^\p{L}])(sedans?|sed[aá]n|sedanes)(?=$|[^\p{L}])/iu],
+  ["van", /(?:^|[^\p{L}])(vans?|minivans?)(?=$|[^\p{L}])/iu],
+];
+const CAMIONETA_RE = /(?:^|[^\p{L}])camionetas?(?=$|[^\p{L}])/iu;
+const OWN_VEHICLE_RE =
+  /(trade|my\s+(?:truck|suv|car|van|sedan)|mi\s+(?:troca|camioneta|guagua|carro)|tengo\s+una?\s+(?:troca|camioneta|guagua))/iu;
+
+/** Category the buyer is shopping for ("what trucks do you have", "tienen trocas"), or []. */
+function requestedCategories(text) {
+  const src = String(text || "");
+  if (!src || OWN_VEHICLE_RE.test(src)) return [];
+  const keys = CATEGORY_ASK.filter(([, re]) => re.test(src)).map(([key]) => key);
+  if (!keys.length && CAMIONETA_RE.test(src)) return ["truck", "suv"];
+  return keys;
+}
+
+const CARS_INFO = { key: "car", en: "cars", es: "carros", esThese: "estos" };
+
+/**
+ * The word for the cars actually listed: one body style → its word ("sedans");
+ * a mix → "cars". Nothing listed → the asked categories ("sedans or SUVs").
+ */
+function categoryInfoFor(listedRows, asked = []) {
+  const keys = [...new Set(listedRows.map(rowCategory).filter(Boolean))];
+  if (listedRows.length) {
+    return keys.length === 1 && CATEGORY_INFO[keys[0]] ? CATEGORY_INFO[keys[0]] : CARS_INFO;
+  }
+  const infos = asked.map((k) => CATEGORY_INFO[k]).filter(Boolean);
+  if (infos.length === 1) return infos[0];
+  if (!infos.length) return CARS_INFO;
+  return {
+    key: infos.map((i) => i.key).join("_"),
+    en: infos.map((i) => i.en).join(" or "),
+    es: infos.map((i) => i.es).join(" o "),
+    esThese: "estos",
+  };
+}
+
+/** "the truck" / "that sedan" / "la troca" = one car already being discussed, not a category ask. */
+function refersToOneVehicle(text) {
+  const src = String(text || "");
+  const definite =
+    /(?:^|[^\p{L}])(the|that|this|esa|esta|la|el)\s+(?:[\p{L}]+\s+)?(truck|pick[\s-]?up|sedan|sed[aá]n|suv|van|troca|camioneta)(?=$|[^\p{L}])/iu;
+  const browsing =
+    /(?:^|[^\p{L}])(trucks|pick[\s-]?ups|sedans|sedanes|suvs|vans|trocas|camionetas|any|what|which|other|others|otras?|otros?|qu[eé]|cu[aá]les|between|or|o)(?=$|[^\p{L}])/iu;
+  return definite.test(src) && !browsing.test(src);
+}
+
+function rowCategory(row) {
+  const make = String(row.make || "").toLowerCase();
+  if (make === "ram") return "truck";
+  const model = String(row.model || "").toLowerCase().replace(/-/g, " ").replace(/\s+/g, " ").trim();
+  const modelCompact = compact(row.model);
+  const words = model.split(" ");
+  for (const [category, models] of Object.entries(CATEGORY_MODELS)) {
+    for (const name of models) {
+      if (name.includes(" ")) {
+        if (model.includes(name)) return category;
+      } else if (words.includes(name) || modelCompact === name) {
+        return category;
+      }
+    }
+  }
+  return "";
+}
+
 function asksForModel(tokens) {
   return tokens.some((t) => CAR_MODELS.has(t));
 }
@@ -383,6 +487,31 @@ async function matchInventory(
     return result(named, "named");
   }
 
+  // Category ask ("what trucks do you have", "tienen trocas") -> the real rows of that body style.
+  const categories = requestedCategories(kept);
+  const aboutPinned = Boolean(
+    prevPinned && categories.includes(rowCategory(prevPinned)) && refersToOneVehicle(kept)
+  );
+  if (categories.length && !namesSomeCar(tokens) && !aboutPinned) {
+    const inCategory = rows.filter((row) => categories.includes(rowCategory(row)) && !isDismissed(row));
+    if (inCategory.length === 1) {
+      await pinVehicle(leadId, inCategory[0]);
+      return result(inCategory, "named", { category: categoryInfoFor(inCategory, categories) });
+    }
+    if (inCategory.length > 1) {
+      return result(inCategory, "category", {
+        category: categoryInfoFor(inCategory.slice(0, limit), categories),
+        pinnedLabel: "",
+      });
+    }
+    const sample = await findAvailableSample(dealershipId, { limit: Math.min(5, limit) });
+    return result(sample, "browse", {
+      requestedText: rawMessage.slice(0, 80),
+      category: categoryInfoFor([], categories),
+      categoryMissing: true,
+    });
+  }
+
   // Case A: Caller wants a different car/brand not in stock OR is browsing other inventory
   if (isSwitchOrBrowse || namesSomeCar(tokens)) {
     await clearPinnedVehicle(leadId);
@@ -414,6 +543,10 @@ module.exports = {
   PIN_HOURS,
   SWITCH_OR_BROWSE_RE,
   splitDismissed,
+  requestedCategories,
+  rowCategory,
+  categoryInfoFor,
+  refersToOneVehicle,
   tokenize,
   namesVehicle,
   matchInventory,
