@@ -215,6 +215,7 @@ app.use(errorHandler);
 async function start() {
   try {
     await pool.connectDatabase();
+    await require("./src/services/brain/globalGoldenExamples").ensureGlobalExamples();
     try {
       await startModel31Jobs();
     } catch (err) {

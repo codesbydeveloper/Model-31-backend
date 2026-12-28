@@ -9,6 +9,13 @@ const {
   invalidateDealerVoiceCache,
   run31DayVoiceCalibration,
 } = require("./brain/voice31DayLearner");
+const {
+  GLOBAL_DEALER_NAME,
+  isGlobalDealer,
+  decodeIntent,
+  exampleLanguage,
+  addGlobalExample,
+} = require("./brain/globalGoldenExamples");
 
 function parseBoolFilter(val) {
   if (val === undefined || val === null || val === "" || val === "all") return null;
@@ -139,10 +146,12 @@ async function listGoldenExamples(query = {}) {
   const examples = (rows || []).map((r) => ({
     id: r.id,
     dealershipId: r.dealership_id,
-    dealershipName: r.dealership_name || r.dealership_id,
+    dealershipName: isGlobalDealer(r.dealership_id) ? GLOBAL_DEALER_NAME : r.dealership_name || r.dealership_id,
+    isGlobal: isGlobalDealer(r.dealership_id),
+    language: exampleLanguage(r),
     leadId: r.lead_id,
     channel: r.channel,
-    intentTag: r.intent_tag,
+    intentTag: decodeIntent(r.intent_tag).intent,
     snippetText: r.snippet_text,
     qualityScore: r.quality_score,
     verifiedSold: Number(r.verified_sold || 0),
@@ -207,6 +216,42 @@ async function deleteGoldenExample(id) {
   return { ok: true, id: numId };
 }
 
+/** Add a shared example, either from a new snippet or copied from an existing dealer's example. */
+async function createGlobalExample(body = {}) {
+  if (body.sourceId) {
+    const [rows] = await pool.query(
+      `SELECT g.channel, g.intent_tag, g.snippet_text, g.quality_score, d.name AS dealer_name, l.customer_name
+       FROM golden_conversation_examples g
+       LEFT JOIN dealerships d ON d.id = g.dealership_id
+       LEFT JOIN leads l ON l.id = g.lead_id
+       WHERE g.id = ? LIMIT 1`,
+      [Number(body.sourceId)]
+    );
+    const src = rows[0];
+    if (!src) {
+      const err = new Error("Golden example not found");
+      err.status = 404;
+      throw err;
+    }
+    return addGlobalExample({
+      channel: src.channel,
+      language: body.language || exampleLanguage(src),
+      intent: decodeIntent(src.intent_tag).intent,
+      snippet: src.snippet_text,
+      qualityScore: src.quality_score,
+      names: [src.customer_name],
+      dealerNames: [src.dealer_name],
+    });
+  }
+  return addGlobalExample({
+    channel: body.channel,
+    language: body.language,
+    intent: body.intentTag || "general",
+    snippet: body.snippetText,
+    qualityScore: body.qualityScore,
+  });
+}
+
 async function runVoiceLearningNow({ dealershipId = null } = {}) {
   const result = await run31DayVoiceCalibration({
     force: true,
@@ -221,5 +266,6 @@ module.exports = {
   listGoldenExamples,
   setGoldenExampleApproved,
   deleteGoldenExample,
+  createGlobalExample,
   runVoiceLearningNow,
 };

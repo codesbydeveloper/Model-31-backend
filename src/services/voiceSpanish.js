@@ -191,7 +191,11 @@ const SPELLED_PRICE_RE = new RegExp(
 
 /** Spelled-out prices back to "$42,500" so the price-floor guard can check them. */
 function spelledPricesToDigits(text) {
-  return String(text || "").replace(SPELLED_PRICE_RE, (match, phrase) => {
+  const mixed = String(text || "").replace(
+    /(?:\$\s?)?\b(\d{1,3}(?:\.\d+)?)\s*(?:mil|thousand)\s+(?:d[oó]lares|dollars|bucks)\b/giu,
+    (_, n) => `$${Math.round(Number(n) * 1000).toLocaleString("en-US")}`
+  );
+  return mixed.replace(SPELLED_PRICE_RE, (match, phrase) => {
     const amount = wordsToNumber(phrase);
     if (!(amount >= 1000)) return match;
     return `$${amount.toLocaleString("en-US")}`;
@@ -235,7 +239,7 @@ function inventorySpokenAnswerEs(top) {
 }
 
 function spanishVoiceFallback({ dealershipName, label, priceBit, bookedLabel, noExact }) {
-  if (bookedLabel) return `Quedó agendada su cita para ${bookedLabel}. Lo esperamos.`;
+  if (bookedLabel) return `Quedó agendada su cita para ${bookedLabel}. Le esperamos.`;
   if (noExact) {
     return `Ahora mismo no veo esa unidad en el lote de ${dealershipName}. ¿Quiere que le mencione otras similares?`;
   }

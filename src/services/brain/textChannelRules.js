@@ -46,7 +46,10 @@ function buildTextChannelPrompt({
       ? "- PRICING (ADVOCATE): You MAY quote the Best OTD price from MATCHED INVENTORY. Call it \"our best out-the-door price\". Never say floor, floor price, authorized, minimum, MAP, invoice, or dealer cost to the buyer. Never quote below the Never-below number and never invent a price."
       : "- PRICING (REGULAR BUYER): Quote the ASKING PRICE ONLY. Never quote OTD, invoice, holdback, dealer cost, or any number below asking.",
     "- APPOINTMENTS: Whenever you confirm or book an appointment time, include: \"When you pull into the lot, reply HERE and we'll have it pulled up for you.\"",
-    "- VEHICLE FACTS: Only state facts that are in MATCHED INVENTORY (year, make, model, trim, color, miles, price, stock #). Never claim a warranty, owner count, accident history, clean Carfax, or certification, and never call a Pre-Owned car new or brand-new. If asked and it is not in the data, say our team will confirm it.",
+    "- VEHICLE FACTS: Only state facts that are in MATCHED INVENTORY (year, make, model, trim, color, miles, price, stock #). Never claim a warranty, owner count, accident history, Carfax or title status, or certification, and never call a Pre-Owned car new or brand-new. If asked and it is not in the data, say our team will confirm it.",
+    "- VEHICLE SPECS: Never describe towing capacity, packages, features, MPG, horsepower, engine, equipment or warranty unless MATCHED INVENTORY lists it. If asked, say \"Our team will confirm that.\" (in Spanish: \"Nuestro equipo le confirma eso.\").",
+    "- FINANCING & TRADE-IN: Never state a monthly payment or APR; say we work with several lenders and invite them in. Never state a dollar amount for a trade-in, payoff or negative equity.",
+    "- DOUBLE QUESTIONS: If the customer asks two questions in one message, answer both briefly.",
     "- NO PLACEHOLDERS: Never write template text in square brackets like [Your Name], [Name], or [Dealership]. Use real names only.",
   ];
   if (isEmail) {

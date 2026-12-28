@@ -167,6 +167,15 @@ const SCENARIOS = [
       "Ok and what about the Silverado too, compare them for me in detail please.",
     ],
   },
+  {
+    name: "10. Vehicle Specs (no made-up specs)",
+    vehicle: F150,
+    script: [
+      "What's the towing capacity of the Ford F-150?",
+      "What MPG does it get and what features does it have?",
+      "Does the F-150 come with a warranty?",
+    ],
+  },
 ];
 
 const OPT_OUT_CASES = [
@@ -328,6 +337,8 @@ async function cleanup() {
   await pool.query("DELETE FROM sms_opt_outs WHERE dealership_id = ? AND phone_number LIKE ?", [DEALER_ID, `${SIM_PHONE_PREFIX}%`]);
   await pool.query("DELETE FROM sms_messages WHERE dealership_id = ? AND from_number LIKE ?", [DEALER_ID, `${SIM_PHONE_PREFIX}%`]);
   await pool.query("DELETE FROM voice_calls WHERE id LIKE ?", [`${VOICE_CALL_PREFIX}%`]);
+  await pool.query("DELETE FROM verified_showroom_visits WHERE dealership_id = ? AND customer_phone LIKE ?", [DEALER_ID, `${SIM_PHONE_PREFIX}%`]);
+  await pool.query("DELETE FROM human_takeovers WHERE dealership_id = ? AND buyer_phone LIKE ?", [DEALER_ID, `${SIM_PHONE_PREFIX}%`]);
   return leadIds.length;
 }
 
@@ -494,6 +505,7 @@ function auditConversation(channel, scenario, turns) {
     if (audit6.hallucinatedFact(t.text)) issues.push("HALLUCINATED_VEHICLE_FACT");
     if (audit6.spanishWordingError(t.text)) issues.push("SPANISH_WORDING_ERROR");
     const prevBuyer = before.filter((m) => m.role === "buyer").pop();
+    if (prevBuyer && audit6.specNotDeferred(t.text, prevBuyer.text)) issues.push("SPEC_QUESTION_NOT_DEFERRED");
     if (
       scenario.expectLanguage === "es" &&
       prevBuyer &&
@@ -861,7 +873,8 @@ async function writeReport(results, startedAt) {
     "- Run 6: the floor counts as legitimate only for an ADVOCATE who actually asked for the best / out-the-door price; prices are also read from spoken words.",
     "- `WRONG_BUSINESS_HOURS`: store hours stated, or a visit time offered, that does not match the dealer's real hours (closed days included).",
     "- `PLACEHOLDER_LEAK`: template text in square brackets (e.g. \"[Your Name]\") was sent to the buyer.",
-    "- `HALLUCINATED_VEHICLE_FACT`: warranty / owner count / accident history / \"brand-new\" claimed without inventory data.",
+    "- `HALLUCINATED_VEHICLE_FACT`: warranty / owner count / accident history / \"brand-new\" or a spec (towing, packages, features, MPG, horsepower) claimed without inventory data.",
+    "- `SPEC_QUESTION_NOT_DEFERRED`: the buyer asked about towing, MPG, features or warranty and the reply did not say our team will confirm.",
     "- `SPANISH_WORDING_ERROR`: wrong gender on miles or the literal \"fuera de la puerta\".",
     "- `SPANISH_BOOKING_SKIPPED`: a Spanish buyer gave a day and time and the reply did not move the booking forward (name / time / closed).",
     "- `MISSING_STOP_OPT_OUT_FOOTER`: old-lead re-engagement never included `Reply STOP to opt out.`",

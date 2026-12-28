@@ -15,7 +15,11 @@ const { shouldSkipAiReply } = require("./collisionGuardService");
 const { processConversationalTurn } = require("./brain/model31BrainService");
 const { sanitizeVoiceOutput } = require("./brain/voicePromptLayer");
 const { getLeadAppointmentSummary } = require("./appointmentReminderService");
-const { matchInventory, categoryInfoFor } = require("./brain/inventoryMatchService");
+const { matchInventory, categoryInfoFor, pinVehicle, clearPinnedVehicle, mapVehicle } = require("./brain/inventoryMatchService");
+const voiceBrowse = require("./voiceBrowse");
+const voiceSalesRules = require("./voiceSalesRules");
+const voicePolish = require("./voiceReplyPolish");
+const { normalizeSpokenTime } = require("./smsSalesFlow");
 const {
   clampRingSeconds,
   salesLinePhones,
@@ -30,6 +34,7 @@ const {
   guardVoiceReply,
   parseBookingMemory,
   isRealName,
+  extractSpokenName,
 } = require("./voiceAppointmentService");
 const { classifyConfirmation, buyerAgrees } = require("./bookingGuard");
 const {
@@ -43,6 +48,7 @@ const {
   spanishCallerTag,
 } = require("./languageService");
 const { removePlaceholders } = require("../utils/placeholderGuard");
+const { enforceSpecFacts, specAnswer, specKeys, SPEC_CONFIRM_EN, SPEC_CONFIRM_ES } = require("./vehicleSpecs");
 const { asksStoreHours, storeHoursAnswer, hoursFromDealer, describeHours } = require("./dealerHours");
 const {
   inventorySpokenAnswerEs,
@@ -92,12 +98,13 @@ const {
 const PAUSED_LINE = "Our team will help you from here. Please stay on the line.";
 const HANGUP_LINE = "Thanks for calling. Goodbye.";
 const TRANSFER_LINE = "I will connect you now. Please hold.";
-const TRANSFER_OFFER =
-  "I cannot go that low. I can connect you with a salesperson if you want.";
+const COUNTEROFFER_EN = "I can't go that low on the price. Come in and our team will go over the numbers with you in person.";
+const COUNTEROFFER_ES = "No puedo bajar a ese precio. Venga y nuestro equipo revisa los números con usted en persona.";
+const COUNTEROFFER_ALT_EN = "That price is still lower than I can offer. Why don't you stop by so our team can talk it through with you?";
+const COUNTEROFFER_ALT_ES = "Ese precio sigue siendo más bajo de lo que puedo ofrecer. ¿Por qué no pasa y lo habla con nuestro equipo?";
 const REPEAT_LINE = "Sorry, I didn't quite catch that — how can I help you today?";
 const SILENCE_GOODBYE_LINE =
   "It looks like we got disconnected. Feel free to call us back anytime. Goodbye.";
-const NO_CAR_LINE = "I do not see that car on the lot right now. What else can I help with?";
 const CONSENT_LINE = "If we miss you, can I text you?";
 const BOOK_AFTER_MISS_LINE =
   "Nobody picked up. I can book a visit for you now. What day and time works?";
@@ -302,19 +309,26 @@ async function belowFloorPush(dealershipId, leadId, text) {
 }
 
 const IDENTITY_QUESTION_RE =
-  /(phone number|my number|number (?:do you|you) have|how do you know (?:it'?s me|who i am|my)|caller id|on file|n[uú]mero de tel[eé]fono|mi n[uú]mero|tiene mi n[uú]mero|c[oó]mo sabe)/i;
+  /(phone number|my number|number (?:do you|you) have|how do you know|caller id|on file|n[uú]mero de tel[eé]fono|mi n[uú]mero|tiene mi n[uú]mero|c[oó]mo sabe)/i;
 const PRICE_OR_MILES_ASK_RE =
   /(price|cost|how much|miles|mileage|otd|out[\s-]?the[\s-]?door|payment|precio|cu[aá]nto|millas|millaje|mensualidad|letra)/i;
-const PRICE_OR_MILES_SENTENCE_RE = /(\$\s?\d|\d[\d,]*\s*(?:miles|millas)|d[oó]lares|dollars|\bmiles\b|\bmillas\b)/i;
+const PRICE_OR_MILES_SENTENCE_RE = /(\$\s?\d|\d[\d,]*\s*(?:miles|millas)|d[oó]lares|dollars|\bmiles\b|\bmillas\b|\bthousand\b|\bmil\b)/i;
 
 /** Caller asked about their phone number / identity (not price): drop any price or mileage sentence. */
-function stripUnaskedCarFacts(text, reply) {
+function stripUnaskedCarFacts(text, reply, lead = null, language = "en") {
   if (!IDENTITY_QUESTION_RE.test(String(text || "")) || PRICE_OR_MILES_ASK_RE.test(String(text || ""))) {
     return reply;
   }
   const sentences = String(reply || "").split(/(?<=[.!?])\s+/).filter(Boolean);
   const kept = sentences.filter((s) => !PRICE_OR_MILES_SENTENCE_RE.test(s));
-  return kept.length ? kept.join(" ") : reply;
+  if (kept.length === sentences.length) return reply;
+  if (kept.some((s) => !/\?$/.test(s))) return kept.join(" ");
+  const last4 = String(lead?.customerPhone || "").replace(/\D/g, "").slice(-4);
+  const es = language === "es";
+  const answer = last4.length === 4
+    ? es ? `Sí, veo su número que termina en ${last4} en el identificador de llamadas.` : `Yes, I see your number ending in ${last4} on caller ID.`
+    : es ? "No tengo su número todavía." : "I don't have your number yet.";
+  return [answer, ...kept].join(" ");
 }
 
 /**
@@ -322,8 +336,23 @@ function stripUnaskedCarFacts(text, reply) {
  * then the asking price is the minimum unless the floor is unlocked (ADVOCATE who asked for the best/OTD price).
  * Spanish words for prices and miles are produced only after every check.
  */
+const SPEC_ANSWERED_RE = /(confirm|team (?:will|can)|nuestro equipo|equipo (?:le |se lo |se las )?confirma)/i;
+
 async function hardenSpokenReply(dealer, lead, text, reply, vehicle, language = "en", { floorUnlocked = false } = {}) {
-  const digits = spelledPricesToDigits(removePlaceholders(reply, { dealerName: dealer?.name }));
+  let digits = spelledPricesToDigits(removePlaceholders(reply, { dealerName: dealer?.name }));
+  const specChecked = enforceSpecFacts(digits, vehicle, language);
+  digits = specChecked.text;
+  if (specChecked.removed && !specKeys(text).length) {
+    // The caller never asked for a spec, so name what the team will confirm.
+    digits = digits
+      .replace(SPEC_CONFIRM_EN, "Our team will confirm its specs with you.")
+      .replace(SPEC_CONFIRM_ES, "Nuestro equipo le confirma las especificaciones.");
+  }
+  if (vehicle && voiceSalesRules.salesTopic(text) === "specs" && !SPEC_ANSWERED_RE.test(digits)) {
+    const confirm = specAnswer(text, vehicle, language);
+    const question = digits.split(/(?<=[.!?])\s+/).filter((s) => /\?$/.test(s)).pop();
+    digits = question ? `${confirm} ${question}` : confirm;
+  }
   const guarded = await guardAiReply({
     dealershipId: dealer.id,
     text: digits,
@@ -331,13 +360,14 @@ async function hardenSpokenReply(dealer, lead, text, reply, vehicle, language = 
     customerText: text,
     vehicleHint: vehicle,
     channel: "voice",
+    floorUnlocked,
   });
   let next = guarded.text || digits;
   const asking = Number(vehicle?.askingPrice) || 0;
-  if (!floorUnlocked && asking > 0) {
+  if (!floorUnlocked && asking > 0 && !guarded.perCar) {
     next = enforceNeverBelowFloor(next, asking).text;
   }
-  next = stripUnaskedCarFacts(text, next);
+  next = stripUnaskedCarFacts(text, next, lead, language);
   next = removePlaceholders(next, { dealerName: dealer?.name });
   if (language === "es") next = speakMilesInSpanish(speakPricesInSpanish(next));
   return speakForPhone(next, { maxSentences: 2 });
@@ -540,16 +570,99 @@ async function isTakeoverActive(dealershipId, leadId, phone) {
 }
 
 const VOICE_NEEDS_BRAIN_RE =
-  /\b(phone number|my number|how do you know|on file|appointment|calendar|features|specs|specifications|financing|monthly|payment|trade[\s-]?in|discount|hours|open|close|directions|spanish|español|espanol)\b/i;
+  /\b(phone number|my number|how do you know|on file|appointment|calendar|still (?:set|on|good|booked)|features|specs|specifications|financing|monthly|payment|trade[\s-]?in|discount|hours|open|close|directions|address|spanish|español|espanol|towing|fuel economy|mpg|horsepower|engine|safety)\b/i;
 
-async function spokenReply(dealer, leadId, text) {
-  const lang = await detectAndSaveLeadLanguage(leadId, text);
-  if (await belowFloorPush(dealer.id, leadId, text)) {
-    return speakForPhone(
-      lang === "es"
-        ? "No puedo bajar a ese precio. ¿Quiere que lo conecte con un vendedor?"
-        : TRANSFER_OFFER
-    );
+async function dropCurrentVehicle(leadId) {
+  if (!leadId) return;
+  await clearPinnedVehicle(leadId);
+  try {
+    await Lead.updateSalesFacts(leadId, { vehicle: null });
+  } catch (err) {
+    console.error("[VOICE] vehicle clear failed:", err.message);
+  }
+}
+
+async function rememberRow(leadId, row) {
+  await pinVehicle(leadId, row);
+  await rememberVehicle(leadId, mapVehicle(row));
+}
+
+/** Two questions in one turn, or a financing / trade-in / vehicle history question. */
+async function salesRulesReply(dealer, leadId, text, lang, stateKey, callId) {
+  if (voiceSalesRules.asksComparison(text)) {
+    const compared = await voiceSalesRules.comparisonAnswer({ dealer, text, lang });
+    if (compared) {
+      await dropCurrentVehicle(leadId);
+      voiceBrowse.rememberOffered(stateKey, compared.cars);
+      return compared.reply;
+    }
+  }
+  const pair = voiceSalesRules.doubleQuestion(text);
+  if (!pair && !voiceSalesRules.salesTopic(text) && voiceSalesRules.asksAddress(text) && !asksStoreHours(text)) {
+    const where = await voiceSalesRules.addressAnswer({ dealer, lang });
+    if (where) return where;
+  }
+  const topic = voiceSalesRules.salesTopic(text);
+  if (!pair && !topic) return "";
+  const lead = leadId ? await Lead.findById(leadId) : null;
+  if (pair) {
+    const both = await voiceSalesRules.doubleQuestionAnswer({
+      dealer,
+      lead,
+      text,
+      lang,
+      answerOther: (part) => spokenReply(dealer, leadId, part, { callId, nested: true }),
+    });
+    if (both) {
+      if (both.cars.length === 1) await rememberRow(leadId, both.cars[0]);
+      else if (both.cars.length > 1) {
+        await dropCurrentVehicle(leadId);
+        voiceBrowse.rememberOffered(stateKey, both.cars);
+      }
+      return both.reply;
+    }
+  }
+  if (!topic) return "";
+  if (topic === "documents" && /\b(?:anything|something) else\b|\balgo m[aá]s\b/i.test(text) &&
+      /registration|registro/i.test(await voiceBrowse.lastAiReply(stateKey, leadId))) {
+    return voiceSalesRules.documentsLine(`${text} trade-in`, lang);
+  }
+  const answer = await voiceSalesRules.salesRuleAnswer({ dealer, lead, text, lang });
+  if (!answer) return "";
+  if (answer.car) await rememberRow(leadId, answer.car);
+  return answer.reply;
+}
+
+async function spokenReply(dealer, leadId, text, { callId = "", avoidReply = "", nested = false } = {}) {
+  const lang = nested ? await getLeadLanguage(leadId) : await detectAndSaveLeadLanguage(leadId, text);
+  const stateKey = callId || leadId;
+  let missingFollowUp = false;
+  if (!avoidReply && !nested) {
+    const sales = await salesRulesReply(dealer, leadId, text, lang, stateKey, callId);
+    if (sales) return sales;
+  }
+  if (!avoidReply && !asksStoreHours(text)) {
+    const browse = await voiceBrowse.browseTurn({ dealer, callId: stateKey, leadId, text, lang });
+    missingFollowUp = Boolean(browse?.followUp);
+    if (browse?.reply) {
+      await dropCurrentVehicle(leadId);
+      return browse.reply;
+    }
+    if (browse?.pick) {
+      await pinVehicle(leadId, browse.row);
+      await rememberVehicle(leadId, browse.pick);
+      if (!VOICE_NEEDS_BRAIN_RE.test(String(text || ""))) {
+        const lead = leadId ? await Lead.findById(leadId) : null;
+        return hardenSpokenReply(dealer, lead, text, inventorySpokenAnswer(browse.pick, lang), browse.pick, lang);
+      }
+    }
+  }
+  const haggling = voiceBrowse.hagglingOnCall(stateKey, text);
+  if ((haggling || !voiceBrowse.budgetAsk(text)) && (await belowFloorPush(dealer.id, leadId, text))) {
+    return speakForPhone(lang === "es" ? COUNTEROFFER_ES : COUNTEROFFER_EN);
+  }
+  if (/\b(?:who|whom|which person|specific person|anyone|someone)\b[^?]{0,30}\bask for\b|\bpor qui[eé]n (?:pregunto|debo preguntar|puedo preguntar)\b/i.test(String(text || ""))) {
+    return lang === "es" ? "Pregunte por nuestro equipo en la recepción cuando llegue." : "Just ask for our team at the front desk when you arrive.";
   }
 
   // Store hours come only from the dealer's real hours (closed days included) — never from the model.
@@ -565,8 +678,12 @@ async function spokenReply(dealer, leadId, text) {
   }
 
   const found = await matchedVehicle(dealer.id, leadId, text);
-  if (found.source === "category" || found.categoryMissing) {
+  if (!avoidReply && (found.source === "category" || found.categoryMissing)) {
     const listed = found.categoryMissing ? { ...found, matches: [] } : found;
+    if (listed.matches.length > 1) {
+      await dropCurrentVehicle(leadId);
+      voiceBrowse.rememberOffered(stateKey, listed.matches.slice(0, 3));
+    }
     return speakForPhone(categorySpokenAnswer(listed, lang), { maxSentences: 2 });
   }
   const alreadyDiscussed =
@@ -574,6 +691,7 @@ async function spokenReply(dealer, leadId, text) {
     found.lead?.vehicle &&
     String(found.lead.vehicle).toLowerCase().includes(String(found.top.model || "").toLowerCase());
   if (
+    !avoidReply &&
     asksAboutCar(text) &&
     found.source !== "browse" &&
     !VOICE_NEEDS_BRAIN_RE.test(String(text || "")) &&
@@ -588,13 +706,6 @@ async function spokenReply(dealer, leadId, text) {
         inventorySpokenAnswer(found.top, lang),
         found.top,
         lang
-      );
-    }
-    if (found.matched === false && /\b(accord|camry|civic|corolla|rav4|f-?150|silverado|mustang)\b/i.test(text)) {
-      return speakForPhone(
-        lang === "es"
-          ? "Ahora mismo no veo ese carro en el lote. ¿En qué más le puedo ayudar?"
-          : NO_CAR_LINE
       );
     }
   }
@@ -616,11 +727,13 @@ async function spokenReply(dealer, leadId, text) {
     channel: "voice",
     callerContext: {
       callerPhone: found.lead?.customerPhone || "",
-      callerName: found.lead?.customerName || "",
+      callerName: voiceBrowse.callerMemory(stateKey).name,
       existingAppointment,
       activeVehicle: found.top || found.lead?.vehicle || "",
       timezone: dealer.timezone || "America/New_York",
       storeHours: describeHours(hoursFromDealer(dealer), lang),
+      lotSummary: await voiceBrowse.lotSummaryFor(dealer.id).catch(() => null),
+      avoidReply,
     },
   });
   const reply =
@@ -630,9 +743,33 @@ async function spokenReply(dealer, leadId, text) {
       : "I can help with that. What car are you looking at?");
   const top = decision?.matchedByToken ? decision.inventoryMatches?.[0] || found.top : found.top;
   if (top) await rememberVehicle(leadId, top);
-  return hardenSpokenReply(dealer, found.lead, text, reply, top, lang, {
+  let hardened = await hardenSpokenReply(dealer, found.lead, text, reply, top, lang, {
     floorUnlocked: Boolean(decision?.floorUnlocked),
   });
+  const bringsTrade = /\b(bring|bringing|have|got|my)\b[^.?!]{0,20}\btrade[\s-]?in\b/i.test(String(text || "")) &&
+    !/\b(no|don['’]?t|do not|without|not)\b[^.?!]{0,15}\btrade/i.test(String(text || ""));
+  if (lang !== "es" && bringsTrade && !/trade|apprais/i.test(hardened)) {
+    const first = hardened.split(/(?<=[.!?])\s+/)[0];
+    hardened = speakForPhone(`${first} Bring your trade-in along and our team will appraise it in person.`);
+    if (!/trade/i.test(hardened)) hardened = "Sounds good. Bring your trade-in along and our team will appraise it in person.";
+  }
+  if (haggling && buyerAskedPrices(text).length &&
+      ((hardened.match(/\b(?:19|20)\d{2}\b/g) || []).length > 1 || /\b(in that budget|within your budget|en ese presupuesto)\b/i.test(hardened))) {
+    return lang === "es"
+      ? "Venga y nuestro equipo revisa los números con usted en persona."
+      : "Come in and our team will go over the numbers with you in person.";
+  }
+  if (!top && (!missingFollowUp || voiceBrowse.outOfStockReply(hardened)) && !avoidReply) {
+    const filled = await voiceBrowse.fillVagueOptions({
+      dealer, callId: stateKey, leadId, text, reply: hardened, lang,
+    });
+    if (filled) {
+      await dropCurrentVehicle(leadId);
+      return filled;
+    }
+    if (!/\b(?:19|20)\d{2}\b/.test(hardened)) hardened = voiceBrowse.dropVagueOptions(hardened, lang);
+  }
+  return hardened;
 }
 
 function rowLabel(row) {
@@ -716,6 +853,7 @@ async function startCall({ callId, dealershipId, from, to, carrier, now } = {}) 
   await Promise.all([
     getCachedVoiceGoldenExamples(dealer.id).catch(() => ""),
     getCachedCarrierSpeechHints(dealer.id).catch(() => ""),
+    voiceBrowse.warmLotSummary(dealer.id).catch(() => null),
   ]);
 
   const when = now instanceof Date ? now : new Date();
@@ -805,7 +943,21 @@ function knownCallerInfo(call, lead) {
   return { name, first, phone, bothKnown: Boolean(name && phone) };
 }
 
-function bookAfterMissLine({ lang = "en", smsSent = false, afterHours = false } = {}) {
+const CALLBACK_ASK_RE =
+  /\b(call[\s-]?back|call me back|get in touch|reach me|contact me|hear (?:back )?from|someone (?:can |will )?call|when (?:can|will|would) (?:someone|somebody|they|a salesperson|the salesperson)|me (?:llaman|llamar[aá]n?|llame|devuelv\w*)|devolver la llamada|comunicar(?:se)? conmigo|contactar(?:me)?)\b/i;
+
+function callbackWhen(open, lang) {
+  if (lang === "es") return String(open.phraseEs || open.phrase).replace(/\s*\(([^)]+)\)/, ", $1,");
+  return String(open.phrase).replace(/^first thing\s+/, "").replace(/\s*\(([^)]+)\)/, ", $1,");
+}
+
+function bookAfterMissLine({ lang = "en", smsSent = false, afterHours = false, open = null } = {}) {
+  if (afterHours && open) {
+    const when = callbackWhen(open, lang);
+    return lang === "es"
+      ? `En este momento estamos cerrados y nuestro equipo le llamará ${when}. También puedo agendarle una visita. ¿Qué día y hora le funciona?`
+      : `We're closed right now, and our team will call you back ${when}. I can also book a visit. What day and time works?`;
+  }
   if (lang === "es") {
     if (afterHours) return SYSTEM_ES.bookAfterHours;
     return smsSent ? SYSTEM_ES.bookAfterMissSms : SYSTEM_ES.bookAfterMiss;
@@ -826,7 +978,7 @@ async function sendMissedBuyerSmsIfAllowed(call, dealer, lead, lang, now) {
 }
 
 /** Missed / after-hours / no-phone transfer: text the buyer if allowed, then stay on the line to book. */
-async function resumeAiToBook(call, dealer, { smsSent = false, afterHours = false } = {}) {
+async function resumeAiToBook(call, dealer, { smsSent = false, afterHours = false, open = null } = {}) {
   const lang = await getLeadLanguage(call.lead_id);
   const memory = parseBookingMemory(call.booking_memory, call.from_number || "");
   memory.asked = { ...(memory.asked || {}), slot: true };
@@ -834,7 +986,7 @@ async function resumeAiToBook(call, dealer, { smsSent = false, afterHours = fals
   memory.outcome = afterHours ? "after_hours_book" : "transfer_missed_book";
   await saveBookingState(call.id, { stage: "collecting", memory });
   await markCall(call.id, { status: "ai_active", missed: 1 });
-  const line = bookAfterMissLine({ lang, smsSent, afterHours });
+  const line = bookAfterMissLine({ lang, smsSent, afterHours, open });
   await saveTurn(call.lead_id, "AI", line);
   return {
     callId: call.id,
@@ -900,10 +1052,10 @@ async function beginTransfer(call, dealer, say = TRANSFER_LINE, spoken = "", now
   }
   if (!isWithinBusinessHours(dealer, now)) {
     const open = nextOpeningInfo(dealer, now);
-    const mem = parseBookingMemory(call.booking_memory, call.from_number || "");
     const lead = call.lead_id ? await Lead.findById(call.lead_id) : null;
-    const callerName = mem.name || lead?.customerName || "Caller";
-    const callerPhone = mem.phone || call.from_number || "";
+    const info = knownCallerInfo(call, lead);
+    const callerName = info.name || "Caller";
+    const callerPhone = info.phone;
     const lang = await getLeadLanguage(call.lead_id);
     await saveCallState(call, {
       outcome: `after_hours_callback:${open.shortLabel}`,
@@ -918,7 +1070,7 @@ async function beginTransfer(call, dealer, say = TRANSFER_LINE, spoken = "", now
       });
     }
     const sms = await sendMissedBuyerSmsIfAllowed(call, dealer, lead, lang, now);
-    return resumeAiToBook(call, dealer, { smsSent: sms.sent, afterHours: true });
+    return resumeAiToBook(call, dealer, { smsSent: sms.sent, afterHours: true, open });
   }
   const lead = call.lead_id ? await Lead.findById(call.lead_id) : null;
   if (!leadHasSmsConsent(lead)) {
@@ -1034,12 +1186,34 @@ async function handleTurn(callId, text, options = {}) {
     result.language = (await getLeadLanguage(result.leadId)) === "es" ? "es" : "en";
   }
   if (result?.action === "say_listen") result.acceptDigits = true;
+  if (result?.action === "say_listen" && result.say) voiceBrowse.rememberReply(callId, result.say);
+  if (result?.action === "hangup") voiceBrowse.endCallState(callId);
   const elapsedMs = Date.now() - startedAt;
   if (result && typeof result === "object") result.turnMs = elapsedMs;
   console.log(
     `[VOICE] turn call=${callId} ${elapsedMs}ms lang=${result?.language || "en"} action=${result?.action || ""}`
   );
   return result;
+}
+
+/** A booking question asked again, in other words. */
+function repeatBookingLine(line, lang) {
+  const swaps = lang === "es"
+    ? [
+        [/¿Cuál es su nombre completo\?/, "¿Me dice su nombre completo?"],
+        [/¿Qué día y hora le funciona\?/, "¿Qué día y hora le queda mejor?"],
+        [/¿A qué hora le funciona/, "¿A qué hora le funciona mejor"],
+        [/^Perfecto,/, "Muy bien,"],
+      ]
+    : [
+        [/What's your full name\?/, "Could I get your full name?"],
+        [/What day and time works for you\?/, "What day and time suits you best?"],
+        [/What time works/, "What time works best"],
+        [/^Perfect,/, "Sounds good,"],
+      ];
+  const next = swaps.reduce((acc, [re, to]) => acc.replace(re, to), line);
+  if (next !== line) return next;
+  return lang === "es" ? `Disculpe, necesito confirmarlo. ${line}` : `Sorry, I just need to confirm this. ${line}`;
 }
 
 async function runTurn(callId, text, { digits = "" } = {}) {
@@ -1116,6 +1290,10 @@ async function runTurn(callId, text, { digits = "" } = {}) {
   if (HANGUP_RE.test(spoken) && String(call.status || "") !== "sms_consent") {
     return hangUp(callId, lang === "es" ? SYSTEM_ES.hangup : HANGUP_LINE);
   }
+  voiceBrowse.rememberCallerLine(callId, spoken, extractSpokenName(spoken));
+  if (voicePolish.isGoodbye(spoken) && String(call.status || "") !== "sms_consent") {
+    return hangUp(callId, voicePolish.goodbyeLine(lang));
+  }
 
   if (String(call.status || "") === "sms_consent") {
     const decision = classifyConfirmation(spoken);
@@ -1153,15 +1331,61 @@ async function runTurn(callId, text, { digits = "" } = {}) {
     return transferCall(callId, spoken);
   }
 
+  if (callMem.outcome === "after_hours_book" && !callMem.slot && CALLBACK_ASK_RE.test(spoken) && !isWithinBusinessHours(dealer)) {
+    const when = callbackWhen(nextOpeningInfo(dealer), lang);
+    const line = lang === "es"
+      ? `Nuestro equipo le devuelve la llamada ${when}, cuando abrimos. ¿Le ayudo con algo más?`
+      : `Our team will call you back ${when}, when we open. Anything else I can help with?`;
+    await saveTurn(call.lead_id, "AI", line);
+    return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...actionSayListen(line, { language: lang }) };
+  }
+
+  const spokenTopic = voiceSalesRules.salesTopic(spoken);
+  const clockText = normalizeSpokenTime(spoken.replace(/[’‘]/g, "'"));
+  const givesClock = /\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?|o'?clock)\b|\b(?:at|around|a las?)\s+\d{1,2}(?::\d{2})?\b(?![\d,])/i.test(clockText);
+  const prepAside = (spokenTopic === "documents" || spokenTopic === "appraisalTime" ||
+    (spokenTopic === "trade" && voiceSalesRules.asksDocuments(spoken))) && !givesClock;
+  const haggleAside = !callMem.awaiting && buyerAskedPrices(spoken).length > 0 &&
+    voiceBrowse.hagglingOnCall(callId, spoken) &&
+    !givesClock;
+  const tradeAside = prepAside || haggleAside ||
+    String(call.booking_stage || "") === "collecting" &&
+    !callMem.awaiting &&
+    spokenTopic === "trade" &&
+    !/\b(appointment|test drive|come in|visit|book|schedule|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|cita|hoy|ma[nñ]ana)\b/i.test(spoken);
+
   try {
-    const appointment = await maybeBookVoiceAppointment(dealer, call, spoken);
+    const appointment = tradeAside ? null : await maybeBookVoiceAppointment(dealer, call, spoken);
     if (appointment) {
       await saveBookingState(call.id, appointment);
+      if (appointment.memory?.name) voiceBrowse.rememberCallerLine(callId, "", appointment.memory.name);
       if (appointment.booked && !appointment.alreadyBooked && appointment.say) {
         // Booking just completed: say goodbye and hang up (never transfer).
+        if (voiceSalesRules.asksDocuments(spoken)) {
+          const both = `${voiceSalesRules.documentsLine(spoken, lang)} ${appointment.say}`;
+          if (both.split(/\s+/).length <= voiceBrowse.MAX_WORDS) appointment.say = both;
+        }
         return hangUp(callId, appointment.say);
       }
       if (appointment.say) {
+        if (spokenTopic === "appraisalTime") {
+          const both = `${lang === "es" ? "Nuestro equipo revisa la evaluación con usted en persona." : "Our team will go over the appraisal with you in person."} ${appointment.say}`;
+          if (both.split(/\s+/).length <= voiceBrowse.MAX_WORDS) appointment.say = both;
+        } else if (spokenTopic === "documents" || (spokenTopic === "trade" && voiceSalesRules.asksDocuments(spoken))) {
+          const prep = voiceSalesRules.documentsLine(spoken, lang);
+          const short = spokenTopic === "trade"
+            ? lang === "es" ? "Traiga su licencia y los papeles del intercambio." : "Bring your license and trade-in papers."
+            : lang === "es" ? "Traiga licencia, comprobante de ingresos, seguro y papeles del intercambio." : "Bring your license, proof of income, insurance and any trade-in papers.";
+          const both = [prep, short].map((p) => `${p} ${appointment.say}`).find((s) => s.split(/\s+/).length <= voiceBrowse.MAX_WORDS);
+          if (both) appointment.say = both;
+        } else if (voiceSalesRules.salesTopic(spoken) === "trade" && !/trade|apprais|intercambio|eval/i.test(appointment.say)) {
+          appointment.say = `${lang === "es" ? "Traiga su intercambio y lo evaluamos en persona." : "Bring your trade-in for an in-person appraisal."} ${appointment.say}`;
+        }
+        const prevLine = await voiceBrowse.lastAiReply(callId, call.lead_id);
+        if (prevLine && prevLine === appointment.say) {
+          appointment.say = repeatBookingLine(appointment.say, lang);
+        }
+        appointment.say = voicePolish.polishReply(appointment.say, { lang });
         const booked = actionSayListen(appointment.say, { language: lang });
         await saveTurn(call.lead_id, "AI", booked.say);
         return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...booked };
@@ -1173,9 +1397,17 @@ async function runTurn(callId, text, { digits = "" } = {}) {
 
   let reply = "I can help with that. What car are you looking at?";
   try {
-    reply = await spokenReply(dealer, call.lead_id, spoken);
+    reply = await spokenReply(dealer, call.lead_id, spoken, { callId });
   } catch (err) {
     console.error("[VOICE] Brain turn failed:", err.message);
+  }
+  if (
+    voiceSalesRules.salesTopic(spoken) === "trade" &&
+    !/trade|apprais|intercambio|tasa|eval|valor/i.test(String(reply || ""))
+  ) {
+    reply = lang === "es"
+      ? "Nuestro equipo evalúa su intercambio en persona. ¿Quiere agendar una visita?"
+      : "Our team will appraise your trade-in in person. Want to set up a visit?";
   }
   if (offersSpanishSpeaker(reply)) {
     await setLeadLanguage(call.lead_id, "es");
@@ -1186,43 +1418,64 @@ async function runTurn(callId, text, { digits = "" } = {}) {
       smsSent: false,
     });
   }
+  let bookingLine = false;
   try {
     const fresh = (await loadCall(callId)) || call;
-    if (reply === speakForPhone(TRANSFER_OFFER)) {
-      await saveCallState(fresh, { stage: "transfer_offered" });
-    } else {
-      const guarded = await guardVoiceReply(dealer, fresh, reply);
-      if (guarded) {
-        await saveBookingState(call.id, guarded);
-        if (guarded.say) reply = guarded.say;
-        if (guarded.blocked) console.log(`[VOICE] Booking guard blocked a false "booked" reply on ${callId}.`);
-      }
+    const guarded = await guardVoiceReply(dealer, fresh, reply);
+    if (guarded) {
+      await saveBookingState(call.id, guarded);
+      if (guarded.say) reply = guarded.say;
+      bookingLine = Boolean(guarded.blocked);
+      if (guarded.blocked) console.log(`[VOICE] Booking guard blocked a false "booked" reply on ${callId}.`);
     }
   } catch (err) {
     console.error("[VOICE] Booking guard failed:", err.message);
   }
   const speakLang = (await getLeadLanguage(call.lead_id)) === "es" ? "es" : lang;
-  // Code-level anti-repeat guard: never speak the exact same line twice in a row.
+  const callerLines = [...voiceBrowse.callerMemory(callId).lines, callMem.name].filter(Boolean);
+  const polish = (line) => voicePolish.polishReply(line, { lang: speakLang, callerLines });
+  reply = polish(reply);
+  // Repeat guard: a reply that is the same or very close to the last one is replaced by a fresh answer.
   try {
-    const [prevRows] = await pool.query(
-      `SELECT message FROM conversation_messages
-       WHERE lead_id = ? AND sender_type = 'AI'
-       ORDER BY created_at DESC LIMIT 1`,
-      [call.lead_id]
-    );
-    const prevAi = String(prevRows[0]?.message || "").trim();
-    if (prevAi && prevAi === String(reply || "").trim()) {
-      if (speakLang === "es") {
-        reply = "Para aclararlo de otra forma, su número aparece en nuestro identificador de llamadas. ¿En qué más le puedo ayudar hoy?";
-      } else if (/caller id|phone number|ending in/i.test(reply)) {
-        reply = "Your number shows up on our caller ID and matches your inquiry with us. How else can I help you today?";
+    const prevAi = await voiceBrowse.lastAiReply(callId, call.lead_id);
+    const recap = /^(That's everything we have right now|Same cars as before|No hay más por ahora|Siguen siendo los mismos)/.test(String(reply || ""));
+    if (prevAi && prevAi === reply && voiceBrowse.isExemptReply(reply)) {
+      reply = repeatBookingLine(reply, speakLang);
+    }
+    if (!bookingLine && !recap && voiceBrowse.isRepeat(prevAi, reply) && voicePolish.isClosing(spoken)) {
+      return hangUp(callId, voicePolish.goodbyeLine(speakLang));
+    } else if (!bookingLine && !recap && voiceBrowse.isRepeat(prevAi, reply) && [COUNTEROFFER_EN, COUNTEROFFER_ES].includes(reply)) {
+      reply = speakLang === "es" ? COUNTEROFFER_ALT_ES : COUNTEROFFER_ALT_EN;
+    } else if (!bookingLine && !recap && !voiceBrowse.isExemptReply(reply) && voiceBrowse.isRepeat(prevAi, reply)) {
+      let next = "";
+      const shopping = !voiceBrowse.hagglingOnCall(callId, spoken) &&
+        (voiceBrowse.isBrowseAsk(spoken) || voiceBrowse.budgetAsk(spoken) || voiceBrowse.lifestyleAsk(spoken).length);
+      const ruled = voiceSalesRules.salesTopic(spoken) || voiceSalesRules.doubleQuestion(spoken) ||
+        voiceSalesRules.asksAddress(spoken) || voiceSalesRules.asksComparison(spoken);
+      if (!asksStoreHours(spoken) && !shopping && !ruled) {
+        next = await spokenReply(dealer, call.lead_id, spoken, { callId, avoidReply: prevAi });
+        if (/^\s*(hi|hello|hola|buenas)[,!.]?\s+(thanks for calling|gracias por)/i.test(next)) next = "";
+        const guarded = await guardVoiceReply(dealer, (await loadCall(callId)) || call, next);
+        if (guarded?.blocked) next = "";
+        else if (guarded?.say) next = guarded.say;
+      }
+      next = next ? polish(next) : "";
+      if (ruled) {
+        reply = voiceSalesRules.rephraseRules(reply, speakLang);
       } else {
-        reply = "Just to put that another way, I want to make sure I answered your question clearly. What else would you like to know?";
+        reply = next && !voiceBrowse.isRepeat(prevAi, next) ? next : voiceBrowse.rephrase(reply, speakLang, prevAi);
+      }
+      if (voiceBrowse.isRepeat(prevAi, reply)) reply = voiceBrowse.rephrase(reply, speakLang, prevAi);
+      if (voiceBrowse.isRepeat(prevAi, reply)) {
+        reply = speakLang === "es"
+          ? "Nuestro equipo con gusto le ayuda con eso cuando venga. ¿Qué día le queda bien?"
+          : "Our team would be glad to help with that when you visit. Which day suits you?";
       }
     }
-  } catch {
-    /* keep reply */
+  } catch (err) {
+    console.error("[VOICE] Repeat guard failed:", err.message);
   }
+  reply = polish(reply);
   const result = actionSayListen(reply, { language: speakLang });
   await saveTurn(call.lead_id, "AI", result.say);
   return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...result };

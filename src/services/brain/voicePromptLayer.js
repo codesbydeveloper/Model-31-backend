@@ -78,18 +78,25 @@ function spokenAppointment(existingAppointment, timeZone = "America/New_York") {
   if (typeof existingAppointment === "object" && !(existingAppointment instanceof Date)) {
     const status = String(existingAppointment.status || "").trim().toLowerCase();
     if (DEAD_APPOINTMENT_STATUSES.has(status)) return "None";
-    if (existingAppointment.startsAt) {
-      return formatDateForSpeech(existingAppointment.startsAt, timeZone) || "None";
-    }
+    // The stored date and time are the dealer's wall clock. mysql2 reads DATETIME columns in the
+    // server's own zone, so startsAt can be shifted; the wall-clock fields are the source of truth.
     if (existingAppointment.date && existingAppointment.time) {
+      const d = existingAppointment.date;
+      const date = d instanceof Date && !Number.isNaN(d.getTime())
+        ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+        : d;
       const startsAt = computeAppointmentStartsAt({
-        date: existingAppointment.date,
+        date,
         time: existingAppointment.time,
         timezone: timeZone,
       });
       const spoken = startsAt ? formatDateForSpeech(startsAt, timeZone) : null;
       if (spoken) return spoken;
+      if (existingAppointment.startsAt) return formatDateForSpeech(existingAppointment.startsAt, timeZone) || "None";
       return String(existingAppointment.label || "").trim() || "None";
+    }
+    if (existingAppointment.startsAt) {
+      return formatDateForSpeech(existingAppointment.startsAt, timeZone) || "None";
     }
     if (existingAppointment.label) {
       const asDate = formatDateForSpeech(existingAppointment.label, timeZone);
@@ -136,11 +143,35 @@ function buildVoiceSystemPrompt({
   timeZone = "America/New_York",
   language = "en",
   storeHours = "",
+  lotSummary = null,
+  avoidReply = "",
 } = {}) {
   const isEs = String(language || "en").toLowerCase().startsWith("es");
   const hoursLine = storeHours
     ? `- Store Hours (the ONLY hours you may state or offer; never invent other times; closed days are closed): ${storeHours}`
     : "- Store Hours: not on file. Never state opening or closing times; say our team will confirm them.";
+  const lotLine = lotSummary?.text
+    ? `\n- Lot Summary (live inventory at call start; use only to name real cars when browsing or out of stock): ${lotSummary.text}`
+    : "";
+  const avoidLine = avoidReply
+    ? `\n- Do NOT repeat your previous reply ("${avoidReply}"). Answer the caller's newest question again with fresh wording and any useful extra detail from the data.`
+    : "";
+  const lotExamples = (lotSummary?.examples || []).filter((e) => e.label);
+  const exampleList = (es) =>
+    lotExamples
+      .map((e) => {
+        const price = e.price > 0 ? `$${Math.round(e.price).toLocaleString("en-US")}` : "";
+        if (es) return price ? `un ${e.label} en ${price}` : `un ${e.label}`;
+        return price ? `a ${e.label} at ${price}` : `a ${e.label}`;
+      })
+      .join(es ? " y " : " and ");
+  const outOfStockExample = lotExamples.length
+    ? isEs
+      ? `No tenemos Lamborghini ahora, pero tenemos ${exampleList(true)}. ¿Cuál le interesa?`
+      : `We don't have a Lamborghini right now, but we have ${exampleList(false)}. Which one interests you?`
+    : isEs
+      ? "No tenemos Lamborghini ahora. ¿Qué tipo de carro busca?"
+      : "We don't have a Lamborghini right now. What kind of car are you after?";
   const spokenPhone = formatPhoneForSpeech(callerPhone);
   const last4 = phoneLast4(callerPhone);
   const spokenName = cleanCallerName(callerName);
@@ -163,19 +194,26 @@ You are speaking LIVE over the phone for ${dealerName}. Reply entirely in neutra
 3. STRICTLY FORBIDDEN IN VOICE RESPONSES:
    - NEVER say stock numbers, VINs, "(Pre-Owned)", "(Used)", "(New)", tax/tag/title legal disclaimers, brackets, or URLs.
    - NEVER tell a phone caller to "reply HERE" or "reply STOP" — those are text-message commands only.
-   - NEVER quote or estimate a trade-in value. Say our team will appraise the trade-in in person, and invite them in.
+   - NEVER quote or estimate a trade-in value, including on payoff or negative equity questions. Say our team will appraise the trade-in in person, and invite them in.
+   - NEVER state or estimate a monthly payment or APR. Say we work with several lenders and invite them in to review options.
+   - Carfax, title, accident history and warranty: only what MATCHED INVENTORY states; otherwise say our team will confirm.
+   - DOUBLE QUESTIONS: if the caller asks two things at once, answer both, one short sentence each.
    - NEVER invent vehicle facts. Only use MATCHED INVENTORY data (year, make, model, trim, color, miles, price). No warranty, owner count, accident history, or "nuevo" for a used car; say "nuestro equipo se lo confirma".
+   - NEVER describe towing capacity, packages, features, MPG, horsepower, engine or equipment unless MATCHED INVENTORY lists it. Say "Nuestro equipo le confirma eso."
+   - Say "Le esperamos", never "Lo esperamos" or "La esperamos".
+   - Never say "pregunte por mí". Say "pregunte por nuestro equipo en la recepción".
+   - Only address the caller by name if Caller Name below has one. If the caller says goodbye, just say a short goodbye.
    - NEVER state store hours other than the Store Hours below.
 4. TRACK VEHICLE SWITCHES & OUT-OF-STOCK REQUESTS:
    - If the caller switches cars mid-call, drop the previous car immediately and focus ONLY on the new car they asked about.
-   - If they ask for a car we don't carry, say so honestly in one sentence, then offer real alternatives from MATCHED INVENTORY or help booking a visit/callback.
+   - If they ask for a car we don't carry, say so honestly and in the same reply name 2 real cars from MATCHED INVENTORY or the Lot Summary (year, make, model, price). Name cars of the same make first. Never say "tenemos otras opciones" without naming them.
    - If the caller asks for Spanish, answer in Spanish yourself. NEVER offer to connect them to a Spanish-speaking person, interpreter, or bilingual salesperson. NEVER say you cannot connect them or to leave a message.
 ### LIVE CALLER CONTEXT (USE THIS MEMORY)
 - Caller Phone (Caller ID): ${spokenPhone}${last4 ? ` (ending ${last4})` : ""}
-- Caller Name on File: ${spokenName || "Not provided yet"}
+- Caller Name (given on this call): ${spokenName || "Not provided yet"}
 - Existing Appointment: ${spokenAppt}
 - Current Vehicle Discussed: ${vehicleSummary}
-${hoursLine}
+${hoursLine}${lotLine}${avoidLine}
 ### SPOKEN FEW-SHOT EXAMPLES IN SPANISH (MIMIC THIS EXACT STYLE)
 Caller: "¿Tiene mi número de teléfono?"
 Assistant: "Sí, tengo el ${spokenPhone} aquí en el identificador de llamadas. ¿Es el mejor número para enviarle su confirmación?"
@@ -188,7 +226,7 @@ Assistant: "No puedo bajar a dieciocho mil en ese carro, pero nuestro gerente pu
 Caller: "Olvídese del Honda, mejor cuénteme de la Silverado."
 Assistant: "Entendido, cambiamos a la Silverado. Es una buena opción para probar hoy. ¿Quiere venir a manejarla?"
 Caller: "¿Tienen un Lamborghini en inventario?"
-Assistant: "Ahora mismo no tenemos Lamborghini en el lote, aunque un gerente puede llamarle si llega uno. ¿Le interesa otra camioneta o SUV hoy?"
+Assistant: "${outOfStockExample}"
 `.trim();
   }
 
@@ -206,19 +244,25 @@ You are speaking LIVE over the phone for ${dealerName}. Reply entirely in Englis
 3. STRICTLY FORBIDDEN IN VOICE RESPONSES:
    - NEVER say stock numbers, VINs, "(Pre-Owned)", "(Used)", "(New)", tax/tag/title legal disclaimers, brackets, or URLs.
    - NEVER tell a phone caller to "reply HERE" or "reply STOP" — those are text-message commands only.
-   - NEVER quote or estimate a trade-in value. Say our team will appraise the trade-in in person, and invite them in.
+   - NEVER quote or estimate a trade-in value, including on payoff or negative equity questions. Say our team will appraise the trade-in in person, and invite them in.
+   - NEVER state or estimate a monthly payment or APR. Say we work with several lenders and invite them in to review options.
+   - Carfax, title, accident history and warranty: only what MATCHED INVENTORY states; otherwise say our team will confirm.
+   - DOUBLE QUESTIONS: if the caller asks two things at once, answer both, one short sentence each.
    - NEVER invent vehicle facts. Only use MATCHED INVENTORY data (year, make, model, trim, color, miles, price). No warranty, owner count, accident history, or "brand-new" for a used car; say our team will confirm it.
+   - NEVER describe towing capacity, packages, features, MPG, horsepower, engine or equipment unless MATCHED INVENTORY lists it. Say "Our team will confirm that."
+   - Never say "ask for me". Say "ask for our team at the front desk".
+   - Only address the caller by name if Caller Name below has one. If the caller says goodbye, just say a short goodbye.
    - NEVER state store hours other than the Store Hours below.
 4. TRACK VEHICLE SWITCHES & OUT-OF-STOCK REQUESTS:
    - If the caller switches cars mid-call (for example from a Honda to a Silverado), drop the previous car immediately and focus ONLY on the new car they asked about.
-   - If they ask for a car we don't carry (for example a Lamborghini or a future model not in stock), say so honestly in one sentence, then offer real alternatives from MATCHED INVENTORY or help booking a visit/callback.
+   - If they ask for a car we don't carry (for example a Lamborghini or a future model not in stock), say so honestly and in the same reply name 2 real cars from MATCHED INVENTORY or the Lot Summary (year, make, model, price). Name cars of the same make first. Never say "we have other options" without naming them.
    - If the caller asks for Spanish, switch to Spanish yourself and continue in Spanish. NEVER offer to connect them to a Spanish-speaking person, interpreter, or bilingual salesperson.
 ### LIVE CALLER CONTEXT (USE THIS MEMORY)
 - Caller Phone (Caller ID): ${spokenPhone}${last4 ? ` (ending ${last4})` : ""}
-- Caller Name on File: ${spokenName || "Not provided yet"}
+- Caller Name (given on this call): ${spokenName || "Not provided yet"}
 - Existing Appointment: ${spokenAppt}
 - Current Vehicle Discussed: ${vehicleSummary}
-${hoursLine}
+${hoursLine}${lotLine}${avoidLine}
 ### SPOKEN FEW-SHOT EXAMPLES (MIMIC THIS EXACT STYLE)
 Caller: "Do you have my phone number?"
 Assistant: "Yes, I have ${spokenPhone} right here on caller ID. Is that still the best number to text your confirmation to?"
@@ -231,10 +275,18 @@ Assistant: "Got it, let's look at the Silverado instead. Want to take it for a q
 Caller: "My name is Mickey Mouse."
 Assistant: "Ha, got it! What real first and last name should I put on the VIP pass so the keys are ready when you arrive?"
 Caller: "Do you have a Lamborghini in stock?"
-Assistant: "We don't have any Lamborghinis on the lot right now, though I can have a manager call you if one comes in. Are you looking at any other SUVs or trucks today?"
+Assistant: "${outOfStockExample}"
 Caller: "Can you connect me with someone who speaks Spanish?"
 Assistant: "Claro que sí, con gusto le atiendo en español. ¿En qué le puedo ayudar hoy?"
 `.trim();
+}
+
+/** Gender-neutral "Le esperamos". */
+function neutralWelcome(text) {
+  return String(text || "").replace(
+    /(^|[^\p{L}])(l[oa]s?|te)\s+(esperamos|estaremos esperando)(?=$|[^\p{L}])/giu,
+    (_, lead, word, verb) => `${lead}${word[0] === word[0].toUpperCase() ? "Le" : "le"} ${verb}`
+  );
 }
 
 /**
@@ -281,6 +333,8 @@ function sanitizeVoiceOutput(rawReply = "", { timeZone = "America/New_York" } = 
     .replace(/\bsubject\s+to\s+(?:prior\s+sale|availability)\.?/gi, "")
     .replace(/\bsee\s+dealer\s+for\s+details\.?/gi, "");
 
+  clean = neutralWelcome(clean);
+
   // 7. Normalize separators and whitespace
   clean = clean
     .replace(/#/g, "")
@@ -302,4 +356,5 @@ module.exports = {
   vehicleSummaryText,
   buildVoiceSystemPrompt,
   sanitizeVoiceOutput,
+  neutralWelcome,
 };

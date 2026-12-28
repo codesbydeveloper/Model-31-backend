@@ -16,6 +16,8 @@ const SMS_SALES_PATH =
   "If you quote a real inventory price, ask in that same reply whether they have a trade-in. " +
   "Do not ask for a trade-in again after they already answered, including if they said they have none. " +
   "Never quote, estimate, or guess a trade-in value or range, even if they ask. Say our team will appraise the trade-in in person, and invite them in. " +
+  "For payoff or negative equity questions, never state or repeat a dollar amount; invite them in for an appraisal. " +
+  "Never state or estimate a monthly payment or APR. Say we work with several lenders and invite them in to review options. " +
   "After trade-in is answered, suggest one visit time during store hours. Choose a time that makes sense. " +
   "Do not always say Saturday at 11 AM. That was only an example. You may offer any day and time that is inside the store hours given to you. Never offer a closed day, and never state opening or closing times other than those store hours. " +
   "Do not offer a time before open or after close. If they ask for a closed time, say the store is closed then and offer a time that is open. " +

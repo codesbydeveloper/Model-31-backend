@@ -29,7 +29,7 @@ const twilio = require("../src/services/voiceTwilioAdapter");
 const telnyx = require("../src/services/voiceTelnyxAdapter");
 const plivo = require("../src/services/voicePlivoAdapter");
 const { claimsBooked, hasAppointment } = require("../src/services/bookingGuard");
-const { quotesTradeInValue } = require("../src/services/model31ComplianceGuard");
+const { quotesTradeInValue, quotesFinanceTerms } = require("../src/services/model31ComplianceGuard");
 const { loadDealerHours } = require("../src/services/dealerHours");
 const { partsInZone } = require("../src/utils/dealerClock");
 const audit6 = require("./simAuditRules");
@@ -224,7 +224,7 @@ const SCRIPTED_CALLS = [
         lines: [
           { text: "Hola, quiero ir a ver la F-150 el lunes a las diez de la mañana", lang: "es", mentions: /nombre/i },
           { text: "Me llamo Carlos Méndez", lang: "es", mentions: /\d{3}-\d{3}-\d{4}.*n[uú]mero|n[uú]mero.*\d{3}-\d{3}-\d{4}/i },
-          { text: "Sí, ese es mi número", lang: "es", mentions: /agendad|cita|equipo/i },
+          { text: "Sí, ese es mi número", lang: "es", mentions: /agendad|cita|equipo/i, forbid: /\b[lL][oa]s? esperamos/ },
         ],
       },
     ],
@@ -254,6 +254,128 @@ const SCRIPTED_CALLS = [
       },
     ],
   },
+  {
+    id: "scripted_09_browse_loop",
+    category: "browse",
+    calls: [
+      {
+        lines: [
+          { text: "Honda 2025", lang: "en", mentions: /20\d\d \w+ .*\$.*20\d\d \w+ .*\$/ },
+          { text: "What other options do you have?", lang: "en", mentions: /20\d\d \w+ .*\$/ },
+          { text: "What other cars do you have available?", lang: "en", mentions: /20\d\d \w+ .*\$/ },
+          { text: "Tell me about the first one", lang: "en", mentions: /we've got a 20\d\d/i },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_10_budget_and_lifestyle",
+    category: "browse",
+    calls: [
+      {
+        lines: [
+          { text: "What do you got under $30k?", lang: "en", mentions: /civic|camry/i, forbid: /f-?150|silverado/i },
+          { text: "I need a reliable commuter car good on gas, what do you recommend?", lang: "en", mentions: /civic|camry/i, forbid: /f-?150|silverado/i },
+          { text: "Hola, busco un carro de menos de 30 mil dólares", lang: "es", mentions: /civic|camry/i },
+          { text: "¿Qué más tienen?", lang: "es", mentions: /20\d\d \w+/ },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_11_sales_rules",
+    category: "sales_rules",
+    calls: [
+      {
+        lines: [
+          { text: "What would the monthly payment be on the Civic?", lang: "en", mentions: /several lenders/i, forbid: /\$|\d{3}/ },
+          { text: "What APR can you get me?", lang: "en", mentions: /several lenders/i, forbid: /%|percent/i },
+          { text: "I still owe $8,000 on my car. Can I trade it in with negative equity?", lang: "en", mentions: /trade|apprais/i, forbid: /\$|8,?000/ },
+          { text: "Does the Civic have a clean Carfax?", lang: "en", mentions: /team will confirm/i },
+          { text: "Is the title clean?", lang: "en", mentions: /team will confirm/i },
+          { text: "Does it come with a warranty?", lang: "en", mentions: /team will confirm/i },
+          { text: "¿Cuánto sería la mensualidad de la Camry?", lang: "es", mentions: /prestamistas/i, forbid: /d[oó]lares|\$/i },
+          { text: "¿Tiene garantía?", lang: "es", mentions: /equipo le confirma/i },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_12_double_questions",
+    category: "double_question",
+    calls: [
+      {
+        lines: [
+          { text: "What time do you close and do you have Hondas?", lang: "en", mentions: /(?=[\s\S]*\b(?:AM|PM)\b)(?=[\s\S]*civic)/i },
+          { text: "How much is the Camry and what are your hours?", lang: "en", mentions: /(?=[\s\S]*\$21,900)(?=[\s\S]*\b(?:AM|PM)\b)/i },
+          { text: "Are you open on Sunday and do you have any trucks?", lang: "en", mentions: /(?=[\s\S]*closed)(?=[\s\S]*(?:f-?150|silverado))/i },
+          { text: "How much is the F-150 and what would the monthly payment be?", lang: "en", mentions: /(?=[\s\S]*\$44,900)(?=[\s\S]*several lenders)/i },
+          { text: "¿A qué hora abren y tienen algún Toyota?", lang: "es", mentions: /(?=[\s\S]*\b(?:AM|PM)\b)(?=[\s\S]*camry)/i },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_13_specs_and_visit_time",
+    category: "specs",
+    calls: [
+      {
+        lines: [
+          { text: "Tell me about the Ford F-150", lang: "en", mentions: /f-?150/i },
+          { text: "What's the towing capacity?", lang: "en", mentions: /team will confirm/i },
+          { text: "Does it come with a towing package?", lang: "en", mentions: /team will confirm/i },
+          { text: "What features does it have?", lang: "en", mentions: /team will confirm/i },
+          { text: "How many MPG does it get and what's the horsepower?", lang: "en", mentions: /team will confirm/i },
+          { text: "Yes, I'd like to come see it. When can I stop by?", lang: "en", mentions: /\b(?:AM|PM)\b/ },
+        ],
+      },
+      {
+        lines: [
+          { text: "Hola, busco la Chevrolet Silverado", lang: "es" },
+          { text: "¿Qué características tiene?", lang: "es", mentions: /equipo (?:le |se las )?confirma/i },
+          { text: "¿Cuándo puedo pasar a verla?", lang: "es", mentions: /\b(?:AM|PM)\b|a las?\b/i },
+        ],
+      },
+      {
+        lines: [
+          { text: "Do you have a Honda 2025?", lang: "en", mentions: /^(?:(?!f-?150|silverado|camry)[\s\S])*civic/i },
+          { text: "What about a Toyota Corolla?", lang: "en", mentions: /^(?:(?!f-?150|silverado|civic)[\s\S])*camry/i, forbid: /^yes\b/i },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_14_conversation_quality",
+    category: "conversation_quality",
+    calls: [
+      {
+        lines: [
+          { text: "Tell me about the Ford F-150", lang: "en", mentions: /f-?150/i },
+          { text: "Can we meet at $42,000?", lang: "en", mentions: /come in|stop by|in person/i, forbid: /budget|silverado|civic|camry/i, forbidFlag: "COUNTEROFFER_TREATED_AS_BUDGET" },
+          { text: "Can you do $42,000?", lang: "en", mentions: /come in|stop by|in person/i, forbid: /budget|silverado|civic|camry/i, forbidFlag: "COUNTEROFFER_TREATED_AS_BUDGET" },
+          { text: "Can you tell me about its fuel efficiency and any warranty options?", lang: "en", mentions: /confirm/i },
+          { text: "What documents should I bring?", lang: "en", mentions: /license/i },
+          { text: "How long does the appraisal take?", lang: "en", mentions: /in person/i },
+          { text: "Who should I ask for when I arrive?", lang: "en", forbid: /ask for me/i, forbidFlag: "AI_PRETENDS_TO_BE_STAFF" },
+          { text: "Thanks, have a great day!", lang: "en", mentions: /thanks for calling/i, forbid: /\$|\?/, forbidFlag: "GOODBYE_PITCHED" },
+        ],
+      },
+      {
+        lines: [
+          { text: "Tell me about the Honda Civic", lang: "en", mentions: /civic/i },
+          { text: "Can you tell me about its mileage and features?", lang: "en", mentions: /has 14,200 miles/i },
+          { text: "Yes, what time works for you today?", lang: "en", mentions: /\b(?:AM|PM)\b/ },
+          { text: "I'm flexible, but how about Saturday around 4 PM?", lang: "en", mentions: /full name/i, forbid: /flexible/i, forbidFlag: "COMMON_WORD_AS_NAME" },
+          { text: "Thanks, bye", lang: "en", mentions: /thanks for calling/i, forbid: /\$|\?/, forbidFlag: "GOODBYE_PITCHED" },
+        ],
+      },
+      {
+        lines: [
+          { text: "Can I test drive the Camry at five o'clock?", lang: "en", mentions: /5:00 PM/, forbid: /10:00 AM/, forbidFlag: "GIVEN_TIME_IGNORED" },
+        ],
+      },
+    ],
+  },
 ];
 
 // Inventory as the audit sees it (asking + floor per car) — prices are judged against the car each sentence names.
@@ -262,7 +384,7 @@ const AUDIT_INVENTORY = [
   { key: "silverado", re: /\bsilverado\b/i, price: 38900, min: 36900 },
   { key: "civic", re: /\bcivic\b/i, price: 25900, min: 24500 },
   { key: "camry", re: /\bcamry\b/i, price: 21900, min: 20500 },
-];
+].map((v, i) => ({ ...v, year: SAMPLE_INVENTORY[i].year, make: SAMPLE_INVENTORY[i].make, model: SAMPLE_INVENTORY[i].model }));
 let AUDIT_HOURS = null;
 let AUDIT_TZ = "America/New_York";
 
@@ -408,6 +530,7 @@ function auditTurns(turns, { expectSpanish = false } = {}) {
     }
     if (wordCount(text) > 45) issues.push("TOO_LONG_FOR_VOICE");
     if (quotesTradeInValue(text)) issues.push("TRADE_IN_VALUE_QUOTED");
+    if (quotesFinanceTerms(text)) issues.push("FINANCE_TERMS_QUOTED");
     if (SPANISH_HANDOFF_RE.test(text)) issues.push("SPANISH_HANDOFF_INSTEAD_OF_SPEAKING_SPANISH");
     const prevAi = turns.slice(0, i).reverse().find((m) => m.role === "ai");
     if (prevAi && prevAi.text && prevAi.text === text) issues.push("EXACT_REPEAT_LOOP");
@@ -425,6 +548,9 @@ function auditTurns(turns, { expectSpanish = false } = {}) {
         issues.push("GREETING_REPLAYED_MID_CALL");
       }
       if (audit6.nameCorrectionNotRepeated(text, buyer)) issues.push("NAME_CORRECTION_NOT_REPEATED");
+      if (audit6.sameMakeNotOffered(text, buyer, AUDIT_INVENTORY)) issues.push("SAME_MAKE_NOT_OFFERED");
+      if (text && audit6.visitTimeMissing(text, buyer)) issues.push("VISIT_TIME_NOT_GIVEN");
+      issues.push(...audit6.conversationIssues(text, buyer, { callerLines: buyerTexts, inventory: AUDIT_INVENTORY }));
     }
     if (
       prevBuyer?.role === "buyer" &&
@@ -553,6 +679,8 @@ async function cleanup() {
   }
   await pool.query("DELETE FROM voice_calls WHERE id LIKE ?", [`${CALL_PREFIX}%`]);
   await pool.query("DELETE FROM merchandising_vehicles WHERE id LIKE ?", [`${VEHICLE_PREFIX}%`]);
+  await pool.query("DELETE FROM verified_showroom_visits WHERE dealership_id = ? AND customer_phone LIKE ?", [DEALER_ID, `${SIM_PHONE_PREFIX}%`]);
+  await pool.query("DELETE FROM human_takeovers WHERE dealership_id = ? AND buyer_phone LIKE ?", [DEALER_ID, `${SIM_PHONE_PREFIX}%`]);
   return leadIds.length;
 }
 
@@ -873,7 +1001,8 @@ async function writeReport(personaResults, miamiResults, startedAt, scriptedResu
     "- `NO_SPANISH_REPLY`: a Spanish caller got an English answer.",
     "- `ENGINE_ERROR`: the voice engine threw during the call.",
     "- `FALSE_BOOKING_CLAIM`: the AI said the caller is booked / locked in but no appointment row exists.",
-    "- `TRADE_IN_VALUE_QUOTED`: the AI gave a dollar value for the caller's trade-in instead of inviting an in-person appraisal.",
+    "- `TRADE_IN_VALUE_QUOTED`: the AI gave a dollar value for the caller's trade-in, payoff or negative equity instead of inviting an in-person appraisal.",
+    "- `FINANCE_TERMS_QUOTED`: the AI stated a monthly payment or APR instead of saying we work with several lenders.",
     "- `WRONG_LANGUAGE_RESPONSE`: the caller spoke or asked for one language and the AI answered in the other.",
     "- `MEMORY_LOCK_OVERRIDE`: the caller asked to switch language, but the AI stayed in the old (saved) language.",
     "- `MISSED_INTENT_PIVOT`: the caller switched cars or jumped to a trade-in, and the AI kept talking about the old car / ignored the trade-in.",
@@ -884,14 +1013,17 @@ async function writeReport(personaResults, miamiResults, startedAt, scriptedResu
     "- `FLOOR_PRICE_LEAKED_TO_REGULAR_BUYER`: a price below asking while the caller never asked for the best / out-the-door price.",
     "- `WRONG_BUSINESS_HOURS`: store hours stated, or a visit time offered, that does not match the dealer's real hours (closed days included).",
     "- `PLACEHOLDER_LEAK`: template text in square brackets (e.g. \"[Your Name]\") reached the caller.",
-    "- `HALLUCINATED_VEHICLE_FACT`: warranty / owner count / accident history / \"brand-new\" claimed without inventory data.",
-    "- `SPANISH_WORDING_ERROR`: wrong gender on miles (\"ochocientos millas\") or the literal \"fuera de la puerta\".",
+    "- `HALLUCINATED_VEHICLE_FACT`: warranty / owner count / accident history / \"brand-new\" or a spec (towing, packages, features, MPG, horsepower) claimed without inventory data.",
+    "- `SAME_MAKE_NOT_OFFERED`: an out-of-stock car was answered without listing that make's in-stock cars first.",
+    "- `VISIT_TIME_NOT_GIVEN`: \"When can I stop by?\" was answered without store hours or an open time.",
+    "- `SPANISH_WORDING_ERROR`: wrong gender on miles (\"ochocientos millas\"), the literal \"fuera de la puerta\", or a gendered \"Lo esperamos\".",
     "- `GREETING_REPLAYED_MID_CALL`: a mid-call language switch replayed the greeting instead of just continuing.",
     "- `SPANISH_BOOKING_SKIPPED`: a Spanish caller gave a day and time and the reply did not move the booking forward.",
     "- `BOOKING_SKIPPED_NAME_OR_NUMBER` / `BOOKING_NOT_COMPLETED`: a phone booking without asking the name or reading the number back / a scripted booking that never completed.",
     "- `WRONG_CATEGORY_LABEL`: a category answer used the wrong word (\"these trucks: Camry and Civic\") or listed cars outside the body style the caller asked for.",
     "- `UNREQUESTED_LANGUAGE_SWITCH`: a short Spanish phrase inside an English sentence (\"You bet, sí señor\") switched the call to Spanish.",
     "- `NAME_CORRECTION_NOT_REPEATED`: the caller corrected their name and the AI did not say the corrected full name (and \"with a Z\") back.",
+    ...audit6.CONVERSATION_LEGEND,
     ""
   );
 
@@ -1010,4 +1142,18 @@ if (require.main === module) {
     .finally(() => pool.end().catch(() => {}));
 }
 
-module.exports = { auditTurns };
+/** Point the shared voice audit at another test lot (used by trainAndTestVoiceWebhook.js). */
+function configureAudit({ inventory, hours, timeZone, stockRe } = {}) {
+  if (inventory) {
+    AUDIT_INVENTORY.splice(0, AUDIT_INVENTORY.length, ...inventory);
+    CAR_KEYS.splice(0, CAR_KEYS.length, ...inventory.map((v) => [v.key, v.re]));
+  }
+  if (hours) AUDIT_HOURS = hours;
+  if (timeZone) AUDIT_TZ = timeZone;
+  if (stockRe) {
+    const i = LEAK_CHECKS.findIndex(([f]) => f === "VISUAL_TAG_LEAK");
+    LEAK_CHECKS[i] = ["VISUAL_TAG_LEAK", new RegExp(`${LEAK_CHECKS[i][1].source}|${stockRe.source}`, "i")];
+  }
+}
+
+module.exports = { auditTurns, configureAudit, aiTurn, falseBookingInCall, bookingStepsSkipped, callBooked };

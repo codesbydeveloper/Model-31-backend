@@ -109,6 +109,7 @@ function formatMatchedInventory(matches, buyerPath, channel = "sms") {
       if (!isVoice && v.stockNumber) bits.push(`Stock #${v.stockNumber}`);
       if (!isVoice) bits.push(inferVehicleCondition(v));
       if (!isVoice && v.vin) bits.push(`VIN ${v.vin}`);
+      for (const [key, value] of Object.entries(v.specFacts || {})) bits.push(`${key}: ${value}`);
 
       const asking = Number(v.askingPrice);
       const floor = Number(v.minPrice);
@@ -343,8 +344,10 @@ async function callLlm({
               priceRules +
               SMS_SALES_PATH +
               " Prefer the MATCHED INVENTORY list when answering availability. " +
-              "If the newest message names no car, stay on the KNOWN VEHICLE OF INTEREST. " +
-              "Never bring up a car the customer did not ask about. " +
+              (isBrowseMode && String(channel).toLowerCase() === "voice"
+                ? "The caller is browsing or asked for a car we don't have. Name 2 real cars from MATCHED INVENTORY with year, make, model and asking price. "
+                : "If the newest message names no car, stay on the KNOWN VEHICLE OF INTEREST. " +
+                  "Never bring up a car the customer did not ask about. ") +
               (String(channel).toLowerCase() === "voice"
                 ? language === "es"
                   ? "VOICE CALL MODE: You are speaking on a live phone call, not texting. " +
@@ -388,7 +391,7 @@ async function callLlm({
                 ? `SWITCH/BROWSE MODE: The customer wants something different or a car not in stock. If they asked for a specific car not in MATCHED INVENTORY, honestly say we don't have it right now, then mention 2-3 real alternatives from MATCHED INVENTORY.\n`
                 : "") +
               `MATCHED INVENTORY:\n${inventoryBlock}\n\n` +
-              `Customer file:\n${salesPromptBlock(sales) || "none"}\n\n` +
+              `Customer file:\n${salesPromptBlock(sales, language) || "none"}\n\n` +
               `Recent chat (last ${HISTORY_LIMIT}):\n${historyBlock}\n\n` +
               `Newest customer message: ${text}`,
           },
@@ -594,13 +597,17 @@ async function processConversationalTurn({
       storeHours:
         callerContext.storeHours ||
         describeHours((await loadDealerHours(dealershipId)).hours, preferredLanguage),
+      lotSummary:
+        callerContext.lotSummary ||
+        (dealershipId ? await require("../voiceBrowse").lotSummaryFor(dealershipId).catch(() => null) : null),
+      avoidReply: callerContext.avoidReply || "",
     });
   }
 
   // Voice reads approved examples from in-memory cache warmed at call start (zero DB queries mid-call).
   const goldenExamplesBlock = isVoiceChannel
-    ? await getCachedVoiceGoldenExamples(dealershipId)
-    : await fetchTopGoldenExamples(dealershipId, channel);
+    ? await getCachedVoiceGoldenExamples(dealershipId, preferredLanguage)
+    : await fetchTopGoldenExamples(dealershipId, channel, preferredLanguage);
 
   const llm = await callLlm({
     dealershipName: name,

@@ -2,6 +2,7 @@
  * STEP 1: free-text → ranked LIVE inventory matches for Model 31 Brain.
  */
 const pool = require("../../config/database");
+const { specFacts } = require("../vehicleSpecs");
 
 const STOP_WORDS = new Set([
   "the",
@@ -166,6 +167,7 @@ function mapVehicle(row) {
     minPrice: row.min_price != null ? Number(row.min_price) : null,
     oemMapPrice: row.oem_map_price != null ? Number(row.oem_map_price) : null,
     status: row.status,
+    specFacts: specFacts(row),
   };
 }
 
@@ -192,6 +194,8 @@ const CAR_MAKES = new Set([
   "ford", "genesis", "gmc", "honda", "hyundai", "infiniti", "jaguar", "jeep", "kia", "lexus",
   "lincoln", "mazda", "mercedes", "benz", "mini", "mitsubishi", "nissan", "porsche", "ram",
   "subaru", "tesla", "toyota", "volkswagen", "vw", "volvo",
+  "lamborghini", "lambo", "ferrari", "bentley", "maserati", "mclaren", "bugatti", "fiat",
+  "polestar", "rivian", "scion", "pontiac", "hummer",
 ]);
 
 const CAR_MODELS = new Set([
@@ -201,6 +205,9 @@ const CAR_MODELS = new Set([
   "elantra", "sonata", "tucson", "santa", "optima", "sorento", "sportage", "telluride",
   "wrangler", "cherokee", "charger", "durango", "outback", "forester", "crosstrek",
   "jetta", "tiguan", "cx5", "mazda3", "sierra",
+  "urus", "huracan", "corvette", "camaro", "prius",
+  "4runner", "palisade", "sienna", "maxima", "versa",
+  "murano", "escalade", "yukon", "forte",
 ]);
 
 // Body style by model (inventory rows have no category column). Ram is all trucks.
@@ -248,10 +255,14 @@ const CAMIONETA_RE = /(?:^|[^\p{L}])camionetas?(?=$|[^\p{L}])/iu;
 const OWN_VEHICLE_RE =
   /(trade|my\s+(?:truck|suv|car|van|sedan)|mi\s+(?:troca|camioneta|guagua|carro)|tengo\s+una?\s+(?:troca|camioneta|guagua))/iu;
 
+/** "not interested in a truck" / "no quiero una troca" rejects that body style. */
+const REJECTED_CATEGORY_RE =
+  /(?:not (?:really )?(?:interested in|looking for|into)|(?:don['’]?t|do not) (?:want|need|like)|no quiero|no me interesa|no busco)\s+(?:a |an |any |the |una? |el |la )?(?:trucks?|pick[\s-]?ups?|suvs?|sedans?|sed[aá]n|sedanes|vans?|trocas?|camionetas?|guaguas?)/giu;
+
 /** Category the buyer is shopping for ("what trucks do you have", "tienen trocas"), or []. */
 function requestedCategories(text) {
-  const src = String(text || "");
-  if (!src || OWN_VEHICLE_RE.test(src)) return [];
+  const src = String(text || "").replace(REJECTED_CATEGORY_RE, " ");
+  if (!src.trim() || OWN_VEHICLE_RE.test(src)) return [];
   const keys = CATEGORY_ASK.filter(([, re]) => re.test(src)).map(([key]) => key);
   if (!keys.length && CAMIONETA_RE.test(src)) return ["truck", "suv"];
   return keys;
@@ -307,6 +318,56 @@ function rowCategory(row) {
   return "";
 }
 
+const MAKE_ALIAS = { chevy: "chevrolet", vw: "volkswagen", lambo: "lamborghini", benz: "mercedes" };
+const MODEL_MAKES = {
+  honda: "accord civic crv hrv pilot odyssey ridgeline passport insight fit",
+  toyota: "camry corolla rav4 highlander tacoma tundra prius 4runner sienna sequoia avalon",
+  ford: "f150 f250 f350 explorer escape mustang bronco ranger maverick expedition edge transit",
+  chevrolet: "silverado equinox tahoe suburban malibu corvette camaro colorado traverse trax impala",
+  nissan: "altima sentra rogue pathfinder maxima versa murano frontier titan kicks armada",
+  hyundai: "elantra sonata tucson santa palisade kona venue accent",
+  kia: "optima sorento sportage telluride forte k5 rio soul seltos carnival",
+  jeep: "wrangler cherokee gladiator compass renegade",
+  dodge: "charger durango challenger",
+  subaru: "outback forester crosstrek ascent impreza legacy wrx",
+  volkswagen: "jetta tiguan atlas taos passat",
+  mazda: "cx5 cx30 cx50 cx9 cx90 mazda3 mazda6",
+  gmc: "sierra yukon terrain acadia canyon",
+  cadillac: "escalade",
+  lamborghini: "urus huracan",
+};
+const MAKE_OF_MODEL = new Map(
+  Object.entries(MODEL_MAKES).flatMap(([make, models]) => models.split(" ").map((m) => [m, make]))
+);
+
+function makeKey(make) {
+  const key = String(make || "").toLowerCase().trim();
+  if (key.startsWith("mercedes")) return "mercedes";
+  return MAKE_ALIAS[key] || key;
+}
+
+/** Makes the caller asked for, named directly or implied by a model ("Accord" → honda). */
+function requestedMakes(rows, tokens) {
+  const makes = new Set();
+  for (const raw of tokens) {
+    const t = MAKE_ALIAS[raw] || raw;
+    if (CAR_MAKES.has(t)) makes.add(t);
+    else if (MAKE_OF_MODEL.has(t)) makes.add(MAKE_OF_MODEL.get(t));
+  }
+  for (const row of rows) {
+    if (namesVehicle(row, tokens) > 0 && row.make) makes.add(makeKey(row.make));
+  }
+  return makes;
+}
+
+/** Same-make cars first (same model ahead of the rest), then every other car in its original order. */
+function sameMakeFirst(rows, tokens) {
+  const makes = requestedMakes(rows, tokens);
+  if (!makes.size) return rows;
+  const rank = (r) => (!makes.has(makeKey(r.make)) ? 2 : namesVehicle(r, tokens) === 2 ? 0 : 1);
+  return rows.map((r, i) => ({ r, i, k: rank(r) })).sort((a, b) => a.k - b.k || a.i - b.i).map((x) => x.r);
+}
+
 function asksForModel(tokens) {
   return tokens.some((t) => CAR_MODELS.has(t));
 }
@@ -317,8 +378,7 @@ function namesSomeCar(tokens) {
 
 async function loadLiveInventory(dealershipId, limit = 500) {
   const [rows] = await pool.query(
-    `SELECT id, year, make, model, trim, mileage, color, vin, stock_number, vehicle,
-            price, min_price, oem_map_price, status
+    `SELECT *
      FROM merchandising_vehicles
      WHERE dealership_id = ?
        AND status = 'LIVE'
@@ -403,8 +463,7 @@ async function loadPinnedRow(dealershipId, leadId) {
     const vehicleId = pins[0]?.pinned_vehicle_id;
     if (!vehicleId) return null;
     const [rows] = await pool.query(
-      `SELECT id, year, make, model, trim, mileage, color, vin, stock_number, vehicle,
-              price, min_price, oem_map_price, status
+      `SELECT *
        FROM merchandising_vehicles
        WHERE id = ? AND dealership_id = ? AND status = 'LIVE'
        LIMIT 1`,
@@ -515,10 +574,14 @@ async function matchInventory(
   // Case A: Caller wants a different car/brand not in stock OR is browsing other inventory
   if (isSwitchOrBrowse || namesSomeCar(tokens)) {
     await clearPinnedVehicle(leadId);
-    const sample = await findAvailableSample(dealershipId, {
+    let sample = await findAvailableSample(dealershipId, {
       excludeId: prevPinned?.id || null,
       limit: Math.min(5, limit),
     });
+    if (!isSwitchOrBrowse && requestedMakes(rows, tokens).size) {
+      const others = rows.filter((r) => String(r.id) !== String(prevPinned?.id || "") && !isDismissed(r));
+      sample = sameMakeFirst(others, tokens).slice(0, Math.min(5, limit));
+    }
     return result(sample, "browse", {
       requestedText: rawMessage.slice(0, 80),
       excludedVehicle: prevPinned ? rowLabel(prevPinned) : "",
@@ -547,6 +610,12 @@ module.exports = {
   rowCategory,
   categoryInfoFor,
   refersToOneVehicle,
+  namesSomeCar,
+  asksForModel,
+  requestedMakes,
+  sameMakeFirst,
+  makeKey,
+  rowLabel,
   tokenize,
   namesVehicle,
   matchInventory,

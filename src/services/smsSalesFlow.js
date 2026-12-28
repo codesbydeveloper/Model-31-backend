@@ -87,7 +87,13 @@ function normalizeSpokenTime(text) {
 }
 
 function parseClock(raw) {
-  const match = normalizeSpokenTime(raw).match(
+  const src = normalizeSpokenTime(String(raw || "").replace(/[’‘]/g, "'"));
+  // An explicit time ("at 5", "5 PM", "5:30") wins over other numbers in the sentence ("on I-95").
+  const explicit = src.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)(?![\p{L}])/iu) ||
+    src.match(/(?:\b(?:at|around|by|a las?|sobre las?)\s+)(\d{1,2})(?::(\d{2}))?()\b(?![\d,]|\s*(?:k\b|miles|millas|thousand|mil\b|dollars|%|percent))/i) ||
+    src.match(/\b(\d{1,2}):(\d{2})()\b/) ||
+    src.match(/\b(\d{1,2})()()\s*o'?clock\b/i);
+  const match = explicit || src.match(
     /\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\b/i
   );
   if (!match) return null;
@@ -224,7 +230,8 @@ const ES_HOUR_NAMES = ["doce", "una", "dos", "tres", "cuatro", "cinco", "seis", 
 function spanishSlotLabel(weekdayIndex, hour, minute = 0) {
   const h12 = hour % 12;
   const article = h12 === 1 ? "a la" : "a las";
-  const mins = minute === 30 ? " y media" : minute === 15 ? " y cuarto" : minute ? ` y ${minute}` : "";
+  const mins = minute === 30 ? " y media" : minute === 15 ? " y cuarto"
+    : minute ? ` y ${require("./voiceSpanish").numberToSpanish(minute)}` : "";
   const part = hour < 12 ? "de la mañana" : hour < 19 ? "de la tarde" : "de la noche";
   const dayName = ES_WEEKDAYS[weekdayIndex] || "";
   return `${dayName ? `el ${dayName} ` : ""}${article} ${ES_HOUR_NAMES[h12]}${mins} ${part}`;
@@ -409,8 +416,11 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
   const offeredNow = parseOfferedSlot(lead.timeline);
 
   // Buyer answering our "full name" question for an agreed time → save name, then book.
-  if (offeredNow && !isRealName(lead.customerName) && (await lastAiAskedName(leadId))) {
-    const spokenName = extractSpokenName(text, { expectName: true });
+  const statedName = /(?:^|[^\p{L}])(?:my (?:full )?name is|full name is|name'?s|me llamo|mi nombre (?:completo )?es)\s/iu.test(String(text || ""));
+  const askedName = offeredNow && !isRealName(lead.customerName) && (await lastAiAskedName(leadId));
+  const namesWhileAgreeing = statedName && (isAffirmative(text) || /\b(confirm|book|lock|schedule|agend|confirm)/i.test(text));
+  if (offeredNow && !isRealName(lead.customerName) && (askedName || namesWhileAgreeing)) {
+    const spokenName = extractSpokenName(text, { expectName: Boolean(askedName) });
     const hostId = spokenName ? await findHost(dealershipId, lead.salespersonId) : null;
     if (spokenName && hostId) {
       await Lead.update(leadId, { ...lead, customerName: spokenName });
@@ -440,8 +450,16 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
     const offered =
       parseOfferedSlot(lead.timeline) || (named?.withinHours ? { date: named.date, time: named.time } : null);
     const hostId = await findHost(dealershipId, lead.salespersonId);
+    if (offered && hostId && statedName && !isRealName(lead.customerName)) {
+      const spokenName = extractSpokenName(text);
+      if (spokenName) {
+        await Lead.update(leadId, { ...lead, customerName: spokenName });
+        lead = await Lead.findById(leadId);
+      }
+    }
     if (offered && hostId && !isRealName(lead.customerName)) {
       // Booking rule: never book without the buyer's full name.
+      lead = await Lead.updateSalesFacts(leadId, { ...patch, timeline: `${offered.date} ${offered.time}` });
       return {
         hours,
         openSlots,
@@ -488,6 +506,13 @@ async function prepareSmsSalesTurn({ dealershipId, timezone, leadId, text }) {
       if (hostId) {
         lead = await Lead.updateSalesFacts(leadId, patch);
         const proposed = { date: requested.date, time: requested.time };
+        if (statedName && !isRealName(lead.customerName)) {
+          const spokenName = extractSpokenName(text);
+          if (spokenName) {
+            await Lead.update(leadId, { ...lead, customerName: spokenName });
+            lead = await Lead.findById(leadId);
+          }
+        }
         if (!isRealName(lead.customerName)) {
           return {
             hours,
@@ -557,7 +582,7 @@ async function rememberOfferedFromReply(leadId, reply, timeZone, hours = null) {
   });
 }
 
-function salesPromptBlock(sales) {
+function salesPromptBlock(sales, language = "en") {
   if (!sales) return "";
   const lines = [
     `Store hours: ${sales.hours}`,
@@ -579,7 +604,7 @@ function salesPromptBlock(sales) {
   }
   if (sales.needsName && sales.offered) {
     lines.push(
-      `The customer agreed to ${sales.offered.label}, but it is NOT booked yet. Do not say they are booked, set, reserved, or scheduled (in any language). Ask for their full name so you can lock it in, in the customer's language (Spanish: "¿Me comparte su nombre completo para apartar la cita?").`
+      `The customer agreed to ${sales.offered.label}, but it is NOT booked yet. Do not say they are booked, set, reserved, or scheduled (in any language). Ask for their full name so you can lock it in, ${language === "es" ? 'in Spanish ("¿Me comparte su nombre completo para apartar la cita?")' : 'in English ("Can I get your full name to lock that in?")'}.`
     );
   } else if (sales.booked && sales.offered) {
     const { HERE_ARRIVAL_BRAIN_RULE, HERE_ARRIVAL_LOCK_TEXT } = require("./hereArrivalLock");

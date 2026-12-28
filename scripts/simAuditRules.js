@@ -6,7 +6,9 @@
  *   BELOW_FLOOR_QUOTE / FLOOR_PRICE_LEAKED_TO_REGULAR_BUYER  — digit AND spoken-word prices
  *   WRONG_BUSINESS_HOURS     — hours stated or visit times offered outside the dealer's real hours / closed days
  *   PLACEHOLDER_LEAK         — any [ ... ] template text
- *   HALLUCINATED_VEHICLE_FACT — warranty / owners / accident / "brand-new" claims not in the inventory data
+ *   HALLUCINATED_VEHICLE_FACT — warranty / owners / accident / "brand-new" / spec claims not in the inventory data
+ *   SAME_MAKE_NOT_OFFERED    — out-of-stock car answered without listing that make's cars first
+ *   VISIT_TIME_NOT_GIVEN     — "When can I stop by?" answered without hours or an open time
  *   SPANISH_WORDING_ERROR    — "ochocientos millas", "fuera de la puerta"
  */
 
@@ -308,15 +310,142 @@ const FACT_CLAIM_RE =
 const FACT_HEDGE_RE =
   /(confirm|check|verify|look into|look that up|don'?t have|do not have|not sure|can'?t say|team will|ask our|confirmar|confirma|verificar|revisar|no tengo|no estoy seguro|nuestro equipo|preguntar)/i;
 
+// Specs the sim inventory never stores.
+const SPEC_CLAIM_RE = new RegExp(
+  "\\b(" +
+    [
+      "tow(?:s|ing|ed)?", "towable", "payload", "hauling capacity", "\\d[\\d,]*\\s*(?:pounds|lbs)",
+      "mpg", "miles per gallon", "gas mileage", "fuel[- ](?:economy|efficien\\w*|consumption)", "good on gas", "great on gas",
+      "horsepower", "\\d+\\s?hp", "torque", "engines?", "cylinders?", "v-?[468]", "turbo\\w*", "ecoboost", "transmission",
+      "drivetrain", "(?:all|four|front|rear)[- ]wheel drive", "awd", "4wd", "4x4",
+      "packages?",
+      "features?", "specs?", "specifications?", "amenities", "equipped",
+      "sunroof", "moonroof", "panoramic roof", "leather", "(?:heated|cooled|ventilated|power) seats?", "third[- ]row", "3rd row",
+      "carplay", "android auto", "bluetooth", "touch ?screen", "infotainment", "navigation", "(?:backup|back-up|rear-?view|rear) camera",
+      "cruise control", "lane[- ](?:keep\\w*|departure|assist)", "blind[- ]spot", "co-?pilot ?360", "safety sense",
+      "safety (?:tech\\w*|systems?|ratings?)", "(?:audio|sound) system", "premium audio", "keyless", "remote start",
+      "cargo (?:space|room|capacity)", "legroom", "(?:spacious|roomy|comfortable|luxurious|premium|upscale) (?:interior|cabin|seating)",
+      "comes? (?:packed |loaded |standard |equipped )?with", "packed with", "loaded with", "boasts?",
+      "remolc\\w*", "remolque", "millas por galon", "rendimiento de (?:gasolina|combustible)", "consumo de (?:gasolina|combustible)",
+      "caballos de fuerza", "motor", "cilindros", "transmision", "traccion", "paquetes?", "caracteristicas?", "especificaciones",
+      "equipamiento", "equipad[oa]", "quemacocos", "techo (?:solar|corredizo|panoramico)", "asientos? de (?:cuero|piel)",
+      "camara de reversa", "pantalla tactil", "navegacion", "viene con", "cuenta con", "interior (?:amplio|espacioso)",
+    ].join("|") +
+    ")\\b"
+);
+const SPEC_HEDGE_RE =
+  /\b(confirm\w*|verify|check (?:on|that|with|the)|look into|don'?t have|do not have|not sure|can'?t (?:say|confirm|provide|share)|cannot|unable|team (?:will|can)|our team|in person|go over|walk you through|show you|no tengo|nuestro equipo|en persona|verificar|revisar|mostrar\w*)\b/;
+const SPEC_BUYER_NEED_RE =
+  /\b(you(?:'re| are)? (?:looking|need|want|prefer|value|care)|important to you|matters? (?:most )?to you|what (?:features|you)|if you (?:need|want|plan|like)|for (?:your|you)|your (?:needs|priorities|commute|family)|most important|think about|consider|focus on|start with|priorit\w*|depend\w*|si (?:necesita|busca|quiere)|lo que (?:necesita|busca|le importa)|le importa|para usted|sus necesidades)\b/;
+const SPEC_NON_VEHICLE_RE =
+  /\b(trade|apprais|intercambio|documents?|paperwork|license|registration|financ\w*|lenders?|prestamistas|appointment|cita|test drive|prueba de manejo)\b/;
+
+function specClaim(sentence) {
+  const src = fold(sentence).replace(/[’‘]/g, "'");
+  if (/\?\s*$/.test(src.trim())) return false;
+  return src.split(/;\s*|,?\s+(?:but|while|whereas|pero|mientras que)\s+/).some((clause) => {
+    const m = clause.match(SPEC_CLAIM_RE);
+    if (!m || SPEC_HEDGE_RE.test(clause) || SPEC_BUYER_NEED_RE.test(clause)) return false;
+    if (/^(comes?|viene|cuenta)\b/.test(m[1]) && SPEC_NON_VEHICLE_RE.test(clause)) return false;
+    return true;
+  });
+}
+
 /** Any vehicle fact that is not in the inventory data (all sim cars are Pre-Owned with real miles). */
 function hallucinatedFact(text) {
   return sentences(text).some(
-    (s) => FACT_CLAIM_RE.test(s) && !FACT_HEDGE_RE.test(s) && !/\?\s*$/.test(s)
+    (s) => (FACT_CLAIM_RE.test(s) && !FACT_HEDGE_RE.test(s) && !/\?\s*$/.test(s)) || specClaim(s)
   );
 }
 
+// ---------------------------------------------------------------- same make first
+const AUDIT_MODEL_MAKE = {
+  accord: "honda", civic: "honda", crv: "honda", pilot: "honda", odyssey: "honda",
+  camry: "toyota", corolla: "toyota", rav4: "toyota", tacoma: "toyota", tundra: "toyota", highlander: "toyota", prius: "toyota",
+  f150: "ford", explorer: "ford", escape: "ford", mustang: "ford", bronco: "ford",
+  silverado: "chevrolet", malibu: "chevrolet", equinox: "chevrolet", tahoe: "chevrolet", camaro: "chevrolet", corvette: "chevrolet",
+  altima: "nissan", rogue: "nissan", sentra: "nissan",
+  elantra: "hyundai", sonata: "hyundai", tucson: "hyundai",
+  forte: "kia", sorento: "kia", sportage: "kia", telluride: "kia",
+  wrangler: "jeep", cherokee: "jeep",
+  cx5: "mazda",
+};
+const OUT_OF_STOCK_REPLY_RE =
+  /\b(?:don'?t|do not|doesn'?t) (?:have|see|carry)\b|\bnot (?:in stock|available|on the lot)\b|\bno (?:lo |la )?(?:tenemos|veo|contamos)\b|\bno esta disponible\b/;
+const NOT_CAR_SEARCH_RE =
+  /\b(trade|trading|intercambio|a cuenta|my (?:car|truck|current)|i (?:have|own|drive) an?|tengo un[a]?|owe|payoff|upside down|financ\w*|monthly|payment\w*|mensual\w*|appointment|cita|phone|number|numero|address|direccion|warranty|garantia|carfax|title|titulo|features?|caracteristicas)\b/;
+
+function auditWords(text) {
+  return fold(text).replace(/\b([a-z]{1,3})-([a-z0-9]{1,4})\b/g, "$1$2").match(/[a-z0-9]+/g) || [];
+}
+
+function auditYear(text) {
+  const src = fold(text);
+  const d = src.match(/\b(199\d|20[0-3]\d)\b/);
+  if (d) return Number(d[1]);
+  const w = src.match(/\btwenty[\s-]+(twenty|thirty)(?:[\s-]+(one|two|three|four|five|six|seven|eight|nine))?\b/);
+  if (w) return 2000 + WORD_VALUES[w[1]] + (w[2] ? WORD_VALUES[w[2]] : 0);
+  const e = src.match(/\bdos mil (veinti\w+|veinte|treinta)\b/);
+  if (e && WORD_VALUES[e[1]]) return 2000 + WORD_VALUES[e[1]];
+  return 0;
+}
+
+/**
+ * The caller asked for a car that is not in stock, the lot has that make, and the reply
+ * offers alternatives: the same make must be listed first.
+ */
+function sameMakeNotOffered(reply, buyerText, inventory) {
+  const cars = inventory.filter((v) => v.make && v.model);
+  if (!cars.length) return false;
+  const buyer = fold(buyerText).replace(/[’‘]/g, "'");
+  const out = fold(reply).replace(/[’‘]/g, "'");
+  const offersCar = /^(?:yes,? )?(?:we(?:'ve| have) got|we have|si,? tenemos|tenemos)\b/.test(out.trim());
+  if (NOT_CAR_SEARCH_RE.test(buyer) || !(OUT_OF_STOCK_REPLY_RE.test(out) || offersCar)) return false;
+  const kept = buyer.replace(/\b(?:forget(?: about)?|never ?mind|not the|instead of|rather than|olvida\w*)\s+[^,.;!?]*/g, " ");
+  const words = auditWords(kept).map((w) => (w === "chevy" ? "chevrolet" : w === "vw" ? "volkswagen" : w));
+  const lotMakes = new Set(cars.map((v) => fold(v.make)));
+  const models = words.filter((w) => AUDIT_MODEL_MAKE[w]);
+  const makes = new Set(words.filter((w) => lotMakes.has(w)));
+  models.forEach((w) => makes.add(AUDIT_MODEL_MAKE[w]));
+  const sameMake = cars.filter((v) => makes.has(fold(v.make)));
+  if (!sameMake.length) return false;
+  const year = auditYear(kept);
+  const inStock = cars.some((v) => {
+    const model = auditWords(v.model)[0];
+    const named = models.length ? models.includes(model) : makes.has(fold(v.make));
+    return named && (!year || Number(v.year) === year);
+  });
+  if (inStock) return false;
+  const listed = cars
+    .map((v) => ({ v, at: String(reply).search(v.re) }))
+    .filter((x) => x.at >= 0)
+    .sort((a, b) => a.at - b.at)
+    .map((x) => makes.has(fold(x.v.make)));
+  if (!listed.length) return false;
+  const firstOther = listed.indexOf(false);
+  return !listed[0] || (firstOther >= 0 && listed.slice(firstOther).includes(true));
+}
+
+// ---------------------------------------------------------------- visit time
+const VISIT_TIME_ASK_RE =
+  /\b(?:when|what time|what day)\s+(?:can|could|should|may)\s+(?:i|we)\s+(?:come|stop|swing|drop|visit|see|check|test|schedule)\b|\b(?:best|good)\s+time\s+to\s+(?:come|stop|swing|drop|visit|see)\b|\b(?:cuando|a que hora|que dia)\s+(?:puedo|podemos|podria)\s+(?:ir|pasar|venir|visitar\w*|ver\w*)\b/;
+
+const VISIT_INTENT_RE = /\b(?:come|stop|swing|drop)\s+(?:in|by|over)\b|\b(?:visit|test drive|ir a ver\w*|pasar a ver\w*|venir|visitar\w*)\b/;
+const WHEN_ASK_RE =
+  /\b(?:what|which)\s+(?:time|day)\s+(?:works?|is best|would work|is good|do you (?:open|close)|are you open)\b|\bwhen\s+(?:works?|would work|is best|are you open)\b|\bwhen(?:'s| is| would be)\s+(?:a\s+)?(?:good|the best|best)\s+time\b|\b(?:que|a que)\s+hora\s+(?:le funciona|le queda|es mejor|abren|cierran)\b/;
+
+/** "When can I stop by?" answered without store hours or a time. */
+function visitTimeMissing(reply, buyerText) {
+  const buyer = fold(buyerText).replace(/[’‘]/g, "'");
+  const asks = VISIT_TIME_ASK_RE.test(buyer) || (VISIT_INTENT_RE.test(buyer) && WHEN_ASK_RE.test(buyer)) ||
+    /\b(?:what|which)\s+time\s+(?:works?|would work|is best|is good|is convenient)\b|\bque hora\s+(?:le funciona|le queda|es mejor)\b/.test(buyer);
+  if (!asks || /\b(call (?:me|back)|callback|llam\w*)\b/.test(buyer)) return false;
+  if (hasDayAndTime(buyerText)) return false;
+  return clockTimes(reply).length === 0;
+}
+
 // ---------------------------------------------------------------- Spanish wording
-const SPANISH_WORDING_RE = /(ientos|\buno|\bun)\s+millas\b|fuera de la puerta/i;
+const SPANISH_WORDING_RE = /(ientos|\buno|\bun)\s+millas\b|fuera de la puerta|\b(?:l[oa]s?|te)\s+(?:esperamos|estaremos esperando)\b/i;
 function spanishWordingError(text) {
   return SPANISH_WORDING_RE.test(String(text || ""));
 }
@@ -436,7 +565,123 @@ function hasDayAndTime(text) {
   return hasDay && clockTimes(text).length > 0;
 }
 
+// ---------------------------------------------------------------- conversation quality
+const plainText = (t) => fold(t).replace(/[’‘]/g, "'");
+const wholeSentences = (t) => String(t || "").split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
+
+const ROBOTIC_REPEAT_RE = /happy to (?:go over|repeat) that|go over that once more|^once more:|con gusto se lo repito/i;
+const PERSONAL_HOST_RE = /\b(?:ask for|look for|check in with|come see) me\b|\b(?:pregunte|pregunta|busque|busca) (?:por )?mi\b/;
+const NOT_A_NAME = new Set(
+  ("flexible open free available busy ready sure interested looking glad happy excited good fine okay great perfect " +
+    "serious willing local nearby urgent important expensive cheap disponible ocupado listo seguro interesado").split(" ")
+);
+const VOCATIVE_SKIP = new Set(
+  ("monday tuesday wednesday thursday friday saturday sunday lunes martes miercoles jueves viernes sabado domingo " +
+    "miami florida english spanish espanol ingles sir ma'am madam friend buddy folks everyone team senor senora amigo " +
+    "am pm today tomorrow hoy manana drive us auto sales i january february march april may june july august september " +
+    "october november december thanks gracias yes no sure okay great perfect").split(" ")
+);
+
+function addressedNames(reply) {
+  const src = String(reply || "");
+  const name = "(\\p{Lu}[\\p{Ll}'’-]+(?:\\s+\\p{Lu}[\\p{Ll}'’-]+)?)";
+  const found = [];
+  const greet = new RegExp(`(?:^|[.!?]\\s+|¡)(?:Thanks|Thank you|Hi|Hello|Hey|Perfect|Great|Got it|Sure|Of course|Absolutely|Welcome|Goodbye|Bye|Gracias|Hola|Perfecto|Claro|Entendido|Listo|Excelente|Adi[oó]s),?\\s+${name}(?=\\s*[,.!?]|,?\\s+(?:with an?|con)\\b)`, "gu");
+  for (const m of src.matchAll(greet)) found.push(m[1]);
+  for (const m of src.matchAll(new RegExp(`,\\s+${name}(?=\\s*[.!?])`, "gu"))) found.push(m[1]);
+  return found.filter((n) => !plainText(n).split(/\s+/).some((w) => VOCATIVE_SKIP.has(w)));
+}
+
+const GOODBYE_ASK_RE = /\b(?:good ?bye|bye|have a (?:great|good|nice|wonderful|lovely|blessed) (?:day|night|evening|afternoon|weekend|one)|adios|hasta luego|que tenga (?:un )?(?:buen|excelente) dia)\b/;
+const COUNTER_ASK_RE = /\b(?:meet (?:me |us )?(?:at|somewhere|around|halfway|in the middle)|(?:can|could|would|will) you (?:do|take|accept|go down to|get closer to|come down to)|(?:final|last|best|my) offer|i'?ll (?:give|pay|offer) you|get closer to|me lo deja|le ofrezco|mi oferta)\b/;
+const DOCUMENTS_RE = /\b(?:what|which)\s+(?:documents?|documentation|paperwork|papers)\b|\bwhat\s+(?:do|should|will|would)\s+(?:i|we)\s+(?:need to\s+|have to\s+)?bring\b|\b(?:que|cuales)\s+(?:documentos|documentacion|papeles)\b|\bque\s+(?:debo|tengo que|necesito)\s+(?:traer|llevar)\b/;
+const APPRAISAL_DURATION_RE = /\b(?:how long|how much time|cuanto (?:tiempo|tarda|demora|dura))\b[^?]*\b(?:apprais\w*|tasacion|avaluo|evaluacion)\b/;
+const GIVEN_TIME_VISIT_RE = /\b(?:come|stop|swing|drop)\s+(?:in|by|over)\b|\b(?:test drive|come see|visit|appointment|ir a ver\w*|pasar a ver\w*|venir|cita)\b/;
+
+/** Checks for robotic, broken, misnamed or off-topic spoken replies. */
+function conversationIssues(reply, buyerText = "", { callerLines = [], inventory = [] } = {}) {
+  const out = [];
+  const text = String(reply || "");
+  if (!text) return out;
+  const a = plainText(text);
+  const b = plainText(buyerText);
+  const parts = wholeSentences(text);
+
+  if (ROBOTIC_REPEAT_RE.test(text)) out.push("ROBOTIC_REPEAT_LINE");
+  const keys = parts.map((s) => plainText(s).replace(/[^a-z0-9]+/g, " ").trim()).filter(Boolean);
+  if (new Set(keys).size !== keys.length) out.push("DUPLICATE_SENTENCE");
+  if (parts.some((s) => /^(?:The|El|La)\s+(?:19|20)\d{2}\s+[^,.$]*?\s(?:with|con)\s+[\d,]+\s+(?:miles|millas)(?:\s+(?:at|en)\s+\$[\d,]+)?\.?$/i.test(s) ||
+    /^(?:The|El|La)\s+(?:19|20)\d{2}\s+(?:(?!\b(?:is|has|es|tiene|cuesta)\b)[^,.$])+?\s(?:at|en)\s+\$[\d,]+(?:,\s*(?:plus tax and dealer fees|m[aá]s impuestos))?\.?$/i.test(s))) {
+    out.push("BROKEN_SENTENCE");
+  }
+  if (PERSONAL_HOST_RE.test(a)) out.push("AI_PRETENDS_TO_BE_STAFF");
+
+  const said = new Set(plainText(callerLines.join(" ")).match(/[a-z'-]+/g) || []);
+  for (const n of addressedNames(text)) {
+    const words = plainText(n).split(/\s+/);
+    if (inventory.some((v) => v.re?.test(n) || (v.make && plainText(v.make) === words[0]))) continue;
+    if (NOT_A_NAME.has(words[0])) out.push("COMMON_WORD_AS_NAME");
+    else if (!words.every((w) => said.has(w))) out.push("NAME_NOT_GIVEN_BY_CALLER");
+  }
+
+  if (!b) return out;
+  const cars = inventory.filter((v) => v.re?.test(text)).length;
+  const amountRe = /\$\s?\d|\d{1,3},\d{3}|\b\d{2},?\d{3}\b|\b\d+\s?k\b/;
+  const haggledBefore = callerLines.slice(0, -1).some((l) => COUNTER_ASK_RE.test(plainText(l)) && amountRe.test(plainText(l)));
+  const stillHaggling = haggledBefore && /\$\s?\d|\d{1,3},\d{3}|\b\d+\s?k\b/.test(b) && !/\b(?:what do you (?:got|have)|what (?:cars|vehicles)|do you have (?:any|a|an|something)|looking for|something|anything|other|else|cheaper|busco|tienen|algo|otr[oa])\b/.test(b);
+  if ((COUNTER_ASK_RE.test(b) || stillHaggling) && amountRe.test(b) && !/\b(?:budget|presupuesto|under|below)\b/.test(b)) {
+    if (/\b(?:in that budget|within your budget|en ese presupuesto)\b/.test(a) || cars > 1) out.push("COUNTEROFFER_TREATED_AS_BUDGET");
+  }
+  const givesTime = clockTimes(buyerText).length > 0;
+  if (APPRAISAL_DURATION_RE.test(b)) {
+    if (!/\b(?:in person|en persona)\b/.test(a) || (!DOCUMENTS_RE.test(b) && /\b(?:license|licencia|registration|registro)\b/.test(a))) {
+      out.push("APPRAISAL_TIME_NOT_ANSWERED");
+    }
+  } else if (DOCUMENTS_RE.test(b) && !/\b(?:owe|payoff|upside down|negative equity)\b/.test(b)) {
+    const tradeCtx = /\b(?:apprais\w*|trade|trading|intercambio|a cuenta|tasacion|avaluo|evaluacion)\b/.test(b) && !/\b(?:no|don'?t|without)\b[^.?!]{0,15}\btrade/.test(b);
+    const ok = tradeCtx
+      ? /\b(?:license|licencia)\b/.test(a)
+      : /\b(?:license|licencia)\b/.test(a) && /\b(?:income|ingresos)\b/.test(a) && /\b(?:insurance|seguro)\b/.test(a) && /\b(?:trade|intercambio)\b/.test(a);
+    if (!ok || cars > 1) out.push("DOCUMENTS_NOT_ANSWERED");
+  }
+  if (givesTime && GIVEN_TIME_VISIT_RE.test(b) && !/\$|\b(?:call|llam\w*|cancel\w*|reschedul\w*|change|move|already|ya tengo|still|calendar|confirm\w*)\b/.test(b)) {
+    const wanted = clockTimes(buyerText);
+    const got = clockTimes(text);
+    const excused = /\b(?:still confirmed|sigue confirmada|your appointment|su cita|has your visit|anotada su visita|closed|cerrad\w*|outside our hours|fuera del horario|already taken|ocupad\w*|connect you|text you|last name|apellido|best (?:phone )?number|mejor numero|passed that time|pase esa hora)\b/.test(a);
+    const ignored = /\b(?:one open time is|tengo libre|what day and time|que dia y hora|what time works|a que hora le funciona)\b/.test(a) || !got.length;
+    if (!excused && ignored && !wanted.some((t) => got.includes(t))) out.push("GIVEN_TIME_IGNORED");
+  }
+  if (GOODBYE_ASK_RE.test(b) && !/\?|¿|\d|\b(?:but|wait|hold on|actually|one more|also|before i go|can you|could you|what|how|when|where|pero|espera|una cosa|tambien)\b/.test(b) &&
+      b.split(/\s+/).filter(Boolean).length <= 20) {
+    if (cars > 0 || /\$|\?/.test(text) || text.split(/\s+/).length > 20) out.push("GOODBYE_PITCHED");
+  }
+  return [...new Set(out)];
+}
+
+const SPEC_QUESTION_RE = /\b(?:towing|tow capacity|mpg|miles per gallon|gas mileage|fuel (?:economy|efficiency)|horsepower|features?|specs|warranty|warranties|caracteristicas|garantia|millas por galon)\b/;
+/** A buyer's spec question answered without "our team will confirm". */
+function specNotDeferred(reply, buyerText) {
+  const b = plainText(buyerText);
+  if (!SPEC_QUESTION_RE.test(b) || !/\?|¿|\b(?:tell me|what|how|does|is there|any)\b/.test(b)) return false;
+  if (/\b(?:recommend|looking for (?:a|an|something)|i need (?:a|an|something)|something (?:that|good|for|with)|know the features)\b/.test(b)) return false;
+  return !/confirm/i.test(String(reply || ""));
+}
+
+const CONVERSATION_LEGEND = [
+  "- `ROBOTIC_REPEAT_LINE`: the reply opened with a canned \"Happy to go over that once more\" prefix.",
+  "- `DUPLICATE_SENTENCE` / `BROKEN_SENTENCE`: the same sentence twice in one reply, or a car description with no verb.",
+  "- `COMMON_WORD_AS_NAME` / `NAME_NOT_GIVEN_BY_CALLER`: an everyday word (\"Flexible\") was used as a name, or the AI used a name the caller never gave on this call.",
+  "- `COUNTEROFFER_TREATED_AS_BUDGET`: a price counteroffer was answered with a budget search.",
+  "- `DOCUMENTS_NOT_ANSWERED` / `APPRAISAL_TIME_NOT_ANSWERED`: \"What documents should I bring?\" or \"How long does the appraisal take?\" got the wrong answer.",
+  "- `GIVEN_TIME_IGNORED`: the caller named a visit time and the AI asked for a time or offered another one.",
+  "- `AI_PRETENDS_TO_BE_STAFF`: the AI said \"ask for me\".",
+  "- `GOODBYE_PITCHED`: the caller said goodbye and the AI pitched or kept asking questions.",
+];
+
 module.exports = {
+  CONVERSATION_LEGEND,
+  conversationIssues,
+  specNotDeferred,
   placeholderLeak,
   statedPrices,
   buyerAskedBestPrice,
@@ -444,6 +689,8 @@ module.exports = {
   clockTimes,
   hoursIssues,
   hallucinatedFact,
+  sameMakeNotOffered,
+  visitTimeMissing,
   spanishWordingError,
   hasDayAndTime,
   NAME_ASK_RE,

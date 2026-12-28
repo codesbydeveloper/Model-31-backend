@@ -11,6 +11,7 @@ const {
   extractQuotedPrices,
   quotesTradeInValue,
 } = require("../model31ComplianceGuard");
+const { loadExamplesWithGlobal } = require("./globalGoldenExamples");
 
 const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 const GRADER_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
@@ -74,23 +75,14 @@ async function buildCarrierSpeechHints(dealershipId) {
 
 /**
  * 2. LIVE PROMPT INJECTOR (Used by Voice, SMS, and Email)
- * Fetches top 3 approved winning examples for this dealership.
+ * Fetches top 3 approved winning examples for this dealership, filled up from the global set.
  */
-async function fetchTopGoldenExamples(dealershipId, channel = "voice") {
+async function fetchTopGoldenExamples(dealershipId, channel = "voice", language = "en") {
   if (!dealershipId) return "";
   try {
-    const [rows] = await pool.query(
-      `SELECT snippet_text
-       FROM golden_conversation_examples
-       WHERE dealership_id = ?
-         AND approved = 1
-         AND (channel = ? OR verified_sold = 1)
-       ORDER BY verified_sold DESC, quality_score DESC, created_at DESC
-       LIMIT 3`,
-      [dealershipId, String(channel || "voice").toLowerCase()]
-    );
-    if (!rows || rows.length === 0) return "";
-    const blocks = rows.map((r, i) => `Example ${i + 1}:\n${r.snippet_text}`).join("\n\n");
+    const snippets = await loadExamplesWithGlobal(dealershipId, String(channel || "voice").toLowerCase(), language);
+    if (!snippets.length) return "";
+    const blocks = snippets.map((s, i) => `Example ${i + 1}:\n${s}`).join("\n\n");
     return `\n### REAL WINNING DEALERSHIP EXAMPLES (LEARNED FROM TOP CALLS & CLOSED SALES)\n${blocks}\n`;
   } catch {
     return "";
@@ -129,6 +121,31 @@ function checkGoldenGuard({
     }
   }
   return { allowed: true, blockReason: null };
+}
+
+/** Simulator and webhook-test calls (vsim_ / whsim_ ids, 555 test numbers) never become golden examples. */
+const TEST_CALL_ID_RE = /^(?:vsim_|vsmsim_|whsim_|vload_|SIM_)/i;
+const TEST_PHONE_RE = /^\+1(?:(?:305|786|954)555\d{4}|30555[67]\d{4}|55501\d{5})$/;
+
+async function isTestLead(leadId, callId = "") {
+  if (TEST_CALL_ID_RE.test(String(callId || ""))) return true;
+  if (!leadId) return false;
+  if (String(leadId).startsWith("lead_sim_")) return true;
+  try {
+    const [rows] = await pool.query(
+      `SELECT l.customer_phone,
+              EXISTS(SELECT 1 FROM voice_calls v WHERE v.lead_id = l.id
+                     AND (v.id LIKE 'vsim\\_%' OR v.id LIKE 'vsmsim\\_%' OR v.id LIKE 'whsim\\_%' OR v.id LIKE 'vload\\_%' OR v.id LIKE 'SIM\\_%')) AS test_call
+       FROM leads l WHERE l.id = ? LIMIT 1`,
+      [leadId]
+    );
+    const row = rows[0];
+    // A lead that no longer exists (e.g. a cleaned-up test call) is never learned from.
+    if (!row) return true;
+    return Boolean(Number(row.test_call) || TEST_PHONE_RE.test(String(row.customer_phone || "")));
+  } catch {
+    return false;
+  }
 }
 
 async function isLeadFlagged(dealershipId, leadId) {
@@ -173,6 +190,7 @@ async function loadDealerInventoryPrices(dealershipId) {
 async function gradeAndLearnFromConversation({
   dealershipId,
   leadId = null,
+  callId = "",
   channel = "voice",
   transcript = [],
   durationSec = 60,
@@ -180,6 +198,7 @@ async function gradeAndLearnFromConversation({
   turnTimesMs = null,
 } = {}) {
   if (!dealershipId || !Array.isArray(transcript) || transcript.length < 2) return null;
+  if (await isTestLead(leadId, callId)) return null;
   const ch = ["voice", "sms", "email"].includes(String(channel).toLowerCase())
     ? String(channel).toLowerCase()
     : "voice";
@@ -335,6 +354,7 @@ module.exports = {
   scrubSnippet,
   checkGoldenGuard,
   isLeadFlagged,
+  isTestLead,
   loadDealerInventoryPrices,
   buildCarrierSpeechHints,
   fetchTopGoldenExamples,

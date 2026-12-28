@@ -54,5 +54,6 @@ router.get("/golden-examples", ctrl.listGoldenExamples);
 router.patch("/golden-examples/:id/approve", ctrl.approveGoldenExample);
 router.delete("/golden-examples/:id", ctrl.deleteGoldenExample);
 router.post("/golden-examples/run-now", ctrl.runVoiceLearningNow);
+router.post("/golden-examples/global", ctrl.createGlobalExample);
 
 module.exports = router;

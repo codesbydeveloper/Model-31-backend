@@ -280,7 +280,7 @@ async function loadOemDisclaimer(dealershipId) {
 async function loadLiveInventory(dealershipId) {
   if (!dealershipId) return [];
   const [rows] = await pool.query(
-    `SELECT id, year, make, model, trim, vin, stock_number, vehicle, price, min_price, oem_map_price
+    `SELECT *
      FROM merchandising_vehicles
      WHERE dealership_id = ?
        AND status = 'LIVE'
@@ -311,6 +311,24 @@ function rowMoney(value) {
   return toMoneyNumber(value);
 }
 
+const { specFacts, enforceSpecFacts, asksSpec, specAnswer, specKeys, textSpecConfirm, SPEC_CONFIRM_EN, SPEC_CONFIRM_ES } = require("./vehicleSpecs");
+
+/** Carfax, title and warranty values stored on a vehicle row, when the inventory carries them. */
+function historyFacts(row) {
+  const pick = (...keys) => {
+    for (const k of keys) {
+      const v = String(row?.[k] ?? "").trim();
+      if (v) return v;
+    }
+    return "";
+  };
+  return {
+    carfax: pick("carfax", "carfax_report", "carfaxReport", "vehicle_history", "vehicleHistory"),
+    title: pick("title_status", "titleStatus"),
+    warranty: pick("warranty", "warranty_info", "warrantyInfo"),
+  };
+}
+
 function mapVehicleRow(best) {
   if (!best) return null;
   return {
@@ -324,6 +342,8 @@ function mapVehicleRow(best) {
     stockNumber: best.stock_number || "",
     stock_number: best.stock_number || "",
     condition: best.condition || "Pre-Owned",
+    history: historyFacts(best),
+    specFacts: specFacts(best),
   };
 }
 
@@ -337,6 +357,11 @@ function pickVehicleContext(rows, { leadVehicle = "", customerText = "", replyTe
       stockNumber: hint.stockNumber || hint.stock_number || "",
       stock_number: hint.stockNumber || hint.stock_number || "",
       condition: hint.condition || "Pre-Owned",
+      history: historyFacts(hint),
+      specFacts: specFacts(rows.find((r) =>
+        (hint.id && String(r.id) === String(hint.id)) ||
+        ((hint.stockNumber || hint.stock_number) && String(r.stock_number) === String(hint.stockNumber || hint.stock_number))
+      ) || hint),
     };
   }
   if (!rows.length) return null;
@@ -403,6 +428,71 @@ function enforcePinnedCarPrice(text, vehicle) {
   return { text: updated, adjusted };
 }
 
+function modelPattern(model) {
+  const base = String(model || "").trim().split(/\s+/)[0];
+  if (!base || base.length < 2) return null;
+  const esc = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/-/g, "[- ]?");
+  return new RegExp(`\\b${esc}\\b`, "gi");
+}
+
+/**
+ * When a reply names several cars (or a car other than the current one), each price belongs
+ * to the car named just before it. Returns null when the single-car rules apply.
+ */
+function perCarPrices(text, inventory, currentId) {
+  const src = String(text || "");
+  const mentions = [];
+  const seen = new Set();
+  for (const row of inventory) {
+    const key = String(row.model || "").toLowerCase().split(/\s+/)[0];
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const re = modelPattern(row.model);
+    if (!re) continue;
+    const same = inventory.filter((r) => String(r.model || "").toLowerCase().split(/\s+/)[0] === key);
+    for (const m of src.matchAll(re)) {
+      const near = src.slice(Math.max(0, m.index - 25), m.index + m[0].length + 15).toLowerCase();
+      const car =
+        same.find((r) => near.includes(String(r.year)) && r.trim && near.includes(String(r.trim).toLowerCase())) ||
+        same.find((r) => near.includes(String(r.year))) ||
+        same.find((r) => String(r.id) === String(currentId || "")) ||
+        same[0];
+      mentions.push({ at: m.index, car });
+    }
+  }
+  if (!mentions.length) return null;
+  mentions.sort((a, b) => a.at - b.at);
+  const ids = new Set(mentions.map((m) => String(m.car.id)));
+  if (ids.size < 2 && (!currentId || ids.has(String(currentId)))) return null;
+  const prices = extractQuotedPrices(src);
+  if (!prices.length) return null;
+  return prices.map((p) => {
+    const before = mentions.filter((m) => m.at < p.index).pop();
+    return { ...p, car: (before || mentions[0]).car };
+  });
+}
+
+function enforcePerCarPrices(text, owned, { askingFloor = false } = {}) {
+  let next = String(text || "");
+  let changed = 0;
+  for (let i = owned.length - 1; i >= 0; i -= 1) {
+    const p = owned[i];
+    if (p.amount < 2000) continue;
+    const v = mapVehicleRow(p.car);
+    const floor = effectiveQuoteFloor(v);
+    const asking = toMoneyNumber(v.askingPrice);
+    let target = p.amount;
+    if (asking != null && target > asking) target = asking;
+    if (floor != null && target < floor) target = floor;
+    if (askingFloor && asking != null && target < asking) target = asking;
+    if (target !== p.amount) {
+      next = next.slice(0, p.index) + formatMoney(target) + next.slice(p.index + p.length);
+      changed += 1;
+    }
+  }
+  return { text: next, adjusted: changed > 0, pricesRaised: changed };
+}
+
 async function resolvePinnedVehicleId(leadId) {
   if (!leadId) return "";
   try {
@@ -445,8 +535,12 @@ async function resolveLeadVehicle(leadId) {
   return String(rows[0]?.vehicle || "").trim();
 }
 
+const PAYOFF_RE =
+  /\b(pay[\s-]?off|pay(?:ing)? (?:it |that |your \w+ )?off|negative equity|upside[\s-]?down|underwater|still owe|you owe|owed|owing|loan balance|remaining balance|roll (?:it|that|the \w+) (?:in|into)|saldo|deuda|debe[s]? todav[ií]a|todav[ií]a debe|equidad negativa|liquidar)\b/i;
 const TRADE_TOPIC_RE =
-  /trade[\s-]?in|\btrade\b|apprais|\bworth\b|intercambio|tasaci|aval[uú]o|su\s+(?:carro|auto|veh[ií]culo|camioneta)\s+actual/i;
+  /trade[\s-]?in|\btrade\b|apprais|\bworth\b|intercambio|tasaci|aval[uú]o|su\s+(?:carro|auto|veh[ií]culo|camioneta)\s+actual|pay[\s-]?off|pay(?:ing)? (?:it |that |your \w+ )?off|negative equity|upside[\s-]?down|underwater|still owe|you owe|\bowed\b|\bowing\b|loan balance|remaining balance|\broll (?:it|that|the \w+) (?:in|into)\b|\bsaldo\b|\bdeuda\b|debe[s]? todav[ií]a|todav[ií]a debe|equidad negativa|liquidar/i;
+const ANY_MONEY_RE =
+  /\$\s?\d|\b\d{1,3}(?:,\d{3})+\b(?!\s*(?:miles|mi\b|millas|km))|\b\d+(?:\.\d)?\s?k\b|\b(?:\d[\d,.]*|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|hundred|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|veinte|treinta|cuarenta|cincuenta|cientos?)[\s-]+(?:dollars|bucks|thousand|grand|mil|d[oó]lares)\b/i;
 const SPOKEN_TRADE_VALUE_RE =
   /(?:(?:for|on|toward|towards)\s+(?:your|the)\s+(?:[a-z0-9-]+\s+){0,3}trade|trade[\s-]?in\s+(?:value|credit|allowance|is worth|could (?:get|fetch|bring))|worth|appraise[sd]?\s+(?:at|for)|(?:give|get|offer)\s+you)\s+(?:about|around|roughly|up to|maybe|close to)?\s*(?:[a-z-]+\s+){0,3}(?:thousand|grand|mil)\b/i;
 const TRADE_APPRAISAL_EN =
@@ -461,6 +555,9 @@ function sentenceQuotesTradeValue(sentence) {
   const s = String(sentence || "");
   if (!TRADE_TOPIC_RE.test(s)) return false;
   if (SPOKEN_TRADE_VALUE_RE.test(s)) return true;
+  if (PAYOFF_RE.test(s) && ANY_MONEY_RE.test(s)) return true;
+  if (/\b(?:give|offer|pay|get)\s+you\s+(?:about |around |up to )?\$\s?\d/i.test(s) ||
+      /\b(?:le|te)\s+(?:damos|dar[ií]amos|ofrecemos|pagamos)\s+(?:unos |como )?\$\s?\d/i.test(s)) return true;
   PRICE_RE.lastIndex = 0;
   let match;
   while ((match = PRICE_RE.exec(s)) !== null) {
@@ -478,17 +575,30 @@ function quotesTradeInValue(text) {
  * The AI must never quote a trade-in value (text, email or voice).
  * Any sentence that does is replaced with an in-person appraisal invite.
  */
-function enforceNoTradeInValue(text) {
+const BUYER_TRADE_RE =
+  /\b(trade[\s-]?in|to trade|my trade|trade (?:it|my)|pay[\s-]?off|pay (?:it )?off|negative equity|upside[\s-]?down|underwater|still owe|i owe|owe on|intercambio|a cuenta|cu[aá]nto me dan|debo|saldo|equidad negativa)\b/i;
+const SALE_SENTENCE_RE =
+  /\b(price|priced|asking|listed|otd|out[\s-]the[\s-]door|precio|cuesta|sale price)\b|\b(?:19|20)\d\d\s+[a-z]+\s+\S+[^$]{0,60}\$/i;
+
+/** Buyer asked about a trade-in or payoff and the reply answers with a bare amount. */
+function contextTradeValue(sentence, customerText) {
+  if (!BUYER_TRADE_RE.test(String(customerText || ""))) return false;
+  if (/\b(no|don['’]?t|do not|without|not)\b[^.?!]{0,15}\btrade|\bno tengo\b/i.test(customerText)) return false;
+  return ANY_MONEY_RE.test(sentence) && !SALE_SENTENCE_RE.test(sentence);
+}
+
+function enforceNoTradeInValue(text, customerText = "") {
   const src = String(text || "");
   const sentences = src.match(/[^.!?]+(?:[.!?]+|$)/g);
-  if (!sentences || !sentences.some(sentenceQuotesTradeValue)) {
+  const quotes = (s) => sentenceQuotesTradeValue(s) || contextTradeValue(s, customerText);
+  if (!sentences || !sentences.some(quotes)) {
     return { text: src, tradeValueRemoved: false };
   }
   const line = SPANISH_HINT_RE.test(src) ? TRADE_APPRAISAL_ES : TRADE_APPRAISAL_EN;
   let inserted = false;
   const kept = [];
   for (const sentence of sentences) {
-    if (sentenceQuotesTradeValue(sentence)) {
+    if (quotes(sentence)) {
       if (!inserted) {
         kept.push(` ${line}`);
         inserted = true;
@@ -502,6 +612,55 @@ function enforceNoTradeInValue(text) {
     .replace(/\s+/g, " ")
     .trim();
   return { text: next, tradeValueRemoved: true };
+}
+
+const LENDERS_EN = "We work with several lenders, so come in and we'll review your options.";
+const LENDERS_ES = "Trabajamos con varios prestamistas, así que venga y revisamos sus opciones.";
+const APR_RE =
+  /\d+(?:\.\d+)?\s?(?:%|percent|por ciento)|\b(?:apr|interest rate|tasa de inter[eé]s)\s+(?:of|is|at|de|es)\s+\d/i;
+const FINANCE_TOPIC_RE = /\b(apr|interest|rate|rates|financ\w*|loan|credit|inter[eé]s|tasa|cr[eé]dito|pr[eé]stamo)\b/i;
+const MONTHLY_AMOUNT_RE =
+  /\$\s?\d[\d,]*(?:\.\d+)?\s*(?:\/\s*mo(?:nth)?\b|(?:a|per|each|every)\s+month\b|monthly\b|al mes\b|por mes\b|mensual\w*)|\b\d{2,4}\s*(?:dollars\s+|bucks\s+|d[oó]lares\s+)?(?:(?:a|per)\s+month\b|\/\s*mo\b|al mes\b|por mes\b)|\b(?:monthly payments?|payments?|mensualidad|pagos? mensuales?|letra)\s+(?:would be|will be|is|are|of|around|about|ser[ií]a|es|de)\s+(?:about |around |only |just |unos |como )?\$?\s?\d/i;
+
+const SPOKEN_MONTHLY_RE =
+  /\b(?:hundred|cien\w*|\w+cient[oa]s|quinient[oa]s)(?:[\s-]+\w+){0,3}?\s+(?:dollars\s+|bucks\s+|d[oó]lares\s+)?(?:(?:a|per)\s+month|monthly|al mes|por mes|mensual\w*)\b/i;
+const BUYER_FINANCE_RE =
+  /\b(monthly|a month|per month|payments?|apr|interest rate|mensual\w*|al mes|por mes|letra|tasa de inter[eé]s)\b/i;
+
+/** True when a sentence states a monthly payment or an interest rate. */
+function sentenceQuotesFinance(sentence, customerText = "") {
+  const s = String(sentence || "");
+  if (MONTHLY_AMOUNT_RE.test(s) || SPOKEN_MONTHLY_RE.test(s)) return true;
+  if (APR_RE.test(s) && (FINANCE_TOPIC_RE.test(s) || /\b(apr|interest|tasa|inter[eé]s)\b/i.test(customerText))) return true;
+  if (/\b(monthly|mensual\w*)\b/i.test(s) && /\$\s?\d/.test(s) && !SALE_SENTENCE_RE.test(s)) return true;
+  if (BUYER_FINANCE_RE.test(String(customerText || "")) && !SALE_SENTENCE_RE.test(s)) {
+    // A small bare amount right after a payment question reads as a payment.
+    const amounts = [...s.matchAll(/\$\s?(\d[\d,]*(?:\.\d+)?)/g)].map((m) => toMoneyNumber(m[1]));
+    if (amounts.some((a) => a >= 50 && a < 3000) && !/\b(off|discount|descuent|down|enganche|fee|cargo)\b/i.test(s)) return true;
+  }
+  return false;
+}
+
+function quotesFinanceTerms(text, customerText = "") {
+  return String(text || "").split(/(?<=[.!?])\s+/).some((s) => sentenceQuotesFinance(s, customerText));
+}
+
+/** No made-up monthly payments or APRs on any channel. */
+function enforceNoFinanceTerms(text, customerText = "") {
+  const src = String(text || "");
+  if (!quotesFinanceTerms(src, customerText)) return { text: src, financeRemoved: false };
+  const es = SPANISH_HINT_RE.test(src) || /[áéíóú]|\b(el|la|los|las|es|ser[ií]a|al mes|mensual\w*|pago)\b/i.test(src);
+  const line = es ? LENDERS_ES : LENDERS_EN;
+  let inserted = false;
+  const kept = [];
+  for (const sentence of src.split(/(?<=[.!?])\s+/)) {
+    if (!sentenceQuotesFinance(sentence, customerText)) kept.push(sentence);
+    else if (!inserted) {
+      kept.push(line);
+      inserted = true;
+    }
+  }
+  return { text: kept.join(" ").trim(), financeRemoved: true };
 }
 
 const BEST_OTD = "our best out-the-door price";
@@ -520,7 +679,9 @@ function scrubInternalPriceTerms(text) {
   // Spanish: "out-the-door price" is "precio final", never a literal "fuera de la puerta".
   next = next
     .replace(/\bprecio\s+(?:total\s+)?(?:de\s+)?(?:salida\s+)?fuera\s+de\s+la\s+puerta\b/gi, "precio final")
-    .replace(/\bfuera\s+de\s+la\s+puerta\b/gi, "final");
+    .replace(/\bfuera\s+de\s+la\s+puerta\b/gi, "final")
+    .replace(/(^|[^\p{L}])(l[oa]s?|te)\s+(esperamos|estaremos esperando)(?=$|[^\p{L}])/giu,
+      (_, lead, word, verb) => `${lead}${word[0] === word[0].toUpperCase() ? "Le" : "le"} ${verb}`);
   return next.replace(/(^|[.!?]\s+)our best out-the-door price/g, "$1Our best out-the-door price");
 }
 
@@ -528,9 +689,9 @@ function scrubInternalPriceTerms(text) {
 const NEW_CLAIM_RE =
   /\b(brand[\s-]?new|never been (?:owned|driven|titled|registered)|no (?:previous|prior) owners?|(?:hasn'?t|has not|never) had (?:any )?(?:previous |prior )?owners?|zero (?:previous )?owners|nuev[oa] de paquete|cero millas|sin due[nñ]os anteriores|nunca ha tenido due[nñ]os?)/i;
 const UNSUPPORTED_FACT_RE =
-  /\b(warrant(?:y|ies)|garant[ií]as?|one[\s-]owner|single[\s-]owner|\d+\s+(?:previous\s+|prior\s+)?owners?|(?:one|two|three)\s+(?:previous|prior)\s+owners?|clean\s+(?:carfax|title|history|record)|accident[\s-]free|no accidents?|never been in an accident|certified pre-?owned|\bcpo\b|un solo due[nñ]o|sin accidentes|carfax limpio|historial limpio)/i;
+  /\b(warrant(?:y|ies)|garant[ií]as?|one[\s-]owner|single[\s-]owner|\d+\s+(?:previous\s+|prior\s+)?owners?|(?:one|two|three)\s+(?:previous|prior)\s+owners?|clean\s+(?:carfax|title|history|record)|accident[\s-]free|(?:no|zero|0)\s+(?:reported\s+)?accidents?|never been in an accident|certified pre-?owned|\bcpo\b|un solo due[nñ]o|sin accidentes|cero accidentes|carfax limpio|historial limpio|carfax|autocheck|(?:clear|salvage|rebuilt|branded|lemon)\s+title|title\s+is\s+(?:clean|clear|salvage|rebuilt)|title\s+(?:has|shows|comes)|(?:has|with)\s+(?:a\s+)?(?:clean|clear)\s+title|been in (?:an |any )?accidents?|\d+\s+accidents?|t[ií]tulo\s+(?:limpio|salvage|reconstruido|claro)|t[ií]tulo\s+(?:est[aá]|es)\s+limpio|vehicle history|service records?|historial del veh[ií]culo)/i;
 const FACT_HEDGE_RE =
-  /\b(confirm|check|verify|look into|look that up|don'?t have|do not have|not sure|can'?t say|team will|confirmar|confirma|verificar|revisar|no tengo|no estoy seguro|nuestro equipo)\b/i;
+  /\b(confirm|check|verify|look into|look that up|don'?t have|do not have|not sure|can'?t say|can'?t provide|cannot provide|team will|confirmar|confirma|verificar|revisar|no tengo|no estoy seguro|nuestro equipo)\b/i;
 const FACT_CONFIRM_EN = "Our team will confirm that detail for you.";
 const FACT_CONFIRM_ES = "Nuestro equipo le confirma ese detalle.";
 
@@ -551,8 +712,11 @@ function enforceVehicleFacts(text, vehicle) {
   let confirmed = false;
   const parts = src.split(/(?<=[.!?])\s+/);
   const out = [];
+  const stored = Object.values(vehicle?.history || historyFacts(vehicle)).filter(Boolean);
   for (const sentence of parts) {
+    const fromData = stored.some((v) => sentence.toLowerCase().includes(v.toLowerCase()));
     const claim =
+      !fromData &&
       !/\?\s*$/.test(sentence) &&
       !FACT_HEDGE_RE.test(sentence) &&
       (UNSUPPORTED_FACT_RE.test(sentence) || (preOwned && NEW_CLAIM_RE.test(sentence)));
@@ -564,7 +728,8 @@ function enforceVehicleFacts(text, vehicle) {
     if (confirmed) continue;
     confirmed = true;
     const es = /[ñáéíóú¿¡]|\b(el|la|los|las|tiene|est[aá]|nuestro|usted)\b/i.test(sentence);
-    out.push(es ? FACT_CONFIRM_ES : FACT_CONFIRM_EN);
+    if (/warrant(?:y|ies)|garant[ií]as?/i.test(sentence)) out.push(es ? SPEC_CONFIRM_ES : SPEC_CONFIRM_EN);
+    else out.push(es ? FACT_CONFIRM_ES : FACT_CONFIRM_EN);
   }
   return { text: removed ? out.join(" ") : src, factsRemoved: removed };
 }
@@ -581,10 +746,14 @@ async function guardAiReply({
   skipDisclaimer = false,
   isReengagement = false,
   channel = "sms",
+  floorUnlocked = false,
 } = {}) {
   const isVoice = String(channel || "").toLowerCase() === "voice";
-  const tradeChecked = enforceNoTradeInValue(scrubInternalPriceTerms(String(text || "").trim()));
-  const original = tradeChecked.text;
+  // Outreach passes its own text as customerText; that is not a buyer question.
+  const buyerAsk = isReengagement || String(customerText || "").trim() === String(text || "").trim() ? "" : customerText;
+  const tradeChecked = enforceNoTradeInValue(scrubInternalPriceTerms(String(text || "").trim()), buyerAsk);
+  const financeChecked = enforceNoFinanceTerms(tradeChecked.text, buyerAsk);
+  const original = financeChecked.text;
   if (!original) {
     return {
       text: "",
@@ -617,13 +786,51 @@ async function guardAiReply({
       });
   const floor = effectiveQuoteFloor(vehicle || {});
 
-  const factsChecked = enforceVehicleFacts(original, vehicle);
-  const pinnedChecked = pinnedRow
+  const historyChecked = enforceVehicleFacts(original, vehicle);
+  const specChecked = enforceSpecFacts(historyChecked.text, vehicle);
+  if (!isVoice && buyerAsk) {
+    const { tokenize, namesSomeCar } = require("./brain/inventoryMatchService");
+    const asksWarranty = /\b(warrant(?:y|ies)|garant[ií]as?)\b/i.test(buyerAsk) && !vehicle?.history?.warranty;
+    const asks = asksWarranty || asksSpec(buyerAsk, { namesCar: namesSomeCar(tokenize(buyerAsk)) });
+    if (asks && (specChecked.text.includes(SPEC_CONFIRM_EN) || specChecked.text.includes(SPEC_CONFIRM_ES))) {
+      specChecked.text = specChecked.text
+        .replace(SPEC_CONFIRM_EN, textSpecConfirm(buyerAsk, vehicle, "en"))
+        .replace(SPEC_CONFIRM_ES, textSpecConfirm(buyerAsk, vehicle, "es"));
+      specChecked.removed += 1;
+    }
+    const body = specChecked.text;
+    if (asks && !/confirm/i.test(body)) {
+      const es = /[ñáéíóú¿¡]|\b(el|la|los|las|tiene|tenemos|nuestro|usted|que)\b/i.test(body);
+      const line = specAnswer(buyerAsk, vehicle, es ? "es" : "en")
+        .replace(es ? SPEC_CONFIRM_ES : SPEC_CONFIRM_EN, textSpecConfirm(buyerAsk, vehicle, es ? "es" : "en"));
+      const stored = specKeys(buyerAsk).map((k) => vehicle?.specFacts?.[k]).filter(Boolean);
+      if (!stored.length || !stored.every((v) => body.toLowerCase().includes(v.toLowerCase())) || /confirm/i.test(line)) {
+        const greeting = body.match(/^((?:Hi|Hello|Hey|Dear|Hola|Estimad[oa])\b[^\n,.!?]{0,40}[,!]\s+)/i);
+        if (greeting && /\n/.test(greeting[1])) {
+          specChecked.text = `${greeting[1]}${line} ${body.slice(greeting[1].length)}`;
+        } else if (greeting && /,\s*$/.test(greeting[1])) {
+          specChecked.text = `${greeting[1].trim().replace(/,$/, "!")} ${line} ${body.slice(greeting[1].length).replace(/^\p{L}/u, (c) => c.toUpperCase())}`;
+        } else if (greeting) {
+          specChecked.text = `${greeting[1]}${line} ${body.slice(greeting[1].length)}`;
+        } else {
+          specChecked.text = `${line} ${body}`;
+        }
+        specChecked.removed += 1;
+      }
+    }
+  }
+  const factsChecked = { text: specChecked.text, factsRemoved: historyChecked.factsRemoved + specChecked.removed };
+  const currentId = pinnedRow?.id || vehicleHint?.id || null;
+  const owned = isVoice ? perCarPrices(factsChecked.text, inventory, currentId) : null;
+  const pinnedChecked = pinnedRow && !owned
     ? enforcePinnedCarPrice(factsChecked.text, vehicle)
     : { text: factsChecked.text, adjusted: false };
-  const priced = enforceNeverBelowFloor(pinnedChecked.text, floor);
+  const priced = owned
+    ? enforcePerCarPrices(pinnedChecked.text, owned, { askingFloor: !floorUnlocked })
+    : enforceNeverBelowFloor(pinnedChecked.text, floor);
   priced.adjusted = Boolean(
-    priced.adjusted || pinnedChecked.adjusted || tradeChecked.tradeValueRemoved || factsChecked.factsRemoved
+    priced.adjusted || pinnedChecked.adjusted || tradeChecked.tradeValueRemoved || factsChecked.factsRemoved ||
+      financeChecked.financeRemoved
   );
 
   if (isVoice) {
@@ -633,6 +840,7 @@ async function guardAiReply({
       adjusted: priced.adjusted,
       tradeValueRemoved: tradeChecked.tradeValueRemoved,
       pricesRaised: priced.pricesRaised || 0,
+      perCar: Boolean(owned),
       disclaimerAppended: false,
       stockAppended: false,
       stopAppended: false,
@@ -678,6 +886,15 @@ module.exports = {
   nonSalePriceKind,
   quotesTradeInValue,
   enforceNoTradeInValue,
+  enforceNoFinanceTerms,
+  historyFacts,
+  quotesFinanceTerms,
+  LENDERS_EN,
+  LENDERS_ES,
+  TRADE_APPRAISAL_EN,
+  TRADE_APPRAISAL_ES,
+  FACT_CONFIRM_EN,
+  FACT_CONFIRM_ES,
   scrubInternalPriceTerms,
   enforceVehicleFacts,
   ensureStockAndCondition,

@@ -35,11 +35,11 @@ function parseHourMinute(raw) {
 
 function parseDateParts(dateValue) {
   if (dateValue instanceof Date && !Number.isNaN(dateValue.getTime())) {
-    // MySQL DATE often arrives as UTC midnight Date — use UTC y/m/d
+    // mysql2 returns a DATE as midnight in the server's local zone.
     return {
-      year: dateValue.getUTCFullYear(),
-      month: dateValue.getUTCMonth() + 1,
-      day: dateValue.getUTCDate(),
+      year: dateValue.getFullYear(),
+      month: dateValue.getMonth() + 1,
+      day: dateValue.getDate(),
     };
   }
   const text = String(dateValue || "").trim();

@@ -16,8 +16,11 @@ const {
   buildCarrierSpeechHints,
   checkGoldenGuard,
   isLeadFlagged,
+  isTestLead,
   loadDealerInventoryPrices,
 } = require("./voiceSelfImprover");
+const { loadExamplesWithGlobal, isGlobalDealer } = require("./globalGoldenExamples");
+const { normalizeLanguage } = require("../languageService");
 
 const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 const GRADER_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
@@ -50,9 +53,11 @@ function scrubExchange(text = "", customerName = "") {
   return clean.trim();
 }
 
-/** Clear cached examples + speech hints for one dealer (or all dealers if omitted). */
+/** Clear cached examples + speech hints for one dealer (or all dealers if omitted or global). */
 function invalidateDealerVoiceCache(dealershipId = null) {
-  if (dealershipId) {
+  if (isGlobalDealer(dealershipId)) {
+    goldenCache.clear();
+  } else if (dealershipId) {
     goldenCache.delete(String(dealershipId));
     hintsCache.delete(String(dealershipId));
   } else {
@@ -65,20 +70,10 @@ function invalidateDealerVoiceCache(dealershipId = null) {
  * Load top 3 winning examples for a dealer from MySQL.
  * If the `approved` column exists, only approved examples are returned.
  */
-async function loadGoldenExamplesFromDb(dealershipId) {
+async function loadGoldenExamplesFromDb(dealershipId, language = "en") {
   if (!dealershipId) return "";
   try {
-    const [rows] = await pool.query(
-      `SELECT snippet_text
-       FROM golden_conversation_examples
-       WHERE dealership_id = ?
-         AND approved = 1
-         AND (channel = 'voice' OR verified_sold = 1)
-       ORDER BY verified_sold DESC, quality_score DESC, created_at DESC
-       LIMIT 3`,
-      [dealershipId]
-    );
-    return formatGoldenBlock((rows || []).map((r) => r.snippet_text).filter(Boolean));
+    return formatGoldenBlock(await loadExamplesWithGlobal(dealershipId, "voice", language));
   } catch (err) {
     // Fallback before the `approved` column migration is applied.
     if (err?.code === "ER_BAD_FIELD_ERROR") {
@@ -101,14 +96,16 @@ async function loadGoldenExamplesFromDb(dealershipId) {
   }
 }
 
-/** Instant in-memory read of a dealer's golden examples (loads once on cache miss). */
-async function getCachedVoiceGoldenExamples(dealershipId) {
+/** Instant in-memory read of a dealer's golden examples. Both languages load once, so a mid-call switch needs no query. */
+async function getCachedVoiceGoldenExamples(dealershipId, language = "en") {
   if (!dealershipId) return "";
   const key = String(dealershipId);
-  if (goldenCache.has(key)) return goldenCache.get(key);
-  const block = await loadGoldenExamplesFromDb(key);
-  goldenCache.set(key, block);
-  return block;
+  const lang = normalizeLanguage(language);
+  if (!goldenCache.has(key)) {
+    const [en, es] = await Promise.all([loadGoldenExamplesFromDb(key, "en"), loadGoldenExamplesFromDb(key, "es")]);
+    goldenCache.set(key, { en, es });
+  }
+  return goldenCache.get(key)[lang];
 }
 
 /** Instant in-memory read of a dealer's Twilio/Telnyx/Plivo speech hints. */
@@ -278,6 +275,7 @@ async function run31DayVoiceCalibration({ force = false, dealershipId = null } =
     for (const lead of leads || []) {
       if (savedForDealer >= 3) break;
 
+      if (await isTestLead(lead.lead_id)) continue;
       if (await isLeadFlagged(dealerId, lead.lead_id)) continue;
 
       const [msgs] = await pool.query(

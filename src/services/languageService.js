@@ -76,7 +76,7 @@ const ENGLISH_REQUEST_FILLER_RE =
 
 /** True when the turn is only a request to switch to English (nothing else to answer). */
 function isEnglishLanguageRequest(text) {
-  const src = String(text || "").trim();
+  const src = String(text || "").replace(/[’‘]/g, "'").trim();
   if (!src || detectLanguageRequest(src) !== "en") return false;
   const rest = src.replace(ENGLISH_REQUEST_FILLER_RE, " ").replace(/[^\p{L}\p{N}]+/gu, "");
   return rest.length === 0;
@@ -202,7 +202,7 @@ async function detectAndSaveLeadLanguage(leadId, text) {
  * Those turns must switch the AI to Spanish — never ring a person.
  */
 function isSpanishLanguageRequest(text) {
-  const src = String(text || "").trim();
+  const src = String(text || "").replace(/[’‘]/g, "'").trim();
   if (!src) return false;
   if (detectLanguageRequest(src) !== "es") return false;
   const rest = src.replace(SPANISH_REQUEST_FILLER_RE, " ").replace(/[^\p{L}\p{N}]+/gu, "");

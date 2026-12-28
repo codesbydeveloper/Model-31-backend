@@ -241,10 +241,16 @@ async function createMessage({ leadId, senderType, message, channel = null }) {
   // Voice turns are stored as channel = 'voice'. Older rows may still say 'call'.
   const stored =
     normalized === "voice" ? "voice" : normalized === "sms" || normalized === "email" ? normalized : null;
+  // created_at has one-second precision, so keep each lead's messages strictly ordered.
+  const [latest] = await pool.query(
+    `SELECT DATE_FORMAT(DATE_ADD(MAX(created_at), INTERVAL 1 SECOND), '%Y-%m-%d %H:%i:%s') AS next_at
+     FROM conversation_messages WHERE lead_id = ?`,
+    [leadId]
+  );
   await pool.query(
-    `INSERT INTO conversation_messages (id, lead_id, sender_type, channel, message)
-     VALUES (?, ?, ?, ?, ?)`,
-    [id, leadId, senderType, stored, message]
+    `INSERT INTO conversation_messages (id, lead_id, sender_type, channel, message, created_at)
+     VALUES (?, ?, ?, ?, ?, GREATEST(CURRENT_TIMESTAMP, COALESCE(?, CURRENT_TIMESTAMP)))`,
+    [id, leadId, senderType, stored, message, latest[0]?.next_at || null]
   );
   const [rows] = await pool.query(
     `SELECT * FROM conversation_messages WHERE id = ? LIMIT 1`,

@@ -250,6 +250,14 @@ async function deleteGoldenExample(req, res, next) {
   }
 }
 
+async function createGlobalExample(req, res, next) {
+  try {
+    return success(res, await learningSvc.createGlobalExample(req.body || {}));
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function runVoiceLearningNow(req, res, next) {
   try {
     return success(
@@ -290,5 +298,6 @@ module.exports = {
   listGoldenExamples,
   approveGoldenExample,
   deleteGoldenExample,
+  createGlobalExample,
   runVoiceLearningNow,
 };

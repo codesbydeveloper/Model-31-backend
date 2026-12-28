@@ -29,23 +29,33 @@ function buildSummary(messages, lead, call) {
   if (buyerLines.length) bits.push(`Buyer said: ${buyerLines.slice(0, 3).join(" / ")}`);
   else bits.push("Buyer called the dealership.");
   if (call?.transferred_to) bits.push(`Transferred to ${call.transferred_to}.`);
-  if (Number(call?.missed)) bits.push("Transfer missed. Message taken.");
+  if (Number(call?.missed)) {
+    const afterHours = String(call?.booking_memory || "").includes("after_hours");
+    bits.push(afterHours ? "After-hours callback requested." : "Transfer missed. Message taken.");
+  }
   return bits.join(" ").slice(0, 500);
 }
 
-async function loadCallMessages(leadId, startedAt) {
+/**
+ * conversation_messages.created_at and voice_calls.created_at share the database clock;
+ * voice_calls.started_at is UTC, so it cannot bound these rows.
+ */
+async function loadCallMessages(leadId, callId) {
   if (!leadId) return [];
-  const params = [leadId];
-  let sql = `SELECT sender_type, message, created_at
-     FROM conversation_messages
-     WHERE lead_id = ? AND LOWER(COALESCE(channel, '')) IN ('voice', 'call', 'phone')`;
-  if (startedAt) {
-    sql += ` AND created_at >= ?`;
-    params.push(startedAt);
-  }
-  sql += ` ORDER BY created_at ASC`;
-  const [rows] = await pool.query(sql, params);
-  return rows;
+  const [rows] = await pool.query(
+    `SELECT m.sender_type, m.message, m.created_at
+     FROM conversation_messages m
+     JOIN voice_calls c ON c.id = ?
+     WHERE m.lead_id = ? AND LOWER(COALESCE(m.channel, '')) IN ('voice', 'call', 'phone')
+       AND m.created_at >= c.created_at
+     ORDER BY m.created_at ASC`,
+    [callId, leadId]
+  );
+  let start = 0;
+  rows.forEach((row, i) => {
+    if (String(row.message || "").startsWith("Voice call ended.")) start = i + 1;
+  });
+  return rows.slice(start);
 }
 
 async function ensureAppointmentVisit(call, lead) {
@@ -103,18 +113,24 @@ async function finalizeVoiceCall(callId, extras = {}) {
     );
     if (call.lead_id) {
       const inboxLine = `Voice call ended. Duration ${duration}s. ${call.summary}`;
-      await pool.query(
-        `UPDATE conversation_messages
-         SET message = ?
-         WHERE lead_id = ? AND channel = 'voice' AND message LIKE 'Voice call ended.%'`,
-        [inboxLine, call.lead_id]
+      const [ended] = await pool.query(
+        `SELECT m.id, m.message FROM conversation_messages m
+         JOIN voice_calls c ON c.id = ?
+         WHERE m.lead_id = ? AND m.channel = 'voice' AND m.message LIKE 'Voice call ended.%'
+           AND m.created_at >= c.created_at
+         ORDER BY m.created_at ASC`,
+        [callId, call.lead_id]
       );
+      const own = ended.find((row) => String(row.message).endsWith(call.summary));
+      if (own) {
+        await pool.query(`UPDATE conversation_messages SET message = ? WHERE id = ?`, [inboxLine, own.id]);
+      }
     }
     return { callId, leadId: call.lead_id, durationSeconds: duration, summary: call.summary, alreadyClosed: true };
   }
 
   const lead = call.lead_id ? await Lead.findById(call.lead_id) : null;
-  const messages = await loadCallMessages(call.lead_id, call.started_at);
+  const messages = await loadCallMessages(call.lead_id, callId);
   const rawTranscript = messages
     .map((row) => `${row.sender_type}: ${row.message}`)
     .join("\n")
@@ -166,20 +182,12 @@ async function finalizeVoiceCall(callId, extras = {}) {
   );
 
   if (call.lead_id) {
-    const saved = await Conversation.createMessage({
+    await Conversation.createMessage({
       leadId: call.lead_id,
       senderType: "AI",
       message: inboxLine,
       channel: "voice",
     });
-    if (saved?.id) {
-      await pool.query(
-        `UPDATE conversation_messages
-         SET created_at = DATE_ADD(created_at, INTERVAL 1 SECOND)
-         WHERE id = ?`,
-        [saved.id]
-      );
-    }
     await pool.query(`UPDATE leads SET updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [call.lead_id]);
   }
 
@@ -191,6 +199,7 @@ async function finalizeVoiceCall(callId, extras = {}) {
     gradeAndLearnFromConversation({
       dealershipId: call.dealership_id,
       leadId: call.lead_id || null,
+      callId,
       channel: "voice",
       transcript: messages.map((m) => ({
         role: m.sender_type === "AI" ? "assistant" : "user",
