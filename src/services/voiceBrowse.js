@@ -70,7 +70,7 @@ function stateFor(callId) {
   if (!state) {
     const now = Date.now();
     for (const [id, s] of callStates) if (now - s.at > STATE_TTL_MS) callStates.delete(id);
-    state = { offered: new Set(), missingAsked: new Set(), lastList: [], filter: null, lastReply: "", at: now };
+    state = { offered: new Set(), missingAsked: new Set(), lastList: [], filter: null, lastReply: "", visitPitched: false, visitCooldown: 0, at: now };
     callStates.set(key, state);
   }
   state.at = Date.now();
@@ -537,9 +537,9 @@ async function browseTurn({ dealer, callId, leadId, text, lang = "en" }) {
 
   const again = state.offered.size > 0;
   let { page, wrapped } = nextPage(pool_, state, pinned?.id);
-  if (kind === "missing" && filter.prefer) {
-    // The requested make leads this answer even if one of its cars came up earlier in the call.
-    page = pool_.slice(0, 3);
+  if (kind === "missing" || kind === "missingCategory") {
+    // Two named cars keep the out-of-stock answer short enough to ask body style or budget.
+    page = (kind === "missing" && filter.prefer ? pool_ : page).slice(0, 2);
     wrapped = false;
   }
   if (!lead) {
@@ -563,7 +563,15 @@ async function browseTurn({ dealer, callId, leadId, text, lang = "en" }) {
       lead = es ? "Tenemos" : "We have";
     }
   }
-  const { text: reply, picked } = listReply(lead, page, lang);
+  let { text: reply, picked } = listReply(lead, page, lang);
+  if (kind === "missing" || kind === "missingCategory") {
+    reply = reply.replace(/\s*(?:Which one interests you\?|Want details on it\?|¿Cuál le interesa\?|¿Le interesa\?)\s*$/i, "").trim();
+    const closer = es
+      ? "¿Busca algún tipo de carro o un presupuesto?"
+      : "What body style or budget are you looking for?";
+    const withCloser = `${reply} ${closer}`;
+    if (wordCount(withCloser) <= MAX_WORDS) reply = withCloser;
+  }
   picked.forEach((r) => state.offered.add(String(r.id)));
   if (pinned) state.offered.add(String(pinned.id));
   state.lastList = picked.map((r) => r.id);
@@ -621,7 +629,7 @@ async function fillVagueOptions({ dealer, callId, leadId, text, reply, lang }) {
   const state = stateFor(callId);
   const pinned = await loadPinnedRow(dealer.id, leadId);
   const page = missingCar
-    ? sameMakeFirst(candidatesFor(rows, {}), asked.tokens).slice(0, 3)
+    ? sameMakeFirst(candidatesFor(rows, {}), asked.tokens).slice(0, 2)
     : nextPage(candidatesFor(rows, {}), state, pinned?.id).page;
   const es = lang === "es";
   const lead = OUT_OF_STOCK_RE.test(out)
@@ -630,6 +638,16 @@ async function fillVagueOptions({ dealer, callId, leadId, text, reply, lang }) {
   const built = listReply(lead, page, lang);
   built.picked.forEach((r) => state.offered.add(String(r.id)));
   state.lastList = built.picked.map((r) => r.id);
+  if (OUT_OF_STOCK_RE.test(out) || OUT_OF_STOCK_RE.test(fold(built.text))) {
+    built.text = String(built.text || "")
+      .replace(/\s*(?:Which one interests you\?|Want details on it\?|¿Cuál le interesa\?|¿Le interesa\?)\s*$/i, "")
+      .trim();
+    const closer = es
+      ? "¿Busca algún tipo de carro o un presupuesto?"
+      : "What body style or budget are you looking for?";
+    const withCloser = `${built.text} ${closer}`;
+    if (wordCount(withCloser) <= MAX_WORDS) built.text = withCloser;
+  }
   return built.text;
 }
 
@@ -762,7 +780,97 @@ function callerMemory(callId) {
 }
 
 function rememberReply(callId, reply) {
-  stateFor(callId).lastReply = String(reply || "").trim();
+  const state = stateFor(callId);
+  state.lastReply = String(reply || "").trim();
+  if (isVisitPitch(state.lastReply)) {
+    state.visitCooldown = 2;
+    state.visitPitched = true;
+  } else {
+    state.visitCooldown = Math.max(0, (state.visitCooldown || 0) - 1);
+    state.visitPitched = state.visitCooldown > 0;
+  }
+}
+
+const VISIT_PITCH_RE =
+  /\b(?:come in|come by|come see|come take a look|stop by|swing by|set up a visit|book a visit|schedule a visit|want to come|like to stop by)\b|(?:quiere venir|quiere agendar una visita|pasar a verlo|venir a verlo|venga y)/i;
+const VISIT_REQUEST_RE =
+  /\b(?:come in|come by|stop by|swing by|visit|test drive|appointment|book|schedule|cita|venir|pasar|agendar|visitar|ir a ver)\b/i;
+const PRICE_OR_FINANCE_RE =
+  /\$\s?\d|\b(?:price|cost|how much|financ\w*|payment|apr|monthly|loan|credit|precio|cuesta|cu[aá]nto|mensual\w*|letra|enganche)\b/i;
+const OUT_OF_STOCK_ASK_RE =
+  /\b(?:don'?t|do not|doesn'?t) (?:have|see|carry)\b|\bnot (?:in stock|available|on the lot)\b|\bno (?:lo |la )?(?:tenemos|veo|contamos)\b|\bno esta disponible\b/i;
+const INFO_GAP_RE =
+  /\b(?:don'?t|do not|doesn'?t) have (?:that |the |this )?(?:information|details?|specs?|numbers?|that info)\b|\bno (?:tengo|tenemos) (?:esa |la )?(?:informacion|datos)\b/i;
+
+function replySaysOutOfStock(text) {
+  const folded = fold(text);
+  if (INFO_GAP_RE.test(folded)) return false;
+  return OUT_OF_STOCK_ASK_RE.test(folded);
+}
+
+function isVisitPitch(text) {
+  return VISIT_PITCH_RE.test(String(text || ""));
+}
+
+function callerAskedVisit(text) {
+  const blob = fold(text);
+  if (/\b(?:i'll|i will|i am going to|i'm going to|we'll|we will)\b[\s\S]{0,48}\b(?:come|coming) in\b/.test(blob)) return true;
+  if (/\b(?:come|coming) in soon\b/.test(blob)) return false;
+  if (/\bbefore\b[\s\S]{0,48}\b(?:come|coming) in\b/.test(blob)) return false;
+  if (/\b(?:features?|specs?|price|details)\b/.test(blob) && /\b(?:before|first)\b/.test(blob) && !/\b(?:book|schedule|test drive)\b/.test(blob)) {
+    return false;
+  }
+  if (/\b(?:expect|upcoming|arriv\w*|inventory)\b/.test(blob) && /\b(?:come|coming) in\b/.test(blob)) return false;
+  return VISIT_REQUEST_RE.test(String(text || "")) ||
+    /\b(?:come see|come look|want to see|like to see|good time|what time works|what day works)\b/.test(blob);
+}
+
+/**
+ * Keep visit invites off out-of-stock turns, off turns with no car / price / visit interest,
+ * and off the two turns after we already invited.
+ */
+async function softenVisitPitch({ dealer, callId, buyerText, reply, lang = "en" }) {
+  const text = String(reply || "").trim();
+  if (!text || !isVisitPitch(text)) return text;
+  if (callerAskedVisit(buyerText)) return text;
+
+  const state = stateFor(callId);
+  const rows = dealer?.id ? await loadLiveInventory(dealer.id) : [];
+  const tokens = tokenize(buyerText);
+  const named = rows.filter((row) => namesVehicle(row, tokens) >= 2);
+  const outOfStock =
+    replySaysOutOfStock(text) ||
+    (rows.length > 0 && namesSomeCar(tokens) && !named.length);
+  const interested = named.length > 0 || PRICE_OR_FINANCE_RE.test(String(buyerText || "")) ||
+    (rows.length === 0 && namesSomeCar(tokens));
+  const cooling = (state.visitCooldown || 0) > 0 || state.visitPitched;
+  if (!outOfStock && interested && !cooling) return text;
+
+  const kept = [];
+  for (const sentence of text.split(/(?<=[.!?])\s+/)) {
+    if (!sentence) continue;
+    if (!isVisitPitch(sentence)) {
+      kept.push(sentence);
+      continue;
+    }
+    if (/\bin person\b/i.test(sentence)) kept.push("Our team will go over the numbers with you in person.");
+    else if (/en persona/i.test(sentence)) kept.push("Nuestro equipo revisa los números con usted en persona.");
+  }
+  let next = kept.join(" ").trim();
+  if (!next && PRICE_OR_FINANCE_RE.test(String(buyerText || ""))) {
+    next = lang === "es"
+      ? "Trabajamos con varios prestamistas. Nuestro equipo revisa sus opciones en persona."
+      : "We work with several lenders. Our team will review your options in person.";
+  } else if (!next) {
+    next = lang === "es" ? "Nuestro equipo le confirma eso." : "Our team will confirm that.";
+  } else if (outOfStock && !/\?/.test(next)) {
+    const closer = lang === "es"
+      ? "¿Busca algún tipo de carro o un presupuesto?"
+      : "What body style or budget are you looking for?";
+    const withCloser = `${next} ${closer}`;
+    if (wordCount(withCloser) <= MAX_WORDS) next = withCloser;
+  }
+  return next;
 }
 
 module.exports = {
@@ -786,6 +894,8 @@ module.exports = {
   rephrase,
   lastAiReply,
   rememberReply,
+  isVisitPitch,
+  softenVisitPitch,
   rememberCallerLine,
   callerMemory,
   endCallState,

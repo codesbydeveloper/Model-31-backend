@@ -142,7 +142,7 @@ function storeHoursAnswer(hours, timeZone, lang = "en", now = new Date(), askedT
       : w
         ? `${dayEn} we're open ${clockLabel(w.open)} to ${clockLabel(w.close)}.`
         : `${dayEn} we're closed.`;
-    return `${daySentence} ${es ? `Nuestro horario es ${summary}.` : `Our hours are ${summary}.`}`;
+    return daySentence;
   }
   let status;
   if (win && nowMins < win.open) {

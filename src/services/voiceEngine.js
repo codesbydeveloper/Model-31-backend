@@ -15,7 +15,7 @@ const { shouldSkipAiReply } = require("./collisionGuardService");
 const { processConversationalTurn } = require("./brain/model31BrainService");
 const { sanitizeVoiceOutput } = require("./brain/voicePromptLayer");
 const { getLeadAppointmentSummary } = require("./appointmentReminderService");
-const { matchInventory, categoryInfoFor, pinVehicle, clearPinnedVehicle, mapVehicle } = require("./brain/inventoryMatchService");
+const { matchInventory, categoryInfoFor, pinVehicle, clearPinnedVehicle, mapVehicle, loadPinnedRow } = require("./brain/inventoryMatchService");
 const voiceBrowse = require("./voiceBrowse");
 const voiceSalesRules = require("./voiceSalesRules");
 const voicePolish = require("./voiceReplyPolish");
@@ -31,6 +31,8 @@ const { sendBuyerMissedSms, sendCloserCallbackSms } = require("./voiceTransferAl
 const { finalizeVoiceCall } = require("./voiceCallClose");
 const {
   maybeBookVoiceAppointment,
+  wantsAppointment,
+  asksVisitTime,
   guardVoiceReply,
   parseBookingMemory,
   isRealName,
@@ -58,6 +60,7 @@ const {
   SYSTEM_ES,
   missedBuyerSmsEs,
 } = require("./voiceSpanish");
+const { LANG_PROMPT_FOR_ENGLISH_CALL, LANG_PROMPT_FOR_SPANISH_CALL } = require("./voiceNeural");
 
 // Florida recording disclosure (exact client wording).
 const FL_GREETING_EN =
@@ -100,8 +103,25 @@ const HANGUP_LINE = "Thanks for calling. Goodbye.";
 const TRANSFER_LINE = "I will connect you now. Please hold.";
 const COUNTEROFFER_EN = "I can't go that low on the price. Come in and our team will go over the numbers with you in person.";
 const COUNTEROFFER_ES = "No puedo bajar a ese precio. Venga y nuestro equipo revisa los números con usted en persona.";
-const COUNTEROFFER_ALT_EN = "That price is still lower than I can offer. Why don't you stop by so our team can talk it through with you?";
-const COUNTEROFFER_ALT_ES = "Ese precio sigue siendo más bajo de lo que puedo ofrecer. ¿Por qué no pasa y lo habla con nuestro equipo?";
+const COUNTEROFFER_ALT_EN = "That price is still lower than I can offer. Our team will go over the numbers with you in person.";
+const COUNTEROFFER_ALT_ES = "Ese precio sigue siendo más bajo de lo que puedo ofrecer. Nuestro equipo revisa los números con usted en persona.";
+const DOLLAR_NUDGE_EN = "Ha, I like your style! I can't change the price on the phone, but our team will work the best numbers with you in person.";
+const DOLLAR_NUDGE_ES = "¡Ja, me gusta su estilo! No puedo cambiar el precio por teléfono, pero nuestro equipo le trabaja los mejores números en persona.";
+const DOLLAR_NUDGE_ALT_EN = "Ha, still just a dollar. I can't change the price on the phone, but our team will go over the numbers with you in person.";
+const DOLLAR_NUDGE_ALT_ES = "¡Ja, sigue siendo un dólar! No puedo cambiar el precio por teléfono, pero nuestro equipo revisa los números con usted en persona.";
+const DOLLAR_NUDGE_AGAIN_EN = "Ha, I still can't change the price on the phone. Our team will work the best numbers with you in person.";
+const DOLLAR_NUDGE_AGAIN_ES = "¡Ja, todavía no puedo cambiar el precio por teléfono! Nuestro equipo le trabaja los mejores números en persona.";
+const DOLLAR_NUDGE_RE =
+  /(?:\$\s*1(?![\d,.])|(?:^|[^\d$])1\s*dollars?|\b(?:one|a)\s+dollars?|\bun\s+dolar)\b(?:\s+\w+){0,4}\s*(?:less|off|menos)\b|\b(?:less|off|menos)\b(?:\s+\w+){0,3}\s*(?:\$\s*1(?![\d,.])|(?:one|a|1)\s+dollars?|un\s+dolar)\b/i;
+
+function isDollarNudge(text) {
+  const src = String(text || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  if (/\$\s*1\s*,\s*\d|\b(?:ten|hundred|thousand|cien|mil)\b/.test(src)) return false;
+  return DOLLAR_NUDGE_RE.test(src);
+}
 const REPEAT_LINE = "Sorry, I didn't quite catch that — how can I help you today?";
 const SILENCE_GOODBYE_LINE =
   "It looks like we got disconnected. Feel free to call us back anytime. Goodbye.";
@@ -111,7 +131,7 @@ const BOOK_AFTER_MISS_LINE =
 const BOOK_AFTER_MISS_SMS_LINE =
   "Nobody picked up, so I texted you. I can book a visit for you now. What day and time works?";
 const BOOK_AFTER_HOURS_LINE =
-  "We're closed right now. I can still book a visit. What day and time works?";
+  "We're closed right now. Our team will call you back when we open. Anything else I can help with?";
 const DEAD_END_CONNECT_RE =
   /cannot connect|can't connect|can not connect|could(?: not|'t) connect|unable to connect|leave (?:a |your )?message|after the tone|no one is available|nobody(?:'s| is)? available|tied up on another line/i;
 
@@ -171,8 +191,8 @@ function staffRingPhones(dealer) {
 }
 
 function greetingFor(_dealerName, _context = {}, lang = "en") {
-  if (lang === "es") return `${FL_GREETING_ES} For English, press one or say English.`;
-  return `${FL_GREETING_EN} Para español, oprima 2 o diga español.`;
+  if (lang === "es") return `${FL_GREETING_ES} ${LANG_PROMPT_FOR_SPANISH_CALL}`;
+  return `${FL_GREETING_EN} ${LANG_PROMPT_FOR_ENGLISH_CALL}`;
 }
 
 // Spoken-number and price-lead-in words that must never end a cut-off line ("cuarenta y dos mil" ≠ $42,500).
@@ -338,6 +358,279 @@ function stripUnaskedCarFacts(text, reply, lead = null, language = "en") {
  */
 const SPEC_ANSWERED_RE = /(confirm|team (?:will|can)|nuestro equipo|equipo (?:le |se lo |se las )?confirma)/i;
 
+const CONDITION_CLAIM_RE =
+  /\b(?:in (?:great|good|excellent|perfect) condition|known for (?:its |their )?(?:reliability|performance|quality)|impressive performance|very reliable|well[- ]maintained|en (?:excelente|buen) estado|conocid[oa] por su (?:confiabilidad|fiabilidad))\b/i;
+
+function stripConditionClaims(reply, lang = "en") {
+  const text = String(reply || "").trim();
+  if (!text || !CONDITION_CLAIM_RE.test(text)) return text;
+  const kept = text
+    .split(/(?<=[.!?])\s+/)
+    .map((sentence) => {
+      if (!CONDITION_CLAIM_RE.test(sentence)) return sentence;
+      const miles = sentence.match(/\b(\d{1,3}(?:,\d{3})+|\d{3,6})\s*(miles|millas)\b/i);
+      const confirm = lang === "es" ? "Nuestro equipo confirma la condición." : "Our team will confirm the condition.";
+      if (miles) {
+        return lang === "es"
+          ? `Tiene ${miles[1]} millas. ${confirm}`
+          : `It has ${miles[1]} miles. ${confirm}`;
+      }
+      return confirm;
+    })
+    .filter(Boolean);
+  return kept.join(" ").replace(/\s+/g, " ").trim();
+}
+
+function foldAsk(text) {
+  return String(text || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[’‘]/g, "'")
+    .toLowerCase();
+}
+
+/** The caller is saying they will visit, not asking what inventory is coming in. */
+function callerComingSoon(text) {
+  const src = foldAsk(text);
+  if (/\b(?:expect|upcoming|arriv\w*|inventory|new arrivals?|get any|have any|do you)\b/.test(src)) return false;
+  return /\b(?:i(?:'ll| will| am going to|'m going to)|we(?:'ll| will)|i'll)\b[\s\S]{0,48}\b(?:come|coming) in\b/.test(src) ||
+    /\b(?:i'll|i will) come in soon\b/.test(src);
+}
+
+function futureInventoryAsk(text) {
+  const src = foldAsk(text);
+  if (callerComingSoon(text)) return false;
+  if (/\b(?:i(?:'ll| will)|i'm|i am|we(?:'ll| will))\b[\s\S]{0,40}\b(?:come|coming) in\b/.test(src)) return false;
+  if (/\b(?:appointment|visit|test drive|appraisal|how long)\b/.test(src) &&
+    !/\b(?:inventory|arriv\w*|coming in|coming soon|upcoming|new arrivals?)\b/.test(src)) {
+    return false;
+  }
+  const incoming = /\b(?:upcoming inventory|new arrivals?|incoming|coming soon|coming in soon|come in soon|coming in|available soon|arriv\w* soon|near future|in the future)\b/.test(src);
+  const expectStock = /\bexpect(?:s|ed|ing)?\b[\s\S]{0,56}\b(?:have|get|see|receive|stock|arriv\w*|inventory|cars?|vehicles?|models?|lamborghini|bmw|one|any)\b/.test(src);
+  const soonStock = /\b(?:get|have)\b[\s\S]{0,40}\bsoon\b/.test(src) &&
+    /\b(?:cars?|vehicles?|models?|inventory|stock|lamborghini|bmw|any|one)\b/.test(src);
+  return incoming || expectStock || soonStock;
+}
+
+function asksAppointmentDuration(text) {
+  const src = foldAsk(text);
+  return /\b(?:how long|how much time|how many (?:minutes|hours))\b/.test(src) &&
+    /\b(?:appointment|visit|test drive)\b/.test(src) &&
+    !/\b(?:apprais\w*|trade[\s-]?in)\b/.test(src);
+}
+
+function asksStoreAddress(text) {
+  const src = foldAsk(text);
+  return /\b(?:your address|the address|store address|what(?:'s| is) your address|where are you|your location|directions|su direccion|donde (?:estan|quedan)|ubicacion)\b/.test(src) &&
+    !/\b(?:e-?mail|my address|mi direccion)\b/.test(src);
+}
+
+function asksToLeaveNumber(text) {
+  return /\b(?:take (?:down )?my (?:number|information|info|contact)|take my number down|leave my (?:number|contact|information)|give you my (?:number|information)|set me up for (?:that |the )?text|text me (?:if|when|about)|send me a text|call me when|keep me (?:updated|in the loop|posted)|be updated|notify me|tomar mi n[uú]mero)\b/i.test(String(text || ""));
+}
+
+function promisesInventoryText(reply) {
+  return /\b(?:text you (?:if|when) (?:one|something|a car|one of those) comes in|text you if we get|text you when we get|team texts? you|have our team text you|escribir si entra|le puede escribir si)\b/i.test(String(reply || ""));
+}
+
+function noteField(note, label) {
+  const match = String(note || "").match(new RegExp(`${label}:\\s*([^.]+)`, "i"));
+  return String(match?.[1] || "").trim();
+}
+
+function keepKnownFact(next, previous) {
+  const value = String(next || "").trim();
+  if (value && !/^not stated$/i.test(value)) return value;
+  const prior = String(previous || "").trim();
+  if (prior && !/^not stated$/i.test(prior)) return prior;
+  return "not stated";
+}
+
+function inventoryWantedVehicle(text) {
+  const hits = [...String(text || "").matchAll(/\b((?:19|20)\d{2}\s+)?(?:lamborghinis?(?:\s+[a-z0-9-]+)?|bmws?(?:\s+[a-z0-9-]+)?|ford\s+f-?150s?|silverados?|civics?|camrys?|urus|m4s?)\b/gi)]
+    .map((match) => match[0].replace(/\s+/g, " ").trim());
+  if (!hits.length) return "";
+  hits.sort((a, b) => b.length - a.length);
+  return hits[0].replace(/lamborghinis\b/i, "Lamborghini").replace(/bmws\b/i, "BMW");
+}
+
+function inventoryBodyStyle(text) {
+  const found = [];
+  const seen = new Set();
+  const re = /\b(luxury\s+suvs?|sports?\s+cars?|performance\s+cars?|sporty\s+coupes?|suvs?|coupes?|sedans?|trucks?|pickups?|convertibles?)\b/gi;
+  for (const match of String(text || "").matchAll(re)) {
+    const label = match[0]
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .replace(/suvs\b/, "suv")
+      .replace(/cars\b/, "car")
+      .replace(/coupes\b/, "coupe")
+      .replace(/sedans\b/, "sedan")
+      .replace(/trucks\b/, "truck")
+      .replace(/pickups\b/, "pickup")
+      .replace(/convertibles\b/, "convertible");
+    if (seen.has(label)) continue;
+    seen.add(label);
+    found.push(label);
+  }
+  return found.join(", ");
+}
+
+async function inventoryAlertExists(leadId) {
+  if (!leadId) return false;
+  try {
+    const [rows] = await pool.query(
+      `SELECT id FROM lead_notes WHERE lead_id = ? AND note LIKE 'Inventory alert:%' LIMIT 1`,
+      [leadId]
+    );
+    return Boolean(rows[0]);
+  } catch {
+    return false;
+  }
+}
+
+function callerIdConfirm(call, lang = "en") {
+  const digits = String(call?.from_number || "").replace(/\D/g, "");
+  const last4 = digits.slice(-4);
+  if (lang === "es") {
+    return last4
+      ? `Usaré el número desde el que llama, que termina en ${last4}.`
+      : "Usaré el número desde el que está llamando.";
+  }
+  return last4
+    ? `I'll use the number you're calling from, ending in ${last4}.`
+    : "I'll use the number you're calling from.";
+}
+
+function refuseNumber(reply) {
+  return /\b(?:can't|cannot|can not) take (?:your|my|a) number\b|\bno puedo (?:tomar|guardar) su n[uú]mero\b/i.test(String(reply || ""));
+}
+
+async function saveInventoryAlert({ dealer, leadId, call, spoken }) {
+  if (!leadId) return;
+  const lead = await Lead.findById(leadId).catch(() => null);
+  const lines = [...voiceBrowse.callerMemory(call?.id).lines, spoken].filter(Boolean).join(" ");
+  let previous = "";
+  try {
+    const [prior] = await pool.query(
+      `SELECT note FROM lead_notes WHERE lead_id = ? AND note LIKE 'Inventory alert:%' ORDER BY created_at DESC LIMIT 1`,
+      [leadId]
+    );
+    previous = String(prior[0]?.note || "");
+  } catch {
+    previous = "";
+  }
+  const wanted = keepKnownFact(
+    inventoryWantedVehicle(lines) || String(lead?.vehicle || "").trim(),
+    noteField(previous, "Wanted vehicle")
+  );
+  const body = keepKnownFact(inventoryBodyStyle(lines), noteField(previous, "Body style"));
+  const budget = keepKnownFact(
+    String(lead?.budget || "").trim() ||
+      (lines.match(/\$\s?\d[\d,]*(?:\s*(?:to|-|–)\s*\$?\s?\d[\d,]*)?|\b\d{2,3}\s*k\b/i) || [])[0] ||
+      "",
+    noteField(previous, "Budget")
+  );
+  const last4 = String(call?.from_number || lead?.customerPhone || "").replace(/\D/g, "").slice(-4) || "unknown";
+  const note =
+    `Inventory alert: text when one comes in. Wanted vehicle: ${wanted}. Body style: ${body}. Budget: ${budget}. Caller ID ending in ${last4}.`;
+  try {
+    const [existingMsg] = await pool.query(
+      `SELECT id FROM conversation_messages WHERE lead_id = ? AND message LIKE 'Inventory alert:%' ORDER BY created_at DESC LIMIT 1`,
+      [leadId]
+    );
+    if (existingMsg[0]) {
+      await pool.query(`UPDATE conversation_messages SET message = ? WHERE id = ?`, [note, existingMsg[0].id]);
+    } else {
+      await Conversation.createMessage({ leadId, senderType: "AI", message: note, channel: "voice" });
+    }
+  } catch (err) {
+    console.error("[VOICE] inventory alert inbox save failed:", err.message);
+  }
+  try {
+    let [users] = await pool.query(
+      `SELECT id FROM users WHERE dealership_id = ? ORDER BY created_at ASC LIMIT 1`,
+      [dealer.id]
+    );
+    if (!users[0]) {
+      [users] = await pool.query(`SELECT id FROM users WHERE role = 'Super Admin' ORDER BY created_at ASC LIMIT 1`);
+    }
+    if (!users[0]) return;
+    const [existingNote] = await pool.query(
+      `SELECT id FROM lead_notes WHERE lead_id = ? AND note LIKE 'Inventory alert:%' ORDER BY created_at DESC LIMIT 1`,
+      [leadId]
+    );
+    if (existingNote[0]) {
+      await pool.query(`UPDATE lead_notes SET note = ? WHERE id = ?`, [note, existingNote[0].id]);
+    } else {
+      await pool.query(
+        `INSERT INTO lead_notes (id, lead_id, user_id, note) VALUES (?, ?, ?, ?)`,
+        [`note_${randomUUID().slice(0, 8)}`, leadId, users[0].id, note]
+      );
+    }
+  } catch (err) {
+    console.error("[VOICE] inventory alert note failed:", err.message);
+  }
+}
+
+function futureInventoryReply(lang = "en") {
+  return lang === "es"
+    ? "No le puedo decir cuándo nos llegará uno, pero nuestro equipo le puede escribir si entra uno. ¿Qué tipo de carro o presupuesto le funciona?"
+    : "I can't say when we'll get one, but I can have our team text you if one comes in. What body style or budget are you open to?";
+}
+
+function askedToVisitOrBook(text) {
+  const blob = String(text || "").toLowerCase();
+  if (/\b(?:come|coming) in soon\b|\bbefore\b[\s\S]{0,48}\b(?:come|coming) in\b/.test(blob)) return false;
+  if (/\b(?:features?|specs?|price|details)\b/.test(blob) && /\b(?:before|first)\b/.test(blob) && !/\b(?:book|schedule|test drive)\b/.test(blob)) {
+    return false;
+  }
+  return wantsAppointment(text) || asksVisitTime(text) ||
+    /\b(?:come see|come look|want to see|like to see|good time|cuando puedo (?:ir|ver|visitar))\b/.test(blob);
+}
+
+function bookingOnlyReply(text) {
+  const src = String(text || "");
+  if (!/\bwhat day and time works\b|\bwhat time works\b|\bone open time is\b|\bqu[eé] d[ií]a y hora\b|\ba qu[eé] hora le funciona\b/i.test(src)) {
+    return false;
+  }
+  return !/\b(confirm|can't say|cannot say|team|miles|lenders|finance|closed|hours|don't have|do not have|\$)\b/i.test(src);
+}
+
+function asksWhatCar(text) {
+  return /what car are you looking at|qu[eé] carro est[aá] buscando/i.test(String(text || ""));
+}
+
+function directQuestion(text) {
+  const src = String(text || "");
+  return /[?¿]|\b(?:what|how|do|does|can|could|will|would|is|are|tell me|quiero saber|puede)\b/i.test(src);
+}
+
+async function discussedCarLabel(dealer, leadId) {
+  if (!dealer?.id || !leadId) return "";
+  try {
+    const pinned = await loadPinnedRow(dealer.id, leadId);
+    if (pinned) return [pinned.year, pinned.make, pinned.model].filter(Boolean).join(" ");
+  } catch {
+    /* pin lookup is best effort */
+  }
+  try {
+    const lead = await Lead.findById(leadId);
+    return String(lead?.vehicle || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function answerAboutDiscussedCar(label, lang = "en") {
+  if (!label) {
+    return lang === "es" ? "Nuestro equipo le confirma eso." : "Our team will confirm that.";
+  }
+  return lang === "es"
+    ? `Seguimos con el ${label}. Nuestro equipo le confirma eso.`
+    : `We're still on the ${label}. Our team will confirm that.`;
+}
+
 async function hardenSpokenReply(dealer, lead, text, reply, vehicle, language = "en", { floorUnlocked = false } = {}) {
   let digits = spelledPricesToDigits(removePlaceholders(reply, { dealerName: dealer?.name }));
   const specChecked = enforceSpecFacts(digits, vehicle, language);
@@ -368,6 +661,7 @@ async function hardenSpokenReply(dealer, lead, text, reply, vehicle, language = 
     next = enforceNeverBelowFloor(next, asking).text;
   }
   next = stripUnaskedCarFacts(text, next, lead, language);
+  next = stripConditionClaims(next, language);
   next = removePlaceholders(next, { dealerName: dealer?.name });
   if (language === "es") next = speakMilesInSpanish(speakPricesInSpanish(next));
   return speakForPhone(next, { maxSentences: 2 });
@@ -636,11 +930,29 @@ async function salesRulesReply(dealer, leadId, text, lang, stateKey, callId) {
 async function spokenReply(dealer, leadId, text, { callId = "", avoidReply = "", nested = false } = {}) {
   const lang = nested ? await getLeadLanguage(leadId) : await detectAndSaveLeadLanguage(leadId, text);
   const stateKey = callId || leadId;
+  if (isDollarNudge(text)) {
+    const prev = String(await voiceBrowse.lastAiReply(stateKey, leadId) || "");
+    const first = lang === "es" ? DOLLAR_NUDGE_ES : DOLLAR_NUDGE_EN;
+    const alt = lang === "es" ? DOLLAR_NUDGE_ALT_ES : DOLLAR_NUDGE_ALT_EN;
+    const again = lang === "es" ? DOLLAR_NUDGE_AGAIN_ES : DOLLAR_NUDGE_AGAIN_EN;
+    if (/still just a dollar|sigue siendo un d[oó]lar/i.test(prev)) return again;
+    if (/like your style|me gusta su estilo|still can't change the price|todavía no puedo cambiar/i.test(prev)) return alt;
+    return first;
+  }
   let missingFollowUp = false;
   if (!avoidReply && !nested) {
     const sales = await salesRulesReply(dealer, leadId, text, lang, stateKey, callId);
     if (sales) return sales;
   }
+  if (callerComingSoon(text)) {
+    return lang === "es" ? "¡Perfecto! ¿Cuándo le gustaría venir?" : "Sounds great! When would you like to come in?";
+  }
+  if (asksAppointmentDuration(text)) {
+    return lang === "es"
+      ? "Nuestro equipo le confirma cuánto dura la visita cuando venga."
+      : "Our team will confirm how long the visit takes when you come in.";
+  }
+  if (futureInventoryAsk(text)) return futureInventoryReply(lang);
   if (!avoidReply && !asksStoreHours(text)) {
     const browse = await voiceBrowse.browseTurn({ dealer, callId: stateKey, leadId, text, lang });
     missingFollowUp = Boolean(browse?.followUp);
@@ -674,7 +986,7 @@ async function spokenReply(dealer, leadId, text, { callId = "", avoidReply = "",
       lang === "es"
         ? car ? ` ¿Quiere venir a ver el ${car}?` : " ¿Quiere agendar una visita?"
         : car ? ` Want to come see the ${car}?` : " Want to set up a visit?";
-    return speakForPhone(`${hoursLine}${follow}`, { maxSentences: 3 });
+    return speakForPhone(`${hoursLine}${follow}`, { maxSentences: 2, maxWords: 38 });
   }
 
   const found = await matchedVehicle(dealer.id, leadId, text);
@@ -955,8 +1267,8 @@ function bookAfterMissLine({ lang = "en", smsSent = false, afterHours = false, o
   if (afterHours && open) {
     const when = callbackWhen(open, lang);
     return lang === "es"
-      ? `En este momento estamos cerrados y nuestro equipo le llamará ${when}. También puedo agendarle una visita. ¿Qué día y hora le funciona?`
-      : `We're closed right now, and our team will call you back ${when}. I can also book a visit. What day and time works?`;
+      ? `En este momento estamos cerrados y nuestro equipo le llamará ${when}. ¿Le ayudo con algo más?`
+      : `We're closed right now, and our team will call you back ${when}. Anything else I can help with?`;
   }
   if (lang === "es") {
     if (afterHours) return SYSTEM_ES.bookAfterHours;
@@ -1294,6 +1606,17 @@ async function runTurn(callId, text, { digits = "" } = {}) {
   if (voicePolish.isGoodbye(spoken) && String(call.status || "") !== "sms_consent") {
     return hangUp(callId, voicePolish.goodbyeLine(lang));
   }
+  if (
+    dealer &&
+    !isWithinBusinessHours(dealer) &&
+    String(call.status || "") !== "sms_consent" &&
+    voicePolish.isClosing(spoken)
+  ) {
+    const prevClosed = await voiceBrowse.lastAiReply(callId, call.lead_id);
+    if (/\b(?:we're closed|we are closed|estamos cerrados|call you back|le (?:llamará|llamara|devuelve))\b/i.test(prevClosed)) {
+      return hangUp(callId, voicePolish.goodbyeLine(lang));
+    }
+  }
 
   if (String(call.status || "") === "sms_consent") {
     const decision = classifyConfirmation(spoken);
@@ -1354,9 +1677,55 @@ async function runTurn(callId, text, { digits = "" } = {}) {
     spokenTopic === "trade" &&
     !/\b(appointment|test drive|come in|visit|book|schedule|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|cita|hoy|ma[nñ]ana)\b/i.test(spoken);
 
+  if (asksAppointmentDuration(spoken)) {
+    const say = lang === "es"
+      ? "Nuestro equipo le confirma cuánto dura la visita cuando venga."
+      : "Our team will confirm how long the visit takes when you come in.";
+    await saveTurn(call.lead_id, "AI", say);
+    return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...actionSayListen(say, { language: lang }) };
+  }
+
+  if (asksStoreAddress(spoken)) {
+    const addr = await voiceSalesRules.dealerAddress(dealer.id).catch(() => "");
+    let say = addr
+      ? (lang === "es" ? `Estamos en ${addr}.` : `We're at ${addr}.`)
+      : (lang === "es" ? "Nuestro equipo le confirma la dirección." : "Our team will confirm our address.");
+    const bookingAlreadyOpen = ["offered", "collecting", "booked"].includes(String(call.booking_stage || ""));
+    if (bookingAlreadyOpen || wantsAppointment(spoken) || asksVisitTime(spoken)) {
+      try {
+        const appointment = await maybeBookVoiceAppointment(dealer, call, spoken);
+        if (appointment?.say) {
+          await saveBookingState(call.id, appointment);
+          const withBook = `${say} ${appointment.say}`;
+          if (withBook.split(/\s+/).filter(Boolean).length <= 38) say = withBook;
+        }
+      } catch (err) {
+        console.error("[VOICE] Address during booking failed:", err.message);
+      }
+    }
+    await saveTurn(call.lead_id, "AI", say);
+    return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...actionSayListen(say, { language: lang }) };
+  }
+
+  if (asksToLeaveNumber(spoken)) {
+    const say = callerIdConfirm(call, lang);
+    await saveInventoryAlert({ dealer, leadId: call.lead_id, call, spoken });
+    await saveTurn(call.lead_id, "AI", say);
+    return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...actionSayListen(say, { language: lang }) };
+  }
+
   try {
     const appointment = tradeAside ? null : await maybeBookVoiceAppointment(dealer, call, spoken);
-    if (appointment) {
+    const bookingAlreadyOpen = ["offered", "collecting", "booked"].includes(String(call.booking_stage || ""));
+    if (
+      appointment &&
+      !bookingAlreadyOpen &&
+      bookingOnlyReply(appointment.say) &&
+      (directQuestion(spoken) || /\b(?:features?|specs?|expect|upcoming|soon|phone number|co-?signer)\b/i.test(spoken)) &&
+      !askedToVisitOrBook(spoken)
+    ) {
+      // A question gets an answer first. Booking starts only when the caller asked to visit or book.
+    } else if (appointment) {
       await saveBookingState(call.id, appointment);
       if (appointment.memory?.name) voiceBrowse.rememberCallerLine(callId, "", appointment.memory.name);
       if (appointment.booked && !appointment.alreadyBooked && appointment.say) {
@@ -1395,11 +1764,19 @@ async function runTurn(callId, text, { digits = "" } = {}) {
     console.error("[VOICE] Phone appointment failed:", err.message);
   }
 
-  let reply = "I can help with that. What car are you looking at?";
+  const knownCar = await discussedCarLabel(dealer, call.lead_id);
+  let reply = knownCar
+    ? answerAboutDiscussedCar(knownCar, lang)
+    : "I can help with that. What car are you looking at?";
   try {
     reply = await spokenReply(dealer, call.lead_id, spoken, { callId });
   } catch (err) {
     console.error("[VOICE] Brain turn failed:", err.message);
+  }
+  if (asksWhatCar(reply) && (knownCar || directQuestion(spoken))) {
+    reply = knownCar
+      ? answerAboutDiscussedCar(knownCar, lang)
+      : (lang === "es" ? "Nuestro equipo le confirma eso." : "Our team will confirm that.");
   }
   if (
     voiceSalesRules.salesTopic(spoken) === "trade" &&
@@ -1476,6 +1853,41 @@ async function runTurn(callId, text, { digits = "" } = {}) {
     console.error("[VOICE] Repeat guard failed:", err.message);
   }
   reply = polish(reply);
+  if (!bookingLine) {
+    const soften = (line) => voiceBrowse.softenVisitPitch({
+      dealer,
+      callId,
+      buyerText: spoken,
+      reply: line,
+      lang: speakLang,
+    });
+    reply = await soften(reply);
+    try {
+      const prevAi = await voiceBrowse.lastAiReply(callId, call.lead_id);
+      if (prevAi && voiceBrowse.isRepeat(prevAi, reply) && !voiceBrowse.isExemptReply(reply)) {
+        const closer = speakLang === "es" ? "¿Qué más le gustaría saber?" : "What else would you like to know?";
+        const stem = String(reply || "").trim();
+        const withCloser = /[?]$/.test(stem) ? `${stem} ${closer}` : `${stem.replace(/[.!]\s*$/, "")}. ${closer}`;
+        if (!voiceBrowse.isRepeat(prevAi, withCloser) && withCloser.split(/\s+/).filter(Boolean).length <= 38) reply = withCloser;
+      }
+    } catch (err) {
+      console.error("[VOICE] Visit-pitch repeat guard failed:", err.message);
+    }
+  }
+  if (asksWhatCar(reply)) {
+    const carNow = knownCar || (await discussedCarLabel(dealer, call.lead_id));
+    if (carNow || directQuestion(spoken)) {
+      reply = carNow
+        ? answerAboutDiscussedCar(carNow, speakLang)
+        : (speakLang === "es" ? "Nuestro equipo le confirma eso." : "Our team will confirm that.");
+    }
+  }
+  reply = stripConditionClaims(reply, speakLang);
+  if (refuseNumber(reply)) reply = callerIdConfirm(call, speakLang);
+  if (promisesInventoryText(reply) || futureInventoryAsk(spoken) || (await inventoryAlertExists(call.lead_id))) {
+    await saveInventoryAlert({ dealer, leadId: call.lead_id, call, spoken });
+  }
+  reply = speakForPhone(reply, { maxSentences: 2, maxWords: 38, maxChars: 280 });
   const result = actionSayListen(reply, { language: speakLang });
   await saveTurn(call.lead_id, "AI", result.say);
   return { callId, leadId: call.lead_id, dealershipId: call.dealership_id, ...result };
@@ -1492,4 +1904,5 @@ module.exports = {
   greetingFor,
   speakForPhone,
   whisperLine,
+  isDollarNudge,
 };

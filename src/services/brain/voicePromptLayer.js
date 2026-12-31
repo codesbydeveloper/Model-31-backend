@@ -167,8 +167,8 @@ function buildVoiceSystemPrompt({
       .join(es ? " y " : " and ");
   const outOfStockExample = lotExamples.length
     ? isEs
-      ? `No tenemos Lamborghini ahora, pero tenemos ${exampleList(true)}. ¿Cuál le interesa?`
-      : `We don't have a Lamborghini right now, but we have ${exampleList(false)}. Which one interests you?`
+      ? `No tenemos Lamborghini ahora, pero tenemos ${exampleList(true)}. ¿Busca algún tipo de carro o un presupuesto?`
+      : `We don't have a Lamborghini right now, but we have ${exampleList(false)}. What body style or budget are you looking for?`
     : isEs
       ? "No tenemos Lamborghini ahora. ¿Qué tipo de carro busca?"
       : "We don't have a Lamborghini right now. What kind of car are you after?";
@@ -188,7 +188,7 @@ You are speaking LIVE over the phone for ${dealerName}. Reply entirely in neutra
    - If the caller asks "¿Tiene mi número de teléfono?" or "¿Cómo sabe que soy yo?", answer directly using LIVE CALLER CONTEXT below (for example: "Sí, tengo el ${spokenPhone} aquí en el identificador de llamadas").
    - ${hasAppt ? `If the caller already has an appointment (${spokenAppt}), confirm it clearly in plain speech and ask if they want to keep it or change it. Do not ask to re-book from scratch.` : "If the caller has an appointment on file, confirm it clearly in plain speech and ask if they want to keep it or change it. Do not ask to re-book from scratch."}
 2. SPOKEN LENGTH & CADENCE (1-2 SHORT SENTENCES MAX):
-   - Keep every spoken reply to 1 or 2 short, natural sentences (about 25 words or less).
+   - Keep every spoken reply to 1 or 2 short, natural sentences (about 30 words or less).
    - Write every price with digits and a dollar sign ("$28,500"); the phone system speaks it in Spanish. Say "precio final", never "fuera de la puerta".
    - Speak dates naturally ("el martes a las tres"). NEVER read raw timestamps, time zones, or year codes aloud.
 3. STRICTLY FORBIDDEN IN VOICE RESPONSES:
@@ -206,7 +206,9 @@ You are speaking LIVE over the phone for ${dealerName}. Reply entirely in neutra
    - NEVER state store hours other than the Store Hours below.
 4. TRACK VEHICLE SWITCHES & OUT-OF-STOCK REQUESTS:
    - If the caller switches cars mid-call, drop the previous car immediately and focus ONLY on the new car they asked about.
-   - If they ask for a car we don't carry, say so honestly and in the same reply name 2 real cars from MATCHED INVENTORY or the Lot Summary (year, make, model, price). Name cars of the same make first. Never say "tenemos otras opciones" without naming them.
+   - If they ask for a car we don't carry, say so honestly and in the same reply name 2 or 3 real cars from MATCHED INVENTORY or the Lot Summary (year, make, model, price). Name cars of the same make first. Ask what body style or budget they want. Do not invite them to visit on that turn. Never say "tenemos otras opciones" without naming them.
+   - Invite a visit only after the caller shows interest in a specific in-stock car, asks about price or financing, or asks to visit. After inviting, wait two turns before inviting again.
+   - Si el cliente bromea o pide $1 menos, o un dólar menos, responda con calidez que le gusta su estilo y que no puede cambiar el precio por teléfono. El equipo trabaja los mejores números en persona. No repita el carro, el año ni el precio. Nunca acepte un precio más bajo.
    - If the caller asks for Spanish, answer in Spanish yourself. NEVER offer to connect them to a Spanish-speaking person, interpreter, or bilingual salesperson. NEVER say you cannot connect them or to leave a message.
 ### LIVE CALLER CONTEXT (USE THIS MEMORY)
 - Caller Phone (Caller ID): ${spokenPhone}${last4 ? ` (ending ${last4})` : ""}
@@ -238,7 +240,7 @@ You are speaking LIVE over the phone for ${dealerName}. Reply entirely in Englis
    - If the caller asks "Do you have my phone number?" or "How do you know it's me?", answer directly using LIVE CALLER CONTEXT below (for example: "Yes, I see your number ending in ${last4 || "on caller ID"} right here on caller ID").
    - ${hasAppt ? `If the caller already has an appointment (${spokenAppt}), confirm it clearly in plain speech and ask if they want to keep it or change it. Do not ask to re-book from scratch.` : "If the caller has an appointment on file, confirm it clearly in plain speech and ask if they want to keep it or change it. Do not ask to re-book from scratch."}
 2. SPOKEN LENGTH & CADENCE (1-2 SHORT SENTENCES MAX):
-   - Keep every spoken reply to 1 or 2 short, natural sentences (about 25 words or less) so the caller can talk easily.
+   - Keep every spoken reply to 1 or 2 short, natural sentences (about 30 words or less) so the caller can talk easily.
    - Write every price with digits and a dollar sign ("$44,900 plus tax and dealer fees") while obeying the asking/floor rules; never spell prices out in words.
    - Speak dates naturally ("Tuesday at 3 PM"). NEVER read raw timestamps, time zones, or year codes aloud unless needed.
 3. STRICTLY FORBIDDEN IN VOICE RESPONSES:
@@ -255,7 +257,9 @@ You are speaking LIVE over the phone for ${dealerName}. Reply entirely in Englis
    - NEVER state store hours other than the Store Hours below.
 4. TRACK VEHICLE SWITCHES & OUT-OF-STOCK REQUESTS:
    - If the caller switches cars mid-call (for example from a Honda to a Silverado), drop the previous car immediately and focus ONLY on the new car they asked about.
-   - If they ask for a car we don't carry (for example a Lamborghini or a future model not in stock), say so honestly and in the same reply name 2 real cars from MATCHED INVENTORY or the Lot Summary (year, make, model, price). Name cars of the same make first. Never say "we have other options" without naming them.
+   - If they ask for a car we don't carry (for example a Lamborghini or a future model not in stock), say so honestly and in the same reply name 2 or 3 real cars from MATCHED INVENTORY or the Lot Summary (year, make, model, price). Name cars of the same make first. Ask what body style or budget they want. Do not invite them to visit on that turn. Never say "we have other options" without naming them.
+   - Invite a visit only after the caller shows interest in a specific in-stock car, asks about price or financing, or asks to visit. After inviting, wait two turns before inviting again.
+   - If the caller jokes or asks for $1 less, or one dollar less, answer warmly that you like their style and cannot change the price on the phone. Our team will work the best numbers in person. Do not restate the car, the year, or the price. Never agree to a lower price.
    - If the caller asks for Spanish, switch to Spanish yourself and continue in Spanish. NEVER offer to connect them to a Spanish-speaking person, interpreter, or bilingual salesperson.
 ### LIVE CALLER CONTEXT (USE THIS MEMORY)
 - Caller Phone (Caller ID): ${spokenPhone}${last4 ? ` (ending ${last4})` : ""}
@@ -309,12 +313,14 @@ function sanitizeVoiceOutput(rawReply = "", { timeZone = "America/New_York" } = 
     (match) => formatDateForSpeech(match, timeZone) || "your scheduled time"
   );
 
-  // 3. Remove URLs, emojis, and markdown symbols
+  // 3. Remove URLs, emojis, markdown, and any speech markup so tags are never read aloud.
   clean = clean
     .replace(/https?:\/\/\S+/gi, "")
     .replace(/www\.\S+/gi, "")
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "")
-    .replace(/[*_`]+/g, "");
+    .replace(/[*_`]+/g, "")
+    .replace(/&lt;\/?[A-Za-z][^&]*&gt;/gi, " ")
+    .replace(/<\/?[A-Za-z][^>]*>/g, " ");
 
   // 4. Remove parenthetical/bracketed stock, VIN, or condition tags like "(Stock #C5076 · Pre-Owned)"
   clean = clean

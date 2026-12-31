@@ -119,18 +119,51 @@ function asksVisitTime(text) {
   return /\b(?:what|which)\s+(?:time|day)\s+(?:works?|would work|is best|is good|is convenient)\b|\b(?:a )?que hora\s+(?:le funciona|le queda|es mejor)\b/.test(src);
 }
 
+function foldVisit(text) {
+  return String(text || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[’‘]/g, "'")
+    .toLowerCase();
+}
+
+/** Asking for facts first is not a request to book, even if the caller mentions a visit. */
+function infoBeforeVisit(text) {
+  const blob = foldVisit(text);
+  return /\b(?:features?|specs?|price|details|mileage|carfax|warranty|condition|caracteristicas|precio)\b/.test(blob) &&
+    /\b(?:before|first|antes)\b/.test(blob) &&
+    !/\b(?:book|schedule|test drive|agendar)\b/.test(blob);
+}
+
+/** "Come in soon" is future inventory. "Before I come in" is a question, not a visit request. */
+function comeInMeansVisit(text) {
+  const blob = foldVisit(text);
+  if (!/\b(?:come|coming) in\b/.test(blob)) return false;
+  if (/\b(?:come|coming) in soon\b/.test(blob)) return false;
+  if (/\b(?:expect|upcoming|arriv\w*|inventory|get any|have any)\b/.test(blob) && /\b(?:come|coming) in\b/.test(blob)) return false;
+  if (/\bbefore\b[\s\S]{0,48}\b(?:come|coming) in\b/.test(blob)) return false;
+  if (infoBeforeVisit(blob)) return false;
+  return true;
+}
+
 function wantsAppointment(text) {
   const blob = String(text || "").toLowerCase();
   if (!blob) return false;
+  if (infoBeforeVisit(blob)) {
+    return /\b(test drive|book|schedule)\b/.test(blob) ||
+      /(?:^|[^\p{L}])(prueba\s+de\s+manejo|agendar|reservar)(?=$|[^\p{L}])/iu.test(blob);
+  }
   return (
-    /\b(appointment|test drive|come in|visit|book|schedule)\b/.test(blob) ||
+    /\b(appointment|test drive|visit|book|schedule)\b/.test(blob) ||
+    comeInMeansVisit(blob) ||
     /(?:^|[^\p{L}])(cita|prueba\s+de\s+manejo|visitar|agendar|reservar|venir)(?=$|[^\p{L}])/iu.test(blob) ||
-    (DAY_WORD_RE.test(blob) &&
+    (Boolean(detectDayWord(blob)) &&
       /\b\d{1,2}(?::\d{2})?\s*(a\.?m\.?|p\.?m\.?)?\b/.test(normalizeSpokenTime(blob))) ||
     (VISIT_INTENT_RE.test(blob.normalize("NFD").replace(/[\u0300-\u036f]/g, "")) &&
-      /\b(?:at|around|a las?)\s+\d{1,2}(?::\d{2})?\b(?![\d,])|\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?|o'?clock)\b/.test(
-        normalizeSpokenTime(blob.replace(/[’‘]/g, "'"))
-      ) &&
+      (Boolean(detectDayWord(blob)) ||
+        /\b(?:at|around|a las?)\s+\d{1,2}(?::\d{2})?\b(?![\d,])|\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?|o'?clock)\b/.test(
+          normalizeSpokenTime(blob.replace(/[’‘]/g, "'"))
+        )) &&
       !/\$|\b(?:call|llam)/.test(blob))
   );
 }
@@ -316,7 +349,9 @@ function extractSpokenPhone(text) {
 }
 
 function detectDayWord(text) {
-  const match = String(text || "").match(DAY_WORD_RE);
+  // "de la mañana" / "por la mañana" / "esta mañana" are morning, not the day tomorrow.
+  const dayWords = String(text || "").replace(/(?:(?:de|por|en)\s+)?(?:la|esta)\s+ma[nñ]ana/giu, " ");
+  const match = dayWords.match(DAY_WORD_RE);
   return match ? match[1].toLowerCase() : "";
 }
 

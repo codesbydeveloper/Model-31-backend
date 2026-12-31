@@ -36,7 +36,7 @@ const money = (n) => `$${Math.round(Number(n)).toLocaleString("en-US")}`;
 const label = (r) => [r.year, r.make, r.model].filter(Boolean).join(" ") || String(r.vehicle || "");
 
 const FINANCE_ASK_RE =
-  /\b(monthly|a month|per month|payments?|apr|interest rates?|financ\w*|bad credit|no credit|poor credit|credit score|my credit|credit approval|itin|loan|lease|leasing|down payment|put \S+ down|zero down|mensual\w*|al mes|por mes|la letra|credito|prestamo|enganche|pago inicial|tasa de interes|intereses)\b/;
+  /\b(monthly|a month|per month|payments?|apr|interest rates?|financ\w*|bad credit|no credit|poor credit|credit score|my credit|credit approval|itin|loan|lease|leasing|down payment|put \S+ down|zero down|co-?signers?|cosigner|cofirmante|mensual\w*|al mes|por mes|la letra|credito|prestamo|enganche|pago inicial|tasa de interes|intereses)\b/;
 const NO_FINANCE_RE = /\b(credit card|tarjeta de credito|no financing|don'?t need financing|paying cash|pay cash|in cash|de contado)\b/;
 const PAYOFF_ASK_RE =
   /\b(pay[\s-]?off|pay (?:it |that )?off|negative equity|upside[\s-]?down|underwater|still owe|i owe|owe on|owe about|owe around|owed|loan balance|remaining balance|debo (?:\$?\d|unos|como|todavia|dinero|plata|en|del|de la)|todavia debo|saldo|equidad negativa|liquidar)\b/;
@@ -90,7 +90,7 @@ function salesTopic(text) {
   if (/\b(appraisal|trade)\b/.test(src) && BRING_ASK_RE.test(src) && !NO_TRADE_RE.test(src)) return "trade";
   if (FINANCE_ASK_RE.test(src) && !NO_FINANCE_RE.test(src)) return "finance";
   if (HISTORY_ASK_RE.test(src) && !FEE_TITLE_RE.test(src) && !BRING_ASK_RE.test(src)) return "history";
-  if (/\b(past (?:repairs?|issues?|damage)|major repairs?|damage history|any damage|flood|mechanical issues?|reparaciones|danos)\b/.test(src)) return "history";
+  if (/\b(past (?:repairs?|issues?|damage)|major repairs?|damage history|any damage|flood|mechanical issues?|condition|serviced|service history|maintained|maintenance|reparaciones|danos|condicion)\b/.test(src)) return "history";
   if (asksSpec(text, { namesCar: namesSomeCar(carTokens(text)) })) return "specs";
   return "";
 }
@@ -177,7 +177,12 @@ function splitPair(text) {
   return pair;
 }
 
-function financeLine(lang) {
+function financeLine(lang, text = "") {
+  if (/\b(co-?signers?|cosigner|cofirmante)\b/.test(fold(text))) {
+    return lang === "es"
+      ? "Nuestro equipo de financiamiento revisa eso con usted en persona."
+      : "Our finance team will go over that with you in person.";
+  }
   return lang === "es" ? LENDERS_ES : LENDERS_EN;
 }
 
@@ -215,6 +220,14 @@ function historyLine(text, lang, row) {
     return wanted.map(([k, name]) => `${name}: ${facts[k].replace(/[.!?]+$/, "")}`).join("; ") + ".";
   }
   if (wanted.some(([k]) => k === "warranty")) return es ? SPEC_CONFIRM_ES : SPEC_CONFIRM_EN;
+  if (/\b(condition|serviced|service history|maintained|maintenance|condicion)\b/.test(src)) {
+    const miles = Number(row?.mileage) > 0 ? Number(row.mileage).toLocaleString("en-US") : "";
+    const confirm = es ? "Nuestro equipo confirma la condición." : "Our team will confirm the condition.";
+    if (miles && /\b(miles|mileage|millas|millaje)\b/.test(src)) {
+      return es ? `Tiene ${miles} millas. ${confirm}` : `It has ${miles} miles. ${confirm}`;
+    }
+    return confirm;
+  }
   return es ? FACT_CONFIRM_ES : FACT_CONFIRM_EN;
 }
 
@@ -227,7 +240,7 @@ function salesLine(topic, text, lang, row) {
   if (topic === "documents") return lang === "es" ? DOCUMENTS_ES : DOCUMENTS_EN;
   if (topic === "appraisalTime") return lang === "es" ? APPRAISAL_TIME_ES : APPRAISAL_TIME_EN;
   if (topic === "trade") return tradeLine(text, lang);
-  if (topic === "finance") return financeLine(lang);
+  if (topic === "finance") return financeLine(lang, text);
   if (topic === "history") return historyLine(text, lang, row);
   if (topic === "specs") return specAnswer(text, row, lang);
   return "";
@@ -600,6 +613,7 @@ module.exports = {
   pluralMakes,
   asksAddress,
   addressAnswer,
+  dealerAddress,
   asksComparison,
   comparisonAnswer,
 };

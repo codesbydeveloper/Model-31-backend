@@ -435,6 +435,139 @@ const WHEN_ASK_RE =
   /\b(?:what|which)\s+(?:time|day)\s+(?:works?|is best|would work|is good|do you (?:open|close)|are you open)\b|\bwhen\s+(?:works?|would work|is best|are you open)\b|\bwhen(?:'s| is| would be)\s+(?:a\s+)?(?:good|the best|best)\s+time\b|\b(?:que|a que)\s+hora\s+(?:le funciona|le queda|es mejor|abren|cierran)\b/;
 
 /** "When can I stop by?" answered without store hours or a time. */
+const VISIT_PITCH_RE =
+  /\b(?:come in|come by|come see|come take a look|stop by|swing by|set up a visit|book a visit|schedule a visit|want to come|like to stop by)\b|\b(?:quiere venir|quiere agendar una visita|pasar a verlo|venir a verlo|venga y)\b/;
+const VISIT_REQUEST_RE =
+  /\b(?:come in|come by|stop by|swing by|visit|test drive|appointment|book|schedule|cita|venir|pasar|agendar|visitar|ir a ver)\b/;
+const BOOKING_ASK_RE =
+  /\bwhat day and time works\b|\bwhat time works\b|\bone open time is\b|\bque dia y hora\b|\ba que hora le funciona\b|\bwhich day suits you\b/;
+const DIRECT_QUESTION_RE =
+  /\?|¿|\b(?:what|how|do|does|can|could|will|would|is|are|tell me|quiero saber)\b/;
+
+function callerAskedToVisit(buyerText) {
+  const buyer = fold(buyerText).replace(/[’‘]/g, "'");
+  if (/\b(?:i'll|i will|i am going to|i'm going to|we'll|we will)\b[\s\S]{0,48}\b(?:come|coming) in\b/.test(buyer)) return true;
+  if (/\b(?:come|coming) in soon\b/.test(buyer)) return false;
+  if (/\bbefore\b[\s\S]{0,48}\b(?:come|coming) in\b/.test(buyer)) return false;
+  if (/\b(?:features?|specs?|price|details)\b/.test(buyer) && /\b(?:before|first)\b/.test(buyer) && !/\b(?:book|schedule|test drive)\b/.test(buyer)) {
+    return false;
+  }
+  if (/\b(?:expect|upcoming|arriv\w*)\b/.test(buyer) && /\b(?:come|coming) in\b/.test(buyer)) return false;
+  return VISIT_REQUEST_RE.test(buyer) || VISIT_TIME_ASK_RE.test(buyer) ||
+    /\b(?:come see|come look|want to see|like to see|good time|what time works|what day works|see (?:it|the|that)|quiero ver|puedo ir|ir a ver\w*|cuando puedo (?:ir|ver|visitar)|que hora le funciona)\b/.test(buyer);
+}
+
+function replyAnsweredQuestion(said, buyerText = "") {
+  if (
+    /\b(?:confirm|can't|cannot|miles|millas|lenders|prestamistas|finance team|financiamiento|closed|cerrad\w*|open|hours|horario|caller id|ending in|termina en|don't have|do not have|no tenemos)\b/.test(said) ||
+    /\$\s?\d|\bdolares\b|\bdollars\b/.test(said)
+  ) {
+    return true;
+  }
+  const buyer = fold(buyerText).replace(/[’‘]/g, "'");
+  return /\b(?:still available|available|in stock|on the lot|sigue disponible|disponible)\b/.test(buyer) &&
+    /\b(?:still available|available|in stock|on the lot|sigue disponible|disponible)\b/.test(said);
+}
+const PRICE_OR_FINANCE_RE =
+  /\$\s?\d|\b(?:price|cost|how much|financ\w*|payment|apr|monthly|loan|credit|precio|cuesta|cuanto|mensual\w*|letra|enganche)\b/;
+
+/** A visit invite on an out-of-stock turn, with no car/price/visit interest, or twice in a row. */
+function pushyVisitPitch(reply, buyerText, { previousReply = "", previousReplies = [], inventory = [] } = {}) {
+  const said = fold(reply).replace(/[’‘]/g, "'");
+  const buyer = fold(buyerText).replace(/[’‘]/g, "'");
+  const bookingAsk = BOOKING_ASK_RE.test(said) || VISIT_PITCH_RE.test(said);
+  if (!bookingAsk) return false;
+  if (callerAskedToVisit(buyerText)) return false;
+  // A visit or booking ask must not replace the answer to a direct question.
+  if (
+    (DIRECT_QUESTION_RE.test(buyer) || /\b(?:features?|specs?|expect|upcoming|soon|co-?signer)\b/.test(buyer)) &&
+    !replyAnsweredQuestion(said, buyerText)
+  ) {
+    return true;
+  }
+  const namedInStock = inventory.some((car) => car.re?.test(buyerText));
+  const askedForCar = (
+    /\b(?:do you (?:guys |all )?(?:still )?have|have you got|in stock|tienen|tiene)\b/.test(buyer) &&
+    !PRICE_OR_FINANCE_RE.test(buyer)
+  ) || /\b(?:lamborghini|ferrari|corolla|honda 2025|2025 honda)\b/.test(buyer);
+  const outOfStock = askedForCar && !namedInStock;
+  if (outOfStock) return true;
+  const recent = previousReplies.length ? previousReplies : [previousReply];
+  if (recent.some((line) => VISIT_PITCH_RE.test(fold(line)))) return true;
+  const priceOrFinance = PRICE_OR_FINANCE_RE.test(buyer);
+  return !(namedInStock || priceOrFinance);
+}
+
+const DISCUSSED_CAR_RE =
+  /\b(?:19|20)\d{2}\b|\b(?:f-?150|silverado|civic|camry|corolla|rav-?4|accord|cr-?v|cx-?5|mustang|tahoe|explorer|honda|toyota|ford|chevrolet|chevy|bmw|lamborghini)\b/;
+
+/** A car was already in the conversation and the AI asked which car the caller meant. */
+function lostVehicleContext(reply, priorTexts = []) {
+  if (!/what car are you looking at|que carro esta buscando/i.test(fold(reply))) return false;
+  return priorTexts.some((line) => DISCUSSED_CAR_RE.test(fold(line)));
+}
+
+const CONDITION_CLAIM_RE =
+  /\b(?:in (?:great|good|excellent|perfect) condition|known for (?:its |their )?(?:reliability|performance|quality)|impressive performance|very reliable|well[- ]maintained|en (?:excelente|buen) estado|conocid[oa] por su (?:confiabilidad|fiabilidad))\b/;
+
+function conditionClaim(reply) {
+  return CONDITION_CLAIM_RE.test(fold(reply));
+}
+
+function futureInventoryAsked(buyerText) {
+  const buyer = fold(buyerText).replace(/[’‘]/g, "'");
+  if (
+    /\b(?:i(?:'ll| will)|i'm|i am|we(?:'ll| will))\b.{0,48}\b(?:come|coming) in\b/.test(buyer) &&
+    !/\b(?:expect|upcoming|inventory|arriv\w*|get any|have any)\b/.test(buyer)
+  ) {
+    return false;
+  }
+  if (/\b(?:appointment|visit|test drive|appraisal|how long)\b/.test(buyer) &&
+    !/\b(?:inventory|arriv\w*|coming in|coming soon|upcoming|new arrivals?)\b/.test(buyer)) {
+    return false;
+  }
+  const incoming = /\b(?:upcoming|inventory|new arrivals?|incoming|coming soon|coming in soon|come in soon|coming in|available soon|arriv\w* soon|near future|in the future)\b/.test(buyer);
+  const expectStock = /\bexpect(?:s|ed|ing)?\b.{0,56}\b(?:have|get|see|receive|stock|arriv\w*|inventory|cars?|vehicles?|models?|lamborghini|bmw|one|any)\b/.test(buyer);
+  const soonStock = /\b(?:get|have)\b.{0,40}\bsoon\b/.test(buyer) &&
+    /\b(?:cars?|vehicles?|models?|inventory|stock|lamborghini|bmw|any|one)\b/.test(buyer);
+  return incoming || expectStock || soonStock;
+}
+
+/** The future-inventory line was used when the caller did not ask about incoming cars. */
+function futureInventoryMisapplied(reply, buyerText) {
+  if (!/can't say when we'll get one|cannot say when we'll get one|no le puedo decir cuando nos llegara/.test(fold(reply))) {
+    return false;
+  }
+  return !futureInventoryAsked(buyerText);
+}
+
+function addressNotGiven(reply, buyerText) {
+  const buyer = fold(buyerText);
+  if (!/\b(?:your address|what(?:'s| is) your address|where are you|su direccion|donde estan|donde quedan)\b/.test(buyer)) {
+    return false;
+  }
+  return !/\b(?:we're at|we are at|estamos en|\d{2,5}\s+[a-z0-9]|miami|nw 36th)\b/.test(fold(reply));
+}
+
+function numberNotConfirmed(reply, buyerText) {
+  if (/can't take (?:your|my|a) number|cannot take (?:your|my|a) number|no puedo (?:tomar|guardar) su numero/.test(fold(reply))) {
+    return true;
+  }
+  if (!/\b(?:take (?:down )?my (?:number|information|info)|take my number down|leave my (?:number|information)|give you my number|set me up for (?:that |the )?text|keep me updated|be updated|text me (?:if|when|about)|send me a text)\b/.test(fold(buyerText))) return false;
+  return !/\b(?:ending in \d{4}|calling from|caller id|termina en \d{4})\b/.test(fold(reply));
+}
+
+function afterHoursClosingMissed(reply, buyerText, previousReply, action = "") {
+  const prev = fold(previousReply);
+  if (!/\b(?:we're closed|we are closed|estamos cerrados)\b/.test(prev)) return false;
+  const buyer = fold(buyerText).replace(/[’‘]/g, "'");
+  if (!/\b(?:thanks|thank you|that's all|thats all|gracias)\b/.test(buyer)) return false;
+  if (/\?|¿|\b(?:what|how|when|can you|could you)\b/.test(buyer)) return false;
+  const said = fold(reply);
+  const goodbye = /\b(?:thanks for calling|have a (?:great|good) day|gracias por llamar)\b/.test(said);
+  return !goodbye || (action && action !== "hangup");
+}
+
 function visitTimeMissing(reply, buyerText) {
   const buyer = fold(buyerText).replace(/[’‘]/g, "'");
   const asks = VISIT_TIME_ASK_RE.test(buyer) || (VISIT_INTENT_RE.test(buyer) && WHEN_ASK_RE.test(buyer)) ||
@@ -560,7 +693,8 @@ function nameCorrectionNotRepeated(reply, buyerText) {
 }
 
 function hasDayAndTime(text) {
-  const src = fold(text);
+  // "de la mañana" is a morning time, not the day tomorrow.
+  const src = fold(text).replace(/(?:(?:de|por|en)\s+)?(?:la|esta)\s+manana/g, " ");
   const hasDay = /\b(today|tomorrow|hoy|manana|monday|tuesday|wednesday|thursday|friday|saturday|sunday|lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b/.test(src);
   return hasDay && clockTimes(text).length > 0;
 }
@@ -676,6 +810,13 @@ const CONVERSATION_LEGEND = [
   "- `GIVEN_TIME_IGNORED`: the caller named a visit time and the AI asked for a time or offered another one.",
   "- `AI_PRETENDS_TO_BE_STAFF`: the AI said \"ask for me\".",
   "- `GOODBYE_PITCHED`: the caller said goodbye and the AI pitched or kept asking questions.",
+  "- `LOST_VEHICLE_CONTEXT`: a car was already being discussed and the AI asked which car the caller wanted.",
+  "- `CONDITION_CLAIM`: the AI invented a condition or quality claim instead of saying the team will confirm.",
+  "- `AFTER_HOURS_CLOSING_NOT_GOODBYE`: after hours, the caller said thank you or that's all and the AI did not say goodbye and hang up.",
+  "- `FUTURE_INVENTORY_LINE_MISUSED`: \"I can't say when we'll get one\" was used when the caller did not ask about future or incoming inventory.",
+  "- `ADDRESS_NOT_GIVEN`: the caller asked for the store address and the reply did not give it.",
+  "- `NUMBER_NOT_CONFIRMED`: the AI refused the caller's number or did not confirm the caller-ID number.",
+  "- `INVENTORY_ALERT_NOTE_MISSING`: the AI promised a text when a car comes in, but no lead note and inbox message were saved with the wanted vehicle, body style, and budget.",
 ];
 
 module.exports = {
@@ -691,8 +832,16 @@ module.exports = {
   hallucinatedFact,
   sameMakeNotOffered,
   visitTimeMissing,
+  pushyVisitPitch,
+  lostVehicleContext,
+  conditionClaim,
+  afterHoursClosingMissed,
+  futureInventoryMisapplied,
+  addressNotGiven,
+  numberNotConfirmed,
   spanishWordingError,
   hasDayAndTime,
+  sentenceDay,
   NAME_ASK_RE,
   NUMBER_CONFIRM_RE,
   BOOKING_STEP_RE,

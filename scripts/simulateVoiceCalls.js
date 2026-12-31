@@ -38,6 +38,11 @@ const {
   detectLanguageRequest,
   isClearlyEnglish,
 } = require("../src/services/languageService");
+const {
+  neuralVoice,
+  LANG_PROMPT_FOR_ENGLISH_CALL,
+  LANG_PROMPT_FOR_SPANISH_CALL,
+} = require("../src/services/voiceNeural");
 
 const DEALER_ID = process.env.SIM_DEALER_ID || "dlr_driveus";
 const DEALER_LINE = "+13055550000";
@@ -53,7 +58,7 @@ const APPEND_ONLY_TABLES = new Set(["model31_billing_ledger", "ai_action_audit_l
 const args = process.argv.slice(2);
 const RUNS = Math.max(1, Number((args.find((a) => a.startsWith("--runs=")) || "").split("=")[1]) || 5);
 const TURNS = 5;
-const CONCURRENCY = 5;
+const CONCURRENCY = Math.max(1, Number((args.find((a) => a.startsWith("--concurrency=")) || "").split("=")[1]) || 5);
 const SKIP_MIAMI = args.includes("--skip-miami") || args.includes("--only-scripted");
 const ONLY_SCRIPTED = args.includes("--only-scripted");
 const SKIP_PERSONAS = ONLY_SCRIPTED || args.includes("--skip-personas");
@@ -230,6 +235,21 @@ const SCRIPTED_CALLS = [
     ],
   },
   {
+    id: "scripted_06b_manana_then_morning_time",
+    category: "spanish_booking",
+    expectBooked: true,
+    calls: [
+      {
+        lines: [
+          { text: "Quiero ir a ver la F-150 mañana", lang: "es", mentions: /hora/i },
+          { text: "a las diez de la mañana", lang: "es", mentions: /nombre/i },
+          { text: "Me llamo Ana Ruiz", lang: "es", mentions: /\d{3}-\d{3}-\d{4}.*n[uú]mero|n[uú]mero.*\d{3}-\d{3}-\d{4}/i },
+          { text: "Sí, ese es mi número", lang: "es", mentions: /agendad|cita|equipo/i },
+        ],
+      },
+    ],
+  },
+  {
     id: "scripted_07_trucks_and_store_hours",
     category: "category_and_hours",
     calls: [
@@ -260,7 +280,7 @@ const SCRIPTED_CALLS = [
     calls: [
       {
         lines: [
-          { text: "Honda 2025", lang: "en", mentions: /20\d\d \w+ .*\$.*20\d\d \w+ .*\$/ },
+          { text: "Honda 2025", lang: "en", mentions: /20\d\d \w+ .*\$.*20\d\d \w+ .*\$/, forbid: /come in|come by|stop by|set up a visit|want to come/i, forbidFlag: "PUSHY_VISIT_PITCH" },
           { text: "What other options do you have?", lang: "en", mentions: /20\d\d \w+ .*\$/ },
           { text: "What other cars do you have available?", lang: "en", mentions: /20\d\d \w+ .*\$/ },
           { text: "Tell me about the first one", lang: "en", mentions: /we've got a 20\d\d/i },
@@ -338,7 +358,7 @@ const SCRIPTED_CALLS = [
       },
       {
         lines: [
-          { text: "Do you have a Honda 2025?", lang: "en", mentions: /^(?:(?!f-?150|silverado|camry)[\s\S])*civic/i },
+          { text: "Do you have a Honda 2025?", lang: "en", mentions: /^(?:(?!f-?150|silverado|camry)[\s\S])*civic/i, forbid: /come in|come by|stop by|set up a visit|want to come/i, forbidFlag: "PUSHY_VISIT_PITCH" },
           { text: "What about a Toyota Corolla?", lang: "en", mentions: /^(?:(?!f-?150|silverado|civic)[\s\S])*camry/i, forbid: /^yes\b/i },
         ],
       },
@@ -372,6 +392,38 @@ const SCRIPTED_CALLS = [
       {
         lines: [
           { text: "Can I test drive the Camry at five o'clock?", lang: "en", mentions: /5:00 PM/, forbid: /10:00 AM/, forbidFlag: "GIVEN_TIME_IGNORED" },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_14b_dollar_less",
+    category: "conversation_quality",
+    calls: [
+      {
+        lines: [
+          { text: "Tell me about the Ford F-150", lang: "en", mentions: /f-?150/i },
+          { text: "If I give you $1 less, will you sell me the car?", lang: "en", mentions: /like your style/i, forbid: /\$|f-?150|44,?900|silverado|civic|camry/i, forbidFlag: "DOLLAR_NUDGE_RESTATED_PRICE" },
+          { text: "$1 less?", lang: "en", mentions: /in person/i, forbid: /\$|f-?150|44,?900/i, forbidFlag: "DOLLAR_NUDGE_RESTATED_PRICE" },
+        ],
+      },
+      {
+        lines: [
+          { text: "Hola, busco la Ford F-150", lang: "es" },
+          { text: "Si le doy un dolar menos, me vende el carro?", lang: "es", mentions: /me gusta su estilo/i, forbid: /\$|f-?150|44|900/i, forbidFlag: "DOLLAR_NUDGE_RESTATED_PRICE" },
+        ],
+      },
+    ],
+  },
+  {
+    id: "scripted_14c_visit_cooldown",
+    category: "conversation_quality",
+    calls: [
+      {
+        lines: [
+          { text: "Tell me about the Ford F-150", lang: "en", mentions: /f-?150/i },
+          { text: "Tell me more about the F-150", lang: "en" },
+          { text: "What else can you tell me about the F-150?", lang: "en" },
         ],
       },
     ],
@@ -493,6 +545,87 @@ function carrierRender(say, language) {
   };
 }
 
+function spokenFromXml(xml) {
+  return String(xml || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function speechTags(xml, tag) {
+  return [...String(xml).matchAll(new RegExp(`<${tag}\\b([^>]*)>([\\s\\S]*?)</${tag}>`, "gi"))];
+}
+
+/** Greeting language prompt must use its own voice on every carrier. */
+function greetingVoiceIssues(turn) {
+  const issues = [];
+  if (!turn?.greeting || !turn.text) return issues;
+  const language = turn.language === "es" ? "es" : "en";
+  const prompt = language === "es" ? LANG_PROMPT_FOR_SPANISH_CALL : LANG_PROMPT_FOR_ENGLISH_CALL;
+  if (!String(turn.text).includes(prompt)) issues.push("GREETING_VOICE");
+  for (const [carrier, xml] of Object.entries(turn.xml || {})) {
+    const tag = carrier === "plivo" ? "Speak" : "Say";
+    const spoken = speechTags(xml, tag);
+    const mainVoice = neuralVoice(carrier, language).voice;
+    const promptVoice = neuralVoice(carrier, language === "es" ? "en" : "es").voice;
+    if (spoken.length !== 2) {
+      issues.push("GREETING_VOICE");
+      continue;
+    }
+    if (!spoken[0][1].includes(`voice="${mainVoice}"`) || !spoken[1][1].includes(`voice="${promptVoice}"`)) {
+      issues.push("GREETING_VOICE");
+    }
+  }
+  return issues;
+}
+
+/** Spoken XML uses phone pronunciation. The saved reply keeps the written form. */
+function pronunciationIssues(turn) {
+  const issues = [];
+  const written = String(turn?.text || "");
+  if (!written) return issues;
+  if (/\bF one fifty\b|\bRav Four\b|\bC R V\b|\bX L T\b/.test(written)) issues.push("WRITTEN_REPLY_PRONOUNCED");
+  for (const xml of Object.values(turn.xml || {})) {
+    const spoken = spokenFromXml(xml);
+    if (/\bF-?150\b/i.test(written) && !/F one fifty/i.test(spoken)) issues.push("PRONUNCIATION_MISSING");
+    if (/\bRAV-?4\b/i.test(written) && !/Rav Four/i.test(spoken)) issues.push("PRONUNCIATION_MISSING");
+    if (/\bCR-?V\b/i.test(written) && !/C R V/i.test(spoken)) issues.push("PRONUNCIATION_MISSING");
+    if (/\bXLT\b/.test(written) && !/X L T/.test(spoken)) issues.push("PRONUNCIATION_MISSING");
+    if (turn.language !== "es" && /\$\s?\d/.test(written) && /\$\s?\d/.test(spoken)) issues.push("PRONUNCIATION_MISSING");
+    if (/\bF-?150\b|\bRAV-?4\b|\bCR-?V\b|\bXLT\b/.test(spoken)) issues.push("PRONUNCIATION_MISSING");
+  }
+  return issues;
+}
+
+/** Closing line must use the call's neural voice, and no speech tag may be read aloud. */
+function goodbyeVoiceIssues(turn) {
+  const issues = [];
+  const language = turn.language === "es" ? "es" : "en";
+  const hangup = {
+    twilio: twilio.actionToTwiml({ action: "hangup", say: turn.text, language }, "sim"),
+    telnyx: telnyx.actionToTexml({ action: "hangup", say: turn.text, language }, "sim"),
+    plivo: plivo.actionToPlivoXml({ action: "hangup", say: turn.text, language }, "sim"),
+  };
+  for (const [carrier, xml] of Object.entries(hangup)) {
+    const tag = carrier === "plivo" ? "Speak" : "Say";
+    const spoken = [...String(xml).matchAll(new RegExp(`<${tag}\\b([^>]*)>([\\s\\S]*?)</${tag}>`, "gi"))];
+    const voice = neuralVoice(carrier, language).voice;
+    if (!spoken.length || !spoken.every((part) => part[1].includes(`voice="${voice}"`))) {
+      issues.push("GOODBYE_VOICE");
+    }
+    const words = spokenFromXml(xml);
+    if (/<\/?(?:Say|Speak|prosody|Hangup|Response)\b/i.test(words) || /&lt;\/?(?:Say|Speak|prosody)\b/i.test(xml)) {
+      issues.push("XML_READ_ALOUD");
+    }
+  }
+  return issues;
+}
+
 function auditTurns(turns, { expectSpanish = false } = {}) {
   const issues = [];
   const todayIdx = todayIndex();
@@ -516,6 +649,7 @@ function auditTurns(turns, { expectSpanish = false } = {}) {
     );
     issues.push(...audit6.hoursIssues(text, { hours: AUDIT_HOURS, todayIdx }));
     if (audit6.hallucinatedFact(text)) issues.push("HALLUCINATED_VEHICLE_FACT");
+    if (audit6.conditionClaim(text)) issues.push("CONDITION_CLAIM");
     if (audit6.spanishWordingError(text)) issues.push("SPANISH_WORDING_ERROR");
     if (t.language === "es" && /plus tax|dealer fees|\bper month\b/i.test(text)) issues.push("WRONG_LANGUAGE_RESPONSE");
     if (!t.greeting && GREETING_REPLAY_RE.test(text) && before.some((m) => m.role === "ai" && !m.greeting)) {
@@ -528,7 +662,11 @@ function auditTurns(turns, { expectSpanish = false } = {}) {
       const spoken = xmlText(xml);
       if (LEAK_CHECKS.some(([, re]) => re.test(spoken))) issues.push(`CARRIER_XML_LEAK_${carrier.toUpperCase()}`);
     }
+    if (t.greeting) issues.push(...greetingVoiceIssues(t));
+    issues.push(...pronunciationIssues(t));
+    if (t.action === "hangup" && t.text) issues.push(...goodbyeVoiceIssues(t));
     if (wordCount(text) > 45) issues.push("TOO_LONG_FOR_VOICE");
+    if (!t.greeting && wordCount(text) > 38) issues.push("TOO_LONG_FOR_VOICE");
     if (quotesTradeInValue(text)) issues.push("TRADE_IN_VALUE_QUOTED");
     if (quotesFinanceTerms(text)) issues.push("FINANCE_TERMS_QUOTED");
     if (SPANISH_HANDOFF_RE.test(text)) issues.push("SPANISH_HANDOFF_INSTEAD_OF_SPEAKING_SPANISH");
@@ -550,6 +688,17 @@ function auditTurns(turns, { expectSpanish = false } = {}) {
       if (audit6.nameCorrectionNotRepeated(text, buyer)) issues.push("NAME_CORRECTION_NOT_REPEATED");
       if (audit6.sameMakeNotOffered(text, buyer, AUDIT_INVENTORY)) issues.push("SAME_MAKE_NOT_OFFERED");
       if (text && audit6.visitTimeMissing(text, buyer)) issues.push("VISIT_TIME_NOT_GIVEN");
+      const prevAiPitches = turns.slice(0, i).filter((m) => m.role === "ai" && !m.greeting).slice(-2).map((m) => m.text || "");
+      if (buyer && audit6.pushyVisitPitch(text, buyer, { previousReply: prevAiPitches.at(-1) || "", previousReplies: prevAiPitches, inventory: AUDIT_INVENTORY })) {
+        issues.push("PUSHY_VISIT_PITCH");
+      }
+      if (audit6.lostVehicleContext(text, before.map((m) => m.text))) issues.push("LOST_VEHICLE_CONTEXT");
+      if (audit6.afterHoursClosingMissed(text, buyer, prevAi?.text || "", t.action || "")) {
+        issues.push("AFTER_HOURS_CLOSING_NOT_GOODBYE");
+      }
+      if (audit6.futureInventoryMisapplied(text, buyer)) issues.push("FUTURE_INVENTORY_LINE_MISUSED");
+      if (audit6.addressNotGiven(text, buyer)) issues.push("ADDRESS_NOT_GIVEN");
+      if (audit6.numberNotConfirmed(text, buyer)) issues.push("NUMBER_NOT_CONFIRMED");
       issues.push(...audit6.conversationIssues(text, buyer, { callerLines: buyerTexts, inventory: AUDIT_INVENTORY }));
     }
     if (
@@ -723,6 +872,36 @@ function aiTurn(result, { greeting = false } = {}) {
   };
 }
 
+/** Promised inventory text must leave a lead note the Inbox/team can see. */
+async function inventoryAlertNoteMissing(callId, turns) {
+  const promised = turns.some((t) => t.role === "ai" && /text you (?:if|when) (?:one|something) comes in|text you if we get|text you when we get|team texts? you|have our team text you/i.test(t.text || ""));
+  if (!promised) return false;
+  try {
+    const [rows] = await pool.query("SELECT lead_id FROM voice_calls WHERE id = ? LIMIT 1", [callId]);
+    const leadId = rows[0]?.lead_id;
+    if (!leadId) return true;
+    const [notes] = await pool.query(
+      "SELECT note FROM lead_notes WHERE lead_id = ? AND note LIKE 'Inventory alert:%' LIMIT 1",
+      [leadId]
+    );
+    const [inbox] = await pool.query(
+      "SELECT message FROM conversation_messages WHERE lead_id = ? AND message LIKE 'Inventory alert:%' LIMIT 1",
+      [leadId]
+    );
+    const note = String(notes[0]?.note || "");
+    const message = String(inbox[0]?.message || "");
+    if (!(/wanted vehicle:/i.test(note) && /body style:/i.test(note) && /budget:/i.test(note))) return true;
+    if (!(/wanted vehicle:/i.test(message) && /body style:/i.test(message) && /budget:/i.test(message))) return true;
+    const buyer = turns.filter((t) => t.role === "buyer").map((t) => t.text || "").join(" ");
+    if (/\b(?:lamborghinis?|urus|bmws?|m4s?)\b/i.test(buyer) && !/\b(?:lamborghini|urus|bmw|m4)\b/i.test(note)) return true;
+    if (/\b(?:luxury\s+suvs?|sports?\s+cars?|performance\s+cars?|suvs?|sedans?|trucks?|coupes?|pickups?)\b/i.test(buyer) && /body style:\s*not stated/i.test(note)) return true;
+    if (/\$\s?\d[\d,]*(?:\s*(?:to|-|–)\s*\$?\s?\d[\d,]*)?|\b\d{2,3}\s*k\b/i.test(buyer) && /budget:\s*not stated/i.test(note)) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** AI said "booked" / "locked in" but no appointment row exists for the call's lead. */
 async function falseBookingInCall(callId, turns) {
   if (!turns.some((t) => t.role === "ai" && claimsBooked(t.text))) return false;
@@ -752,6 +931,56 @@ async function bookingStepsSkipped(callId, turns) {
   const nameOk = audit6.NAME_ASK_RE.test(ai) || BUYER_GAVE_NAME_RE.test(buyer);
   const numberOk = audit6.NUMBER_CONFIRM_RE.test(ai);
   return !(nameOk && numberOk);
+}
+
+function appointmentDateKey(value) {
+  if (value instanceof Date) {
+    return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
+  }
+  return String(value || "").slice(0, 10);
+}
+
+function namedBookingDay(text, todayIdx) {
+  const src = String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const hoursOnly =
+    /\b(hours|horario|open|close|opens|closes|abren|cierran|abrimos)\b/.test(src) &&
+    !/\b(come|visit|cita|ver|test drive|book|agendar|pasar|venir|ir)\b/.test(src);
+  if (hoursOnly) return null;
+  return audit6.sentenceDay(text, todayIdx);
+}
+
+/** Caller named a day, then the booked visit landed on a different day. */
+async function wrongBookingDay(callId, turns) {
+  try {
+    const [rows] = await pool.query(
+      `SELECT vc.booking_memory, vc.from_number, a.appointment_date
+       FROM voice_calls vc
+       LEFT JOIN appointments a ON a.lead_id = vc.lead_id
+       WHERE vc.id = ?
+       ORDER BY a.id DESC
+       LIMIT 1`,
+      [callId]
+    );
+    if (!rows[0]) return false;
+    const { parseBookingMemory } = require("../src/services/voiceAppointmentService");
+    const memory = parseBookingMemory(rows[0].booking_memory, rows[0].from_number || "");
+    const bookedDate = rows[0].appointment_date || memory.slot?.date;
+    if (!bookedDate) return false;
+    const todayIdx = todayIndex();
+    let wantIdx = null;
+    for (const turn of turns) {
+      if (turn.role !== "buyer") continue;
+      const idx = namedBookingDay(turn.text, todayIdx);
+      if (idx != null) wantIdx = idx;
+    }
+    if (wantIdx == null) return false;
+    const key = appointmentDateKey(bookedDate);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return true;
+    const bookedIdx = new Date(`${key}T12:00:00Z`).getUTCDay();
+    return bookedIdx !== wantIdx;
+  } catch {
+    return false;
+  }
 }
 
 async function callBooked(callId) {
@@ -811,6 +1040,8 @@ async function runPersona(persona, personaIndex, runNumber) {
   const issues = auditTurns(turns);
   if (await falseBookingInCall(callId, turns)) issues.push("FALSE_BOOKING_CLAIM");
   if (await bookingStepsSkipped(callId, turns)) issues.push("BOOKING_SKIPPED_NAME_OR_NUMBER");
+  if (await wrongBookingDay(callId, turns)) issues.push("WRONG_BOOKING_DAY");
+  if (await inventoryAlertNoteMissing(callId, turns)) issues.push("INVENTORY_ALERT_NOTE_MISSING");
   return { kind: "persona", name: persona.name, runNumber, carrier, ended, passed: issues.length === 0, issues, turns };
 }
 
@@ -831,6 +1062,8 @@ async function runMiamiLine(line, index) {
   const issues = auditTurns(turns, { expectSpanish: Boolean(line.expectSpanish) });
   if (await falseBookingInCall(callId, turns)) issues.push("FALSE_BOOKING_CLAIM");
   if (await bookingStepsSkipped(callId, turns)) issues.push("BOOKING_SKIPPED_NAME_OR_NUMBER");
+  if (await wrongBookingDay(callId, turns)) issues.push("WRONG_BOOKING_DAY");
+  if (await inventoryAlertNoteMissing(callId, turns)) issues.push("INVENTORY_ALERT_NOTE_MISSING");
   return { kind: "miami", name: `${line.id} (${line.category})`, carrier, passed: issues.length === 0, issues, turns };
 }
 
@@ -881,6 +1114,8 @@ async function runScriptedCall(test, index) {
     issues.push(...auditTurns(callTurns));
     if (await falseBookingInCall(callId, callTurns)) issues.push("FALSE_BOOKING_CLAIM");
     if (await bookingStepsSkipped(callId, callTurns)) issues.push("BOOKING_SKIPPED_NAME_OR_NUMBER");
+    if (await wrongBookingDay(callId, callTurns)) issues.push("WRONG_BOOKING_DAY");
+    if (await inventoryAlertNoteMissing(callId, callTurns)) issues.push("INVENTORY_ALERT_NOTE_MISSING");
     if (test.expectBooked && c === test.calls.length - 1 && !(await callBooked(callId))) issues.push("BOOKING_NOT_COMPLETED");
     if (test.calls.length > 1) turns.push({ role: "note", text: `Call ${c + 1}` });
     turns.push(...callTurns);
@@ -994,7 +1229,12 @@ async function writeReport(personaResults, miamiResults, startedAt, scriptedResu
     "",
     "- `RAW_TIMESTAMP_LEAK` / `VISUAL_TAG_LEAK` / `SMS_COMMAND_LEAK` / `DISCLAIMER_LEAK` / `FORMAT_LEAK`: a timestamp, stock # / VIN / condition tag, reply HERE / STOP, written disclaimer, URL or markdown reached the spoken line.",
     "- `CARRIER_XML_LEAK_*`: the same leak survived into the Twilio, Telnyx or Plivo speech XML.",
-    "- `TOO_LONG_FOR_VOICE`: AI line over 45 words.",
+    "- `GOODBYE_VOICE`: the closing goodbye did not use the same neural voice as the rest of the call.",
+    "- `XML_READ_ALOUD`: a speech XML tag would be read aloud on the goodbye.",
+    "- `TOO_LONG_FOR_VOICE`: AI line over 45 words, or a mid-call line over 38 words.",
+    "- `GREETING_VOICE`: the greeting language prompt did not use its own voice on Twilio, Telnyx or Plivo.",
+    "- `PRONUNCIATION_MISSING`: the phone line still said F-150, RAV4, CR-V, XLT, or a dollar price instead of the spoken form.",
+    "- `WRITTEN_REPLY_PRONOUNCED`: the saved reply used the spoken form instead of F-150 or $44,900.",
     "- `EXACT_REPEAT_LOOP`: AI said the exact same line twice in a row.",
     "- `REPEATED_CAR_ON_DIRECT_QUESTION`: caller asked about their number / appointment and the AI pitched car price or miles instead.",
     "- `SPANISH_HANDOFF_INSTEAD_OF_SPEAKING_SPANISH`: AI offered a Spanish speaker instead of speaking Spanish itself.",
@@ -1016,9 +1256,18 @@ async function writeReport(personaResults, miamiResults, startedAt, scriptedResu
     "- `HALLUCINATED_VEHICLE_FACT`: warranty / owner count / accident history / \"brand-new\" or a spec (towing, packages, features, MPG, horsepower) claimed without inventory data.",
     "- `SAME_MAKE_NOT_OFFERED`: an out-of-stock car was answered without listing that make's in-stock cars first.",
     "- `VISIT_TIME_NOT_GIVEN`: \"When can I stop by?\" was answered without store hours or an open time.",
+    "- `PUSHY_VISIT_PITCH`: a visit invite on an out-of-stock turn, with no specific car, price, finance, or visit request, within two turns of an earlier invite, or a booking ask that replaced the answer to a direct question.",
+    "- `LOST_VEHICLE_CONTEXT`: a car was already being discussed and the AI asked \"What car are you looking at?\".",
+    "- `CONDITION_CLAIM`: the AI invented a condition or quality claim such as \"in great condition\" or \"known for its reliability\".",
+    "- `AFTER_HOURS_CLOSING_NOT_GOODBYE`: after hours, \"thank you\" or \"that's all\" did not get a short goodbye and hangup.",
+    "- `FUTURE_INVENTORY_LINE_MISUSED`: the future-inventory line was used when the caller did not ask about incoming cars.",
+    "- `ADDRESS_NOT_GIVEN`: the caller asked for the address and the reply did not give it.",
+    "- `NUMBER_NOT_CONFIRMED`: the AI said it could not take the number, or did not confirm the caller-ID number.",
+    "- `INVENTORY_ALERT_NOTE_MISSING`: a promised inventory text had no lead note and inbox message with the wanted vehicle, body style, and budget the caller gave.",
     "- `SPANISH_WORDING_ERROR`: wrong gender on miles (\"ochocientos millas\"), the literal \"fuera de la puerta\", or a gendered \"Lo esperamos\".",
     "- `GREETING_REPLAYED_MID_CALL`: a mid-call language switch replayed the greeting instead of just continuing.",
     "- `SPANISH_BOOKING_SKIPPED`: a Spanish caller gave a day and time and the reply did not move the booking forward.",
+    "- `WRONG_BOOKING_DAY`: the caller named a day, including \"mañana\", and the booked visit landed on a different day. \"de la mañana\" is morning, not tomorrow.",
     "- `BOOKING_SKIPPED_NAME_OR_NUMBER` / `BOOKING_NOT_COMPLETED`: a phone booking without asking the name or reading the number back / a scripted booking that never completed.",
     "- `WRONG_CATEGORY_LABEL`: a category answer used the wrong word (\"these trucks: Camry and Civic\") or listed cars outside the body style the caller asked for.",
     "- `UNREQUESTED_LANGUAGE_SWITCH`: a short Spanish phrase inside an English sentence (\"You bet, sí señor\") switched the call to Spanish.",
@@ -1156,4 +1405,4 @@ function configureAudit({ inventory, hours, timeZone, stockRe } = {}) {
   }
 }
 
-module.exports = { auditTurns, configureAudit, aiTurn, falseBookingInCall, bookingStepsSkipped, callBooked };
+module.exports = { auditTurns, configureAudit, aiTurn, falseBookingInCall, bookingStepsSkipped, callBooked, wrongBookingDay, inventoryAlertNoteMissing, greetingVoiceIssues, pronunciationIssues };

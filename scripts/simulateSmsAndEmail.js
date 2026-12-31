@@ -79,7 +79,7 @@ const APPEND_ONLY_TABLES = new Set(["model31_billing_ledger", "ai_action_audit_l
 const args = process.argv.slice(2);
 const RUNS = Math.max(1, Number((args.find((a) => a.startsWith("--runs=")) || "").split("=")[1]) || 3);
 const TURNS = 3;
-const CONCURRENCY = 5;
+const CONCURRENCY = Math.max(1, Number((args.find((a) => a.startsWith("--concurrency=")) || "").split("=")[1]) || 5);
 const SKIP_SMS = args.includes("--skip-sms");
 const SKIP_EMAIL = args.includes("--skip-email");
 const SCENARIO_FILTER = Number((args.find((a) => a.startsWith("--scenario=")) || "").split("=")[1]) || null;

@@ -13,11 +13,11 @@ const DEFAULT_SPEAKING_RATE =
 const DEFAULT_TELNYX_VOICE =
   String(process.env.TELNYX_VOICE_NAME || "").trim() || "Polly.Joanna-Generative";
 const DEFAULT_TELNYX_VOICE_ES =
-  String(process.env.TELNYX_VOICE_NAME_ES || "").trim() || "Polly.Lupe-Neural";
+  String(process.env.TELNYX_VOICE_NAME_ES || "").trim() || "Polly.Pedro-Neural";
 const DEFAULT_PLIVO_VOICE =
   String(process.env.PLIVO_VOICE_NAME || "").trim() || "Polly.Joanna-Neural";
 const DEFAULT_PLIVO_VOICE_ES =
-  String(process.env.PLIVO_VOICE_NAME_ES || "").trim() || "Polly.Lupe-Neural";
+  String(process.env.PLIVO_VOICE_NAME_ES || "").trim() || "Polly.Pedro-Neural";
 
 const VOICES = {
   twilio: {
@@ -158,6 +158,39 @@ function carrierSayXml(carrier, escapedText, language = "en") {
   return `<Say language="${chosen.language}" voice="${chosen.voice}">${escapedText}</Say>`;
 }
 
+// Played in the other language's voice, after the greeting in the call language.
+const LANG_PROMPT_FOR_ENGLISH_CALL = "Para español, oprima 2 o diga español.";
+const LANG_PROMPT_FOR_SPANISH_CALL = "For English, press one or say English.";
+
+/**
+ * Greeting speech parts. The language prompt is its own part so the carrier
+ * can speak it with that language's voice. Other lines stay one part.
+ */
+function greetingSpeechParts(say, language = "en") {
+  const spoken = String(say || "").trim();
+  const callLang = isSpanishLang(language) ? "es" : "en";
+  if (!spoken) return [];
+  const prompt = callLang === "es" ? LANG_PROMPT_FOR_SPANISH_CALL : LANG_PROMPT_FOR_ENGLISH_CALL;
+  if (spoken.endsWith(prompt)) {
+    const main = spoken.slice(0, spoken.length - prompt.length).trim();
+    if (main) {
+      return [
+        { text: main, language: callLang },
+        { text: prompt, language: callLang === "es" ? "en" : "es" },
+      ];
+    }
+  }
+  return [{ text: spoken, language: callLang }];
+}
+
+function spokenLineXml(carrier, spokenText, language, escapeText) {
+  const escape = typeof escapeText === "function" ? escapeText : (value) => String(value || "");
+  const { pronounceForSpeech } = require("./voicePronounce");
+  return greetingSpeechParts(spokenText, language)
+    .map((part) => carrierSayXml(carrier, escape(pronounceForSpeech(part.text, part.language)), part.language))
+    .join("");
+}
+
 module.exports = {
   VOICES,
   neuralVoice,
@@ -167,4 +200,8 @@ module.exports = {
   twilioSayOpen,
   twilioSayXml,
   carrierSayXml,
+  LANG_PROMPT_FOR_ENGLISH_CALL,
+  LANG_PROMPT_FOR_SPANISH_CALL,
+  greetingSpeechParts,
+  spokenLineXml,
 };

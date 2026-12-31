@@ -30,6 +30,8 @@ global.fetch = (input, init) => {
   return realFetch(input, init);
 };
 
+const { writtenFromSpeech } = require("../src/services/voicePronounce");
+const { neuralVoice } = require("../src/services/voiceNeural");
 const transferAlert = require("../src/services/voiceTransferAlert");
 transferAlert.sendBuyerMissedSms = async () => ({ sent: false, reason: "SIMULATION" });
 transferAlert.sendCloserCallbackSms = async () => ({ sent: false, reason: "SIMULATION" });
@@ -461,7 +463,8 @@ const unescapeXml = (s) =>
 function parseTwiml(xml) {
   const says = [...String(xml).matchAll(/<Say\b([^>]*)>([\s\S]*?)<\/Say>/gi)];
   const say = says.map((m) => unescapeXml(m[2].replace(/<[^>]+>/g, "")).trim()).join(" ").trim();
-  const language = says.some((m) => /language="es/i.test(m[1])) ? "es" : "en";
+  // Call language is the first spoken line. A greeting may add a second Say in the other language.
+  const language = says[0] && /language="es/i.test(says[0][1]) ? "es" : "en";
   const action = /<Dial\b/i.test(xml) ? "transfer" : /<Hangup\s*\/?>/i.test(xml) ? "hangup" : /<Gather\b/i.test(xml) ? "say_listen" : "unknown";
   const actionUrl = unescapeXml((String(xml).match(/<Gather\b[^>]*\baction="([^"]+)"/) || [])[1] || "");
   const dialed = [...String(xml).matchAll(/<Number\b[^>]*>([^<]+)<\/Number>/g)].map((m) => m[1]);
@@ -597,6 +600,22 @@ async function runCall({ persona, plan, phone, callId, ctx }) {
     const p = parseTwiml(res.xml);
     if (p.action === "unknown") issues.push("INVALID_TWIML");
     if (p.action === "say_listen" && !p.actionUrl.includes(`callId=${encodeURIComponent(callId)}`)) issues.push("MISSING_CALL_ID");
+    const spokenXml = res.xml;
+    const spokenSay = p.say;
+    // Checks and the report read the written reply. The phone itself hears the pronounced line.
+    p.say = writtenFromSpeech(p.say);
+    if (greeting) {
+      const says = [...String(spokenXml).matchAll(/<Say\b([^>]*)>([\s\S]*?)<\/Say>/gi)];
+      const mainVoice = neuralVoice("twilio", p.language).voice;
+      const promptVoice = neuralVoice("twilio", p.language === "es" ? "en" : "es").voice;
+      if (says.length !== 2 || !says[0][1].includes(`voice="${mainVoice}"`) || !says[1][1].includes(`voice="${promptVoice}"`)) {
+        issues.push("GREETING_VOICE");
+      }
+    }
+    if (/\bF-?150\b/i.test(p.say) && !/F one fifty/i.test(spokenSay)) issues.push("PRONUNCIATION_MISSING");
+    if (/\bRAV-?4\b/i.test(p.say) && !/Rav Four/i.test(spokenSay)) issues.push("PRONUNCIATION_MISSING");
+    if (p.language !== "es" && /\$\s?\d/.test(p.say) && /\$\s?\d/.test(spokenSay)) issues.push("PRONUNCIATION_MISSING");
+    if (/\bF one fifty\b|\bRav Four\b/.test(p.say)) issues.push("WRITTEN_REPLY_PRONOUNCED");
     const turn = { ...sim.aiTurn(p, { greeting }), dialed: p.dialed };
     turns.push(turn);
     return turn;
@@ -646,6 +665,8 @@ async function runCall({ persona, plan, phone, callId, ctx }) {
   issues.push(...sim.auditTurns(turns), ...newChecks(turns));
   if (await sim.falseBookingInCall(callId, turns)) issues.push("FALSE_BOOKING_CLAIM");
   if (!plan.repeat && (await sim.bookingStepsSkipped(callId, turns))) issues.push("BOOKING_SKIPPED_NAME_OR_NUMBER");
+  if (await sim.wrongBookingDay(callId, turns)) issues.push("WRONG_BOOKING_DAY");
+  if (await sim.inventoryAlertNoteMissing(callId, turns)) issues.push("INVENTORY_ALERT_NOTE_MISSING");
   await post("status", { ...base, CallStatus: "completed", CallDuration: "90" }).catch(() => {});
   clocks.delete(callId);
   return { turns, issues };
@@ -864,6 +885,17 @@ function writeReport(results, checks, startedAt) {
     "- `SAME_MAKE_NOT_OFFERED`: an out-of-stock car was answered without listing that make's in-stock cars first.",
     "- `HALLUCINATED_VEHICLE_FACT` now also catches specs such as towing capacity, packages, features, MPG and horsepower.",
     "- `VISIT_TIME_NOT_GIVEN`: \"When can I stop by?\" was answered without store hours or an open time.",
+    "- `PUSHY_VISIT_PITCH`: a visit invite with no visit request, within two turns of an earlier invite, or a booking ask that replaced the answer to a direct question.",
+    "- `LOST_VEHICLE_CONTEXT`: a car was already being discussed and the AI asked which car the caller wanted.",
+    "- `CONDITION_CLAIM`: the AI invented a condition or quality claim.",
+    "- `AFTER_HOURS_CLOSING_NOT_GOODBYE`: after hours, thank you or that's all did not get a goodbye and hangup.",
+    "- `FUTURE_INVENTORY_LINE_MISUSED`: the future-inventory line was used when the caller did not ask about incoming cars.",
+    "- `ADDRESS_NOT_GIVEN`: the caller asked for the address and the reply did not give it.",
+    "- `NUMBER_NOT_CONFIRMED`: the AI refused the caller's number or did not confirm the caller-ID number.",
+    "- `INVENTORY_ALERT_NOTE_MISSING`: a promised inventory text had no lead note and inbox message with the wanted vehicle, body style, and budget the caller gave.",
+    "- `GREETING_VOICE`: the webhook greeting did not speak the language prompt in its own voice.",
+    "- `PRONUNCIATION_MISSING`: the webhook speech still said F-150, RAV4, or a dollar price instead of the spoken form.",
+    "- `WRITTEN_REPLY_PRONOUNCED`: the saved webhook reply used the spoken form instead of the written car or price.",
     ...require("./simAuditRules").CONVERSATION_LEGEND,
     "",
     ...(failed.length ? ["## Failed calls", "", ...failed.flatMap(block)] : []),

@@ -9,7 +9,7 @@ const {
   readTwilioCall,
   buildSpeechHints,
 } = require("./voiceTwilioAdapter");
-const { carrierSayXml, isSpanishLang, speechLocale } = require("./voiceNeural");
+const { spokenLineXml, isSpanishLang, speechLocale } = require("./voiceNeural");
 
 function telnyxIncomingUrl() {
   return `${publicVoiceBase()}/telnyx/incoming`;
@@ -39,7 +39,7 @@ const { sanitizeVoiceOutput } = require("./brain/voicePromptLayer");
 function sayXml(text, language = "en") {
   const spoken = sanitizeVoiceOutput(text);
   if (!spoken) return "";
-  return carrierSayXml("telnyx", xmlEscape(spoken), language);
+  return spokenLineXml("telnyx", spoken, language, xmlEscape);
 }
 
 function actionToTexml(action, callId, { hints = "" } = {}) {

@@ -114,7 +114,16 @@ function specAnswer(text, row, lang = "en") {
     const s = SPECS.find((x) => x.key === k);
     return `${es ? s.es : s.en}: ${facts[k].replace(/[.!?]+$/, "")}.`;
   });
-  if (!known.length || known.length < keys.length) lines.push(es ? SPEC_CONFIRM_ES : SPEC_CONFIRM_EN);
+  if (!known.length || known.length < keys.length) {
+    const wantsText = /\bbefore\b[\s\S]{0,48}\b(?:come in|coming in|appointment|visit)\b|\btext (?:them|me|the features)\b/i.test(String(text || ""));
+    if (wantsText && keys.includes("features") && !known.includes("features")) {
+      lines.push(es
+        ? "Nuestro equipo confirma las características y se las puede enviar por texto."
+        : "Our team will confirm the features and can text them to you.");
+    } else {
+      lines.push(es ? SPEC_CONFIRM_ES : SPEC_CONFIRM_EN);
+    }
+  }
   return lines.join(" ");
 }
 

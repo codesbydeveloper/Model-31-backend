@@ -266,7 +266,7 @@ const SYSTEM_ES = {
   bookAfterMissSms:
     "Nadie contestó, así que le envié un texto. Puedo agendarle una visita ahora. ¿Qué día y hora le funciona?",
   bookAfterHours:
-    "En este momento estamos cerrados. Aún así puedo agendarle una visita. ¿Qué día y hora le funciona?",
+    "En este momento estamos cerrados. Nuestro equipo le llamará cuando abramos. ¿Le ayudo con algo más?",
   paused: "Nuestro equipo le atiende desde aquí. Permanezca en la línea.",
   unavailable: "Esta línea del dealer no está disponible. Adiós.",
   callGone: "Esta llamada ya no está activa. Adiós.",

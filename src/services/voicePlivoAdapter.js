@@ -3,7 +3,7 @@
  * Turns engine actions into Plivo XML. Passes language + neural voice.
  */
 const { publicVoiceBase, xmlEscape, twimlDocument, buildSpeechHints } = require("./voiceTwilioAdapter");
-const { carrierSayXml, isSpanishLang, speechLocale } = require("./voiceNeural");
+const { spokenLineXml, isSpanishLang, speechLocale } = require("./voiceNeural");
 
 function plivoIncomingUrl() {
   return `${publicVoiceBase()}/plivo/incoming`;
@@ -33,7 +33,7 @@ const { sanitizeVoiceOutput } = require("./brain/voicePromptLayer");
 function speakXml(text, language = "en") {
   const spoken = sanitizeVoiceOutput(text);
   if (!spoken) return "";
-  return carrierSayXml("plivo", xmlEscape(spoken), language);
+  return spokenLineXml("plivo", spoken, language, xmlEscape);
 }
 
 function mapPlivoStatus(value) {
@@ -46,11 +46,13 @@ function mapPlivoStatus(value) {
 }
 
 function actionToPlivoXml(action, callId, { hints = "" } = {}) {
-  const say = String(action?.say || "").trim() || "Thanks for calling. Goodbye.";
+  const given = String(action?.say || "").trim();
   const language = isSpanishLang(action?.language) ? "es" : "en";
   if (action?.action === "hangup") {
-    return twimlDocument(`${speakXml(say, language)}<Hangup/>`);
+    // An empty goodbye hangs up silently, same as Twilio and Telnyx.
+    return twimlDocument(`${given ? speakXml(given, language) : ""}<Hangup/>`);
   }
+  const say = given || "Thanks for calling. Goodbye.";
   if (action?.action === "staff_ring") {
     const phones = Array.isArray(action.dialPhones) ? action.dialPhones.filter(Boolean) : [];
     if (!phones.length) {

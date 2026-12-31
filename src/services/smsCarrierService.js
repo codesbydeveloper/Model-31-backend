@@ -204,7 +204,7 @@ async function registerTelnyxVoice(account) {
       supported: true,
       locale: "es-US",
       extraVendor: false,
-      note: "TeXML Gather uses Google speech with es-US. Say uses Polly.Lupe-Neural.",
+      note: "TeXML Gather uses Google speech with es-US. Say uses Polly.Pedro-Neural.",
     },
   };
 }
@@ -335,7 +335,7 @@ async function registerPlivoVoice(account) {
       supported: true,
       locale: "es-US",
       extraVendor: false,
-      note: "GetInput language es-US. Speak uses Polly.Lupe-Neural.",
+      note: "GetInput language es-US. Speak uses Polly.Pedro-Neural.",
     },
   };
 }
@@ -517,7 +517,7 @@ async function registerInboundWebhook(account) {
           supported: true,
           locale: "es-US",
           extraVendor: false,
-          note: "GetInput language es-US. Speak uses Polly.Lupe-Neural.",
+          note: "GetInput language es-US. Speak uses Polly.Pedro-Neural.",
         },
       });
     }

@@ -3,7 +3,7 @@
  * Turns engine actions into TwiML. No Brain rules live here.
  * STEP 6: every spoken line uses Twilio's neural voice.
  */
-const { twilioSayXml, neuralVoice, isSpanishLang } = require("./voiceNeural");
+const { spokenLineXml, neuralVoice, isSpanishLang } = require("./voiceNeural");
 
 function publicVoiceBase() {
   const fromEnv = String(process.env.VOICE_PUBLIC_WEBHOOK_URL || "").trim();
@@ -65,7 +65,7 @@ const { sanitizeVoiceOutput } = require("./brain/voicePromptLayer");
 function sayXml(text, language = "en") {
   const spoken = sanitizeVoiceOutput(text);
   if (!spoken) return "";
-  return twilioSayXml(xmlEscape(spoken), language);
+  return spokenLineXml("twilio", spoken, language, xmlEscape);
 }
 
 function twimlDocument(inner) {
